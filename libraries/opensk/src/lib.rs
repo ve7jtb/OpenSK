@@ -116,6 +116,38 @@ impl<E: Env> Ctap<E> {
         self.hid.should_wink(&mut self.env)
     }
 
+    /// Processes a raw CTAP2 CBOR command payload (`[command_byte, ...cbor_params]`) over ISO 7816 / CCID,
+    /// returning `[status_byte, ...cbor_response]` without CTAPHID's 7,609-byte frame limit.
+    pub fn process_apdu_cbor(&mut self, command_cbor: &[u8]) -> alloc::vec::Vec<u8> {
+        self.hid.should_wink(&mut self.env);
+        if self.hid.has_channel_lock(&mut self.env) {
+            return alloc::vec![crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8];
+        }
+        #[cfg(feature = "vendor_hid")]
+        if self.vendor_hid.has_channel_lock(&mut self.env) {
+            return alloc::vec![crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8];
+        }
+        self.state
+            .process_command(&mut self.env, command_cbor, crate::ctap::Channel::Ccid)
+    }
+
+    /// Processes a raw CTAP1 / U2F APDU over ISO 7816 / CCID, returning the response payload (excluding SW1SW2)
+    /// or an `ApduStatusCode` error.
+    #[cfg(feature = "ctap1")]
+    pub fn process_ctap1_apdu(
+        &mut self,
+        apdu_bytes: &[u8],
+    ) -> Result<alloc::vec::Vec<u8>, crate::ctap::apdu::ApduStatusCode> {
+        if self.hid.has_channel_lock(&mut self.env) {
+            return Err(crate::ctap::apdu::ApduStatusCode::SW_COMMAND_NOT_ALLOWED);
+        }
+        crate::ctap::ctap1::Ctap1Command::process_command(
+            &mut self.env,
+            apdu_bytes,
+            &mut self.state,
+        )
+    }
+
     pub fn can_sleep(&mut self) -> bool {
         !self.should_wink() && self.state.can_sleep(&mut self.env)
     }
@@ -128,6 +160,11 @@ impl<E: Env> Ctap<E> {
     #[cfg(feature = "ctap1")]
     pub fn u2f_needs_user_presence(&mut self) -> bool {
         self.state.u2f_needs_user_presence(&mut self.env)
+    }
+
+    /// Re-arms the 10-second `StatefulCommand::Reset` window upon an explicit smartcard power cycle.
+    pub fn rearm_reset_permission(&mut self) {
+        self.state.rearm_reset_permission(&mut self.env)
     }
 }
 
@@ -287,5 +324,41 @@ mod test {
         // Granting doesn't work until a CTAP1 request was processed.
         ctap.u2f_grant_user_presence();
         assert!(!ctap.u2f_needs_user_presence());
+    }
+
+    #[test]
+    fn test_process_apdu_cbor_and_hid_lock() {
+        let env = TestEnv::default();
+        let mut ctap = Ctap::<TestEnv>::new(env);
+
+        // AuthenticatorGetInfo (0x04) over CCID
+        let resp = ctap.process_apdu_cbor(&[0x04]);
+        assert!(!resp.is_empty());
+        assert_eq!(resp[0], Ctap2StatusCode::CTAP2_OK as u8);
+
+        // Lock HID channel -> CCID returns CTAP1_ERR_CHANNEL_BUSY
+        let mut init_response = ctap.process_hid_packet(&init_packet(), Transport::MainHid);
+        let response_packet = init_response.next().unwrap();
+        let cid = *array_ref!(response_packet, 15, 4);
+        let _ = ctap.process_hid_packet(&lock_packet(&cid), Transport::MainHid).next();
+
+        let busy_resp = ctap.process_apdu_cbor(&[0x04]);
+        assert_eq!(
+            busy_resp,
+            alloc::vec![Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ctap1")]
+    fn test_process_ctap1_apdu_version() {
+        let env = TestEnv::default();
+        let mut ctap = Ctap::<TestEnv>::new(env);
+
+        // U2F_VERSION: 00 03 00 00 00 00 00
+        let resp = ctap
+            .process_ctap1_apdu(&[0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00])
+            .unwrap();
+        assert_eq!(resp, b"U2F_V2");
     }
 }

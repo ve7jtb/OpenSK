@@ -166,6 +166,11 @@ impl<E: Env> ClientPin<E> {
         self.pin_uv_auth_token_state.is_in_use()
     }
 
+    /// Clears volatile per-boot PIN mismatch count upon a smartcard power cycle (`IccPowerOff` -> `IccPowerOn`).
+    pub fn clear_power_cycle_state(&mut self) {
+        self.consecutive_pin_mismatches = 0;
+    }
+
     /// Gets a reference to the PIN protocol of the given version.
     fn get_pin_protocol(&self, pin_uv_auth_protocol: PinUvAuthProtocol) -> &PinProtocol<E> {
         match pin_uv_auth_protocol {

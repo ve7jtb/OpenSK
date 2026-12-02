@@ -21,7 +21,7 @@ mod config_command;
 mod credential_management;
 pub mod crypto_wrapper;
 #[cfg(feature = "ctap1")]
-mod ctap1;
+pub(crate) mod ctap1;
 pub mod data_formats;
 #[cfg(feature = "fingerprint")]
 pub mod fingerprint;
@@ -308,8 +308,10 @@ impl Transport {
 /// channels themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
-    /// Corresponds to CTAP's USB transport.
+    /// Corresponds to CTAP's USB HID transport.
     MainHid(ChannelID),
+    /// Corresponds to CTAP over ISO 7816 / USB CCID (smart card) transport.
+    Ccid,
     /// No equivalent in CTAP, used for communication outside the specification.
     #[cfg(feature = "vendor_hid")]
     VendorHid(ChannelID),
@@ -439,12 +441,12 @@ fn is_cancel(packet: &ProcessedPacket) -> bool {
 }
 
 fn wait_and_respond_busy<E: Env>(env: &mut E, channel: Channel) -> CtapResult<()> {
-    let (cid, transport) = match channel {
-        Channel::MainHid(cid) => (cid, Transport::MainHid),
+    let hid_target = match channel {
+        Channel::MainHid(cid) => Some((cid, Transport::MainHid.usb_endpoint())),
+        Channel::Ccid => None,
         #[cfg(feature = "vendor_hid")]
-        Channel::VendorHid(cid) => (cid, Transport::VendorHid),
+        Channel::VendorHid(cid) => Some((cid, Transport::VendorHid.usb_endpoint())),
     };
-    let endpoint = transport.usb_endpoint();
 
     let mut packet = [0; 64];
     let (up_status, recv_status) = env
@@ -454,26 +456,33 @@ fn wait_and_respond_busy<E: Env>(env: &mut E, channel: Channel) -> CtapResult<()
         RecvStatus::Timeout => (),
         RecvStatus::Received(rx_endpoint) => {
             let (received_cid, processed_packet) = CtapHid::<E>::process_single_packet(&packet);
-            if rx_endpoint != endpoint || received_cid != cid {
-                debug_ctap!(
-                    env,
-                    "Received an unrelated packet on endpoint {:?} while sending a KEEPALIVE packet",
-                    rx_endpoint,
-                );
-                let busy_error = CtapHid::<E>::busy_error(received_cid);
-                // Don't send errors from other channels on the active channel.
-                let _ = send_packets(env, rx_endpoint, busy_error);
-            } else if is_cancel(&processed_packet) {
-                // Ignored, CANCEL specification says: "the authenticator MUST NOT reply"
-                debug_ctap!(env, "User presence check cancelled");
-                return Err(UserPresenceError::Canceled.into());
-            } else {
-                // Ignored. A client shouldn't try to talk to us on this channel yet.
-                debug_ctap!(env, "Discarded packet while checking user presence.");
+            match hid_target {
+                Some((cid, endpoint)) if rx_endpoint == endpoint && received_cid == cid => {
+                    if is_cancel(&processed_packet) {
+                        // Ignored, CANCEL specification says: "the authenticator MUST NOT reply"
+                        debug_ctap!(env, "User presence check cancelled");
+                        return Err(UserPresenceError::Canceled.into());
+                    } else {
+                        // Ignored. A client shouldn't try to talk to us on this channel yet.
+                        debug_ctap!(env, "Discarded packet while checking user presence.");
+                    }
+                }
+                _ => {
+                    debug_ctap!(
+                        env,
+                        "Received an unrelated packet on endpoint {:?} while checking user presence",
+                        rx_endpoint,
+                    );
+                    let busy_error = CtapHid::<E>::busy_error(received_cid);
+                    // Don't send errors from other channels on the active channel.
+                    let _ = send_packets(env, rx_endpoint, busy_error);
+                }
             }
         }
     }
-    if matches!(up_status, Err(UserPresenceError::Timeout)) {
+    if matches!(up_status, Err(UserPresenceError::Timeout))
+        && let Some((cid, endpoint)) = hid_target
+    {
         let keepalive_msg = CtapHid::<E>::keepalive(cid, KeepaliveStatus::UpNeeded);
         send_packets(env, endpoint, keepalive_msg)?;
     }
@@ -492,6 +501,7 @@ pub fn check_user_presence<E: Env>(env: &mut E, channel: Channel) -> CtapResult<
     {
         let (cid, transport) = match channel {
             Channel::MainHid(cid) => (cid, Transport::MainHid),
+            Channel::Ccid => return Ok(()),
             #[cfg(feature = "vendor_hid")]
             Channel::VendorHid(cid) => (cid, Transport::VendorHid),
         };
@@ -536,13 +546,18 @@ pub fn check_user_presence<E: Env>(env: &mut E, channel: Channel) -> CtapResult<
     const TIMEOUT_ERROR: Ctap2StatusCode = Ctap2StatusCode::CTAP2_ERR_USER_ACTION_TIMEOUT;
 
     env.user_presence().check_init();
-    let (cid, transport) = match channel {
-        Channel::MainHid(cid) => (cid, Transport::MainHid),
+    match channel {
+        Channel::MainHid(cid) => {
+            let keepalive_msg = CtapHid::<E>::keepalive(cid, KeepaliveStatus::UpNeeded);
+            let _ = send_packets(env, Transport::MainHid.usb_endpoint(), keepalive_msg);
+        }
+        Channel::Ccid => {}
         #[cfg(feature = "vendor_hid")]
-        Channel::VendorHid(cid) => (cid, Transport::VendorHid),
-    };
-    let keepalive_msg = CtapHid::<E>::keepalive(cid, KeepaliveStatus::UpNeeded);
-    let _ = send_packets(env, transport.usb_endpoint(), keepalive_msg);
+        Channel::VendorHid(cid) => {
+            let keepalive_msg = CtapHid::<E>::keepalive(cid, KeepaliveStatus::UpNeeded);
+            let _ = send_packets(env, Transport::VendorHid.usb_endpoint(), keepalive_msg);
+        }
+    }
     let loop_timer = env.clock().make_timer(TOUCH_TIMEOUT_MS);
 
     // We don't use the '?' operator to always reach check_complete(...).
@@ -890,7 +905,7 @@ impl<E: Env> CtapState<E> {
             (_, _) => self.stateful_command_permission.clear(),
         }
         match channel {
-            Channel::MainHid(_) => self.process_fido_command(env, command, channel),
+            Channel::MainHid(_) | Channel::Ccid => self.process_fido_command(env, command, channel),
             #[cfg(feature = "vendor_hid")]
             Channel::VendorHid(_) => self.process_vendor_command(env, command),
         }
@@ -2171,6 +2186,7 @@ impl<E: Env> CtapState<E> {
         {
             let (cid, transport) = match channel {
                 Channel::MainHid(cid) => (cid, Transport::MainHid),
+                Channel::Ccid => return Ok(ResponseData::AuthenticatorSelection),
                 #[cfg(feature = "vendor_hid")]
                 Channel::VendorHid(cid) => (cid, Transport::VendorHid),
             };
@@ -2244,6 +2260,11 @@ impl<E: Env> CtapState<E> {
     #[cfg(feature = "ctap1")]
     pub fn u2f_needs_user_presence(&mut self, env: &mut E) -> bool {
         self.u2f_up_state.is_up_needed(env)
+    }
+
+    pub fn rearm_reset_permission(&mut self, env: &mut E) {
+        self.stateful_command_permission = StatefulPermission::new_reset(env);
+        self.client_pin.clear_power_cycle_state();
     }
 }
 

@@ -165,12 +165,12 @@ fn check_fingerprint_loop<E: Env>(
     } else {
         1
     };
-    let (cid, transport) = match channel {
-        Channel::MainHid(cid) => (cid, Transport::MainHid),
+    let hid_target = match channel {
+        Channel::MainHid(cid) => Some((cid, Transport::MainHid.usb_endpoint())),
+        Channel::Ccid => None,
         #[cfg(feature = "vendor_hid")]
-        Channel::VendorHid(cid) => (cid, Transport::VendorHid),
+        Channel::VendorHid(cid) => Some((cid, Transport::VendorHid.usb_endpoint())),
     };
-    let endpoint = transport.usb_endpoint();
 
     // We need to give the user time to touch the device during UV.
     // Also, on Windows, it seems we need to send KEEPALIVEs to
@@ -194,8 +194,11 @@ fn check_fingerprint_loop<E: Env>(
                     }
                     FingerprintCheckError::Timeout => {
                         // Send a KEEPALIVE to avoid timeouts on Windows.
-                        let keepalive_msg = CtapHid::<E>::keepalive(cid, KeepaliveStatus::UpNeeded);
-                        send_packets(env, endpoint, keepalive_msg)?;
+                        if let Some((cid, endpoint)) = hid_target {
+                            let keepalive_msg =
+                                CtapHid::<E>::keepalive(cid, KeepaliveStatus::UpNeeded);
+                            send_packets(env, endpoint, keepalive_msg)?;
+                        }
                     }
                 }
             }
