@@ -11,6 +11,8 @@ ALGS = [
     ("ES384", -35),
     ("ES512", -36),
     ("ES256K", -47),
+    ("ESB384", -267),
+    ("ESB512", -268),
     ("EdDSA (Ed25519)", -8),
     ("Ed448", -53),
     ("ML-DSA-44", -48),
@@ -22,6 +24,8 @@ ALGS = [
     ("ML-DSA-44-Ed25519", -57),
     ("ML-DSA-65-Ed25519", -58),
     ("ML-DSA-87-Ed448", -59),
+    ("FN-DSA-512", -60),
+    ("FN-DSA-1024", -61),
     ("RS256", -257),
 ]
 
@@ -126,9 +130,25 @@ def main():
                 if alg in COMPOSITE_SPECS:
                     verify_composite(alg, raw_cose, sig_data, assertion.signature)
                     verify_status = "PASS (PQ+T)"
-                elif alg in (-48, -49, -50):
+                elif alg in (-48, -49, -50, -60, -61):
                     assert raw_cose[1] == 7 and raw_cose[3] == alg
                     verify_status = "PASS (AKP)"
+                elif alg == -267:
+                    assert raw_cose[1] == 2 and raw_cose[3] == -267 and raw_cose[-1] == 258
+                    assert len(raw_cose[-2]) == 48 and len(raw_cose[-3]) == 48
+                    vk = ec.EllipticCurvePublicKey.from_encoded_point(
+                        ec.BrainpoolP384R1(), b"\x04" + raw_cose[-2] + raw_cose[-3]
+                    )
+                    vk.verify(assertion.signature, sig_data, ec.ECDSA(hashes.SHA384()))
+                    verify_status = "PASS"
+                elif alg == -268:
+                    assert raw_cose[1] == 2 and raw_cose[3] == -268 and raw_cose[-1] == 259
+                    assert len(raw_cose[-2]) == 64 and len(raw_cose[-3]) == 64
+                    vk = ec.EllipticCurvePublicKey.from_encoded_point(
+                        ec.BrainpoolP512R1(), b"\x04" + raw_cose[-2] + raw_cose[-3]
+                    )
+                    vk.verify(assertion.signature, sig_data, ec.ECDSA(hashes.SHA512()))
+                    verify_status = "PASS"
                 elif alg == -53:
                     vk = ed448.Ed448PublicKey.from_public_bytes(raw_cose[-2])
                     vk.verify(assertion.signature, sig_data)
@@ -149,7 +169,7 @@ def main():
 
     print("-" * 86)
     if all_passed:
-        print("ALL 16 ALGORITHMS TESTED SUCCESSFULLY!")
+        print(f"ALL {len(ALGS)} ALGORITHMS TESTED SUCCESSFULLY!")
     else:
         print("SOME ALGORITHMS FAILED.")
 

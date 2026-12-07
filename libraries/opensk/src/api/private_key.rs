@@ -23,6 +23,8 @@ use crate::api::crypto::es384::Es384SecretKey;
 use crate::api::crypto::es512::Es512SecretKey;
 #[cfg(feature = "es256k")]
 use crate::api::crypto::es256k::Es256kSecretKey;
+#[cfg(feature = "brainpool")]
+use crate::api::crypto::brainpool::{Esb384SecretKey, Esb512SecretKey};
 #[cfg(feature = "mldsa")]
 use crate::api::crypto::mldsa::{MlDsaSecretKey, MlDsaVariant};
 #[cfg(feature = "fndsa")]
@@ -51,6 +53,10 @@ pub enum PrivateKey<E: Env> {
     Es512(Es512SecretKey),
     #[cfg(feature = "es256k")]
     Es256k(Es256kSecretKey),
+    #[cfg(feature = "brainpool")]
+    Esb384(Esb384SecretKey),
+    #[cfg(feature = "brainpool")]
+    Esb512(Esb512SecretKey),
     #[cfg(feature = "ed25519")]
     Ed25519(Ed25519Sk<E>),
     #[cfg(feature = "ed448")]
@@ -77,6 +83,10 @@ impl<E: Env> PartialEq for PrivateKey<E> {
             (PrivateKey::Es512(key1), PrivateKey::Es512(key2)) => key1 == key2,
             #[cfg(feature = "es256k")]
             (PrivateKey::Es256k(key1), PrivateKey::Es256k(key2)) => key1 == key2,
+            #[cfg(feature = "brainpool")]
+            (PrivateKey::Esb384(key1), PrivateKey::Esb384(key2)) => key1 == key2,
+            #[cfg(feature = "brainpool")]
+            (PrivateKey::Esb512(key1), PrivateKey::Esb512(key2)) => key1 == key2,
             #[cfg(feature = "ed25519")]
             (PrivateKey::Ed25519(key1), PrivateKey::Ed25519(key2)) => {
                 key1.export() == key2.export()
@@ -95,6 +105,7 @@ impl<E: Env> PartialEq for PrivateKey<E> {
                 feature = "es384",
                 feature = "es512",
                 feature = "es256k",
+                feature = "brainpool",
                 feature = "ed25519",
                 feature = "ed448",
                 feature = "mldsa",
@@ -122,6 +133,10 @@ impl<E: Env> PrivateKey<E> {
             SignatureAlgorithm::Es512 => Self::Es512(Es512SecretKey::random(env.rng())),
             #[cfg(feature = "es256k")]
             SignatureAlgorithm::Es256k => Self::Es256k(Es256kSecretKey::random(env.rng())),
+            #[cfg(feature = "brainpool")]
+            SignatureAlgorithm::Esb384 => Self::Esb384(Esb384SecretKey::random(env.rng())),
+            #[cfg(feature = "brainpool")]
+            SignatureAlgorithm::Esb512 => Self::Esb512(Esb512SecretKey::random(env.rng())),
             #[cfg(feature = "ed25519")]
             SignatureAlgorithm::Eddsa => Self::Ed25519(Ed25519Sk::<E>::random(env.rng())),
             #[cfg(feature = "ed448")]
@@ -206,6 +221,16 @@ impl<E: Env> PrivateKey<E> {
                 let (x, y) = key.public_key_coordinates();
                 CoseKey::from_es256k_public_key(x, y)
             }
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb384(key) => {
+                let (x, y) = key.public_key_coordinates();
+                CoseKey::from_esb384_public_key(x, y)
+            }
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb512(key) => {
+                let (x, y) = key.public_key_coordinates();
+                CoseKey::from_esb512_public_key(x, y)
+            }
             #[cfg(feature = "ed25519")]
             PrivateKey::Ed25519(key) => CoseKey::from_ed25519_public_key::<E>(key.public_key()),
             #[cfg(feature = "ed448")]
@@ -243,6 +268,10 @@ impl<E: Env> PrivateKey<E> {
             PrivateKey::Es512(key) => key.sign_der(message),
             #[cfg(feature = "es256k")]
             PrivateKey::Es256k(key) => key.sign_der(message),
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb384(key) => key.sign_der(message),
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb512(key) => key.sign_der(message),
             #[cfg(feature = "ed25519")]
             PrivateKey::Ed25519(key) => key.sign(message).to_bytes(),
             #[cfg(feature = "ed448")]
@@ -268,6 +297,10 @@ impl<E: Env> PrivateKey<E> {
             PrivateKey::Es512(_) => SignatureAlgorithm::Es512,
             #[cfg(feature = "es256k")]
             PrivateKey::Es256k(_) => SignatureAlgorithm::Es256k,
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb384(_) => SignatureAlgorithm::Esb384,
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb512(_) => SignatureAlgorithm::Esb512,
             #[cfg(feature = "ed25519")]
             PrivateKey::Ed25519(_) => SignatureAlgorithm::Eddsa,
             #[cfg(feature = "ed448")]
@@ -307,6 +340,10 @@ impl<E: Env> PrivateKey<E> {
             PrivateKey::Es512(key) => key.export(),
             #[cfg(feature = "es256k")]
             PrivateKey::Es256k(key) => key.export(),
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb384(key) => key.export(),
+            #[cfg(feature = "brainpool")]
+            PrivateKey::Esb512(key) => key.export(),
             #[cfg(feature = "ed25519")]
             PrivateKey::Ed25519(key) => key.export(),
             #[cfg(feature = "ed448")]
@@ -351,6 +388,14 @@ impl<E: Env> PrivateKey<E> {
             #[cfg(feature = "es256k")]
             SignatureAlgorithm::Es256k => Es256kSecretKey::import(&wrapped_bytes)
                 .map(PrivateKey::Es256k)
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "brainpool")]
+            SignatureAlgorithm::Esb384 => Esb384SecretKey::import(&wrapped_bytes)
+                .map(PrivateKey::Esb384)
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "brainpool")]
+            SignatureAlgorithm::Esb512 => Esb512SecretKey::import(&wrapped_bytes)
+                .map(PrivateKey::Esb512)
                 .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
             #[cfg(feature = "ed25519")]
             SignatureAlgorithm::Eddsa => Ed25519Sk::<E>::import(&wrapped_bytes)
@@ -550,6 +595,15 @@ mod test {
     fn test_es256k_private_key_from_to_cbor() {
         test_private_key_from_to_cbor(SignatureAlgorithm::Es256k);
         test_private_key_signature_algorithm(SignatureAlgorithm::Es256k);
+    }
+
+    #[test]
+    #[cfg(feature = "brainpool")]
+    fn test_brainpool_private_key_from_to_cbor() {
+        test_private_key_from_to_cbor(SignatureAlgorithm::Esb384);
+        test_private_key_signature_algorithm(SignatureAlgorithm::Esb384);
+        test_private_key_from_to_cbor(SignatureAlgorithm::Esb512);
+        test_private_key_signature_algorithm(SignatureAlgorithm::Esb512);
     }
 
     #[test]

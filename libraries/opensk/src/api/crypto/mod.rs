@@ -23,6 +23,8 @@ pub mod es384;
 pub mod es512;
 #[cfg(feature = "es256k")]
 pub mod es256k;
+#[cfg(feature = "brainpool")]
+pub mod brainpool;
 #[cfg(feature = "rs256")]
 pub mod rs256;
 #[cfg(feature = "software_crypto")]

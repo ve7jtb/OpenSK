@@ -94,6 +94,10 @@ pub const FN_DSA_512_ALGORITHM: i64 = -60;
 pub const FN_DSA_1024_ALGORITHM: i64 = -61;
 #[cfg(any(test, feature = "rs256"))]
 pub const RS256_ALGORITHM: i64 = -257;
+#[cfg(any(test, feature = "brainpool"))]
+pub const ESB384_ALGORITHM: i64 = -267;
+#[cfg(any(test, feature = "brainpool"))]
+pub const ESB512_ALGORITHM: i64 = -268;
 
 /// The maximum length of a Relying Party ID, in bytes.
 ///
@@ -681,6 +685,10 @@ pub enum SignatureAlgorithm {
     Es512 = ES512_ALGORITHM as isize,
     #[cfg(feature = "es256k")]
     Es256k = ES256K_ALGORITHM as isize,
+    #[cfg(feature = "brainpool")]
+    Esb384 = ESB384_ALGORITHM as isize,
+    #[cfg(feature = "brainpool")]
+    Esb512 = ESB512_ALGORITHM as isize,
     #[cfg(feature = "mldsa")]
     MlDsa44 = ML_DSA_44_ALGORITHM as isize,
     #[cfg(feature = "mldsa")]
@@ -752,6 +760,10 @@ impl From<i64> for SignatureAlgorithm {
             ES512_ALGORITHM => SignatureAlgorithm::Es512,
             #[cfg(feature = "es256k")]
             ES256K_ALGORITHM => SignatureAlgorithm::Es256k,
+            #[cfg(feature = "brainpool")]
+            ESB384_ALGORITHM => SignatureAlgorithm::Esb384,
+            #[cfg(feature = "brainpool")]
+            ESB512_ALGORITHM => SignatureAlgorithm::Esb512,
             #[cfg(feature = "mldsa")]
             ML_DSA_44_ALGORITHM => SignatureAlgorithm::MlDsa44,
             #[cfg(feature = "mldsa")]
@@ -1024,6 +1036,10 @@ impl CoseKey {
     const P_521_CURVE: i64 = 3;
     #[cfg(any(test, feature = "es256k"))]
     const SECP256K1_CURVE: i64 = 8;
+    #[cfg(any(test, feature = "brainpool"))]
+    const BRAINPOOL_P384R1_CURVE: i64 = 258;
+    #[cfg(any(test, feature = "brainpool"))]
+    const BRAINPOOL_P512R1_CURVE: i64 = 259;
     #[cfg(any(test, feature = "ed25519"))]
     const ED25519_CURVE: i64 = 6;
     #[cfg(any(test, feature = "ed448"))]
@@ -1124,6 +1140,46 @@ impl CoseKey {
             algorithm: ES256K_ALGORITHM,
             key_type: CoseKey::EC2_KEY_TYPE,
             curve: CoseKey::SECP256K1_CURVE,
+        }
+    }
+
+    #[cfg(feature = "brainpool")]
+    pub fn from_esb384_public_key(
+        x_bytes: [u8; crate::api::crypto::brainpool::ESB384_FIELD_SIZE],
+        y_bytes: [u8; crate::api::crypto::brainpool::ESB384_FIELD_SIZE],
+    ) -> Self {
+        CoseKey {
+            x_bytes: x_bytes.to_vec(),
+            y_bytes: Some(y_bytes.to_vec()),
+            #[cfg(any(feature = "mldsa", feature = "fndsa"))]
+            akp_pub: None,
+            #[cfg(feature = "rs256")]
+            rsa_n: None,
+            #[cfg(feature = "rs256")]
+            rsa_e: None,
+            algorithm: ESB384_ALGORITHM,
+            key_type: CoseKey::EC2_KEY_TYPE,
+            curve: CoseKey::BRAINPOOL_P384R1_CURVE,
+        }
+    }
+
+    #[cfg(feature = "brainpool")]
+    pub fn from_esb512_public_key(
+        x_bytes: [u8; crate::api::crypto::brainpool::ESB512_FIELD_SIZE],
+        y_bytes: [u8; crate::api::crypto::brainpool::ESB512_FIELD_SIZE],
+    ) -> Self {
+        CoseKey {
+            x_bytes: x_bytes.to_vec(),
+            y_bytes: Some(y_bytes.to_vec()),
+            #[cfg(any(feature = "mldsa", feature = "fndsa"))]
+            akp_pub: None,
+            #[cfg(feature = "rs256")]
+            rsa_n: None,
+            #[cfg(feature = "rs256")]
+            rsa_e: None,
+            algorithm: ESB512_ALGORITHM,
+            key_type: CoseKey::EC2_KEY_TYPE,
+            curve: CoseKey::BRAINPOOL_P512R1_CURVE,
         }
     }
 
@@ -1453,6 +1509,36 @@ impl TryFrom<cbor::Value> for CoseKey {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }
                 if key_type != CoseKey::EC2_KEY_TYPE || curve != CoseKey::SECP256K1_CURVE {
+                    return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
+                }
+                if y_bytes.is_none() {
+                    return Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER);
+                }
+            }
+            #[cfg(feature = "brainpool")]
+            ESB384_ALGORITHM => {
+                use crate::api::crypto::brainpool::ESB384_FIELD_SIZE;
+                if x_bytes.len() != ESB384_FIELD_SIZE
+                    || y_bytes.as_ref().is_some_and(|y| y.len() != ESB384_FIELD_SIZE)
+                {
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+                }
+                if key_type != CoseKey::EC2_KEY_TYPE || curve != CoseKey::BRAINPOOL_P384R1_CURVE {
+                    return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
+                }
+                if y_bytes.is_none() {
+                    return Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER);
+                }
+            }
+            #[cfg(feature = "brainpool")]
+            ESB512_ALGORITHM => {
+                use crate::api::crypto::brainpool::ESB512_FIELD_SIZE;
+                if x_bytes.len() != ESB512_FIELD_SIZE
+                    || y_bytes.as_ref().is_some_and(|y| y.len() != ESB512_FIELD_SIZE)
+                {
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+                }
+                if key_type != CoseKey::EC2_KEY_TYPE || curve != CoseKey::BRAINPOOL_P512R1_CURVE {
                     return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
                 }
                 if y_bytes.is_none() {
@@ -2827,6 +2913,33 @@ mod test {
         assert_eq!(cose_key.algorithm, ES256K_ALGORITHM);
         let cbor_val = cbor::Value::from(cose_key.clone());
         assert_eq!(CoseKey::try_from(cbor_val), Ok(cose_key));
+    }
+
+    #[test]
+    #[cfg(feature = "brainpool")]
+    fn test_from_cose_key_brainpool() {
+        use crate::api::crypto::brainpool::{Esb384SecretKey, Esb512SecretKey};
+        let mut env = TestEnv::default();
+
+        let sk384 = Esb384SecretKey::random(env.rng());
+        let (x384, y384) = sk384.public_key_coordinates();
+        let cose384 = CoseKey::from_esb384_public_key(x384, y384);
+        assert_eq!(cose384.x_bytes, x384);
+        assert_eq!(cose384.y_bytes, Some(y384.to_vec()));
+        assert_eq!(cose384.algorithm, ESB384_ALGORITHM);
+        assert_eq!(cose384.curve, CoseKey::BRAINPOOL_P384R1_CURVE);
+        let cbor384 = cbor::Value::from(cose384.clone());
+        assert_eq!(CoseKey::try_from(cbor384), Ok(cose384));
+
+        let sk512 = Esb512SecretKey::random(env.rng());
+        let (x512, y512) = sk512.public_key_coordinates();
+        let cose512 = CoseKey::from_esb512_public_key(x512, y512);
+        assert_eq!(cose512.x_bytes, x512);
+        assert_eq!(cose512.y_bytes, Some(y512.to_vec()));
+        assert_eq!(cose512.algorithm, ESB512_ALGORITHM);
+        assert_eq!(cose512.curve, CoseKey::BRAINPOOL_P512R1_CURVE);
+        let cbor512 = cbor::Value::from(cose512.clone());
+        assert_eq!(CoseKey::try_from(cbor512), Ok(cose512));
     }
 
     #[test]

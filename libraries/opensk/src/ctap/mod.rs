@@ -141,6 +141,18 @@ pub const ES256K_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialP
     alg: SignatureAlgorithm::Es256k,
 };
 
+#[cfg(feature = "brainpool")]
+pub const ESB384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Esb384,
+};
+
+#[cfg(feature = "brainpool")]
+pub const ESB512_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Esb512,
+};
+
 #[cfg(feature = "ed25519")]
 pub const EDDSA_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
     cred_type: PublicKeyCredentialType::PublicKey,
@@ -235,6 +247,10 @@ const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     ES512_CRED_PARAM,
     #[cfg(feature = "es256k")]
     ES256K_CRED_PARAM,
+    #[cfg(feature = "brainpool")]
+    ESB384_CRED_PARAM,
+    #[cfg(feature = "brainpool")]
+    ESB512_CRED_PARAM,
     #[cfg(feature = "ed25519")]
     EDDSA_CRED_PARAM,
     #[cfg(feature = "ed448")]
@@ -6997,6 +7013,133 @@ mod test {
             post_change_resp,
             Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
         );
+    }
+
+    #[test]
+    #[cfg(feature = "brainpool")]
+    fn test_brainpool_make_credential_and_get_assertion() {
+        use crate::api::crypto::brainpool::{
+            ESB384_FIELD_SIZE, ESB512_FIELD_SIZE, Esb384PublicKey, Esb512PublicKey,
+        };
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        for cred_param in [ESB384_CRED_PARAM, ESB512_CRED_PARAM] {
+            for rk in [false, true] {
+                let mut make_params = create_minimal_make_credential_parameters();
+                make_params.pub_key_cred_params = vec![cred_param.clone()];
+                make_params.options.rk = rk;
+                let expected_cdh = make_params.client_data_hash.clone();
+                let make_resp = ctap_state
+                    .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+                    .unwrap();
+                let (cred_id, cose_key_bytes, make_auth_data, att_stmt) = match make_resp {
+                    ResponseData::AuthenticatorMakeCredential(r) => {
+                        let offset = 37 + env.persist().aaguid().unwrap().len();
+                        let cred_id_len =
+                            u16::from_be_bytes([r.auth_data[offset], r.auth_data[offset + 1]])
+                                as usize;
+                        let cred_id = r.auth_data[offset + 2..offset + 2 + cred_id_len].to_vec();
+                        let cose_key_bytes = r.auth_data[offset + 2 + cred_id_len..].to_vec();
+                        (cred_id, cose_key_bytes, r.auth_data, r.att_stmt)
+                    }
+                    _ => panic!("Expected AuthenticatorMakeCredential"),
+                };
+
+                let cose_val = cbor_read(&cose_key_bytes).unwrap();
+                let cose_key = CoseKey::try_from(cose_val.clone()).unwrap();
+                assert_eq!(cbor::Value::from(cose_key), cose_val);
+                let cose_map = cose_val.extract_map().unwrap();
+                let x_vec = cose_map
+                    .iter()
+                    .find(|(k, _)| *k == cbor::Value::from(-2i64))
+                    .unwrap()
+                    .1
+                    .clone()
+                    .extract_byte_string()
+                    .unwrap();
+                let y_vec = cose_map
+                    .iter()
+                    .find(|(k, _)| *k == cbor::Value::from(-3i64))
+                    .unwrap()
+                    .1
+                    .clone()
+                    .extract_byte_string()
+                    .unwrap();
+
+                // Verify surrogate self-attestation signature when no batch cert is provisioned.
+                if att_stmt.x5c.is_none() && att_stmt.mtc_cert.is_none() {
+                    assert_eq!(att_stmt.alg, cred_param.alg as i64);
+                    let mut att_signed = make_auth_data;
+                    att_signed.extend_from_slice(&expected_cdh);
+                    match cred_param.alg {
+                        SignatureAlgorithm::Esb384 => {
+                            let x: [u8; ESB384_FIELD_SIZE] = x_vec.as_slice().try_into().unwrap();
+                            let y: [u8; ESB384_FIELD_SIZE] = y_vec.as_slice().try_into().unwrap();
+                            let pk = Esb384PublicKey::from_coordinates(&x, &y).unwrap();
+                            assert!(pk.verify_der(&att_signed, &att_stmt.sig));
+                        }
+                        SignatureAlgorithm::Esb512 => {
+                            let x: [u8; ESB512_FIELD_SIZE] = x_vec.as_slice().try_into().unwrap();
+                            let y: [u8; ESB512_FIELD_SIZE] = y_vec.as_slice().try_into().unwrap();
+                            let pk = Esb512PublicKey::from_coordinates(&x, &y).unwrap();
+                            assert!(pk.verify_der(&att_signed, &att_stmt.sig));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                let get_params = AuthenticatorGetAssertionParameters {
+                    rp_id: String::from("example.com"),
+                    client_data_hash: vec![0xAB; 32],
+                    allow_list: if rk {
+                        None
+                    } else {
+                        Some(vec![PublicKeyCredentialDescriptor {
+                            key_type: PublicKeyCredentialType::PublicKey,
+                            key_id: cred_id.clone(),
+                            transports: None,
+                        }])
+                    },
+                    extensions: Default::default(),
+                    options: GetAssertionOptions {
+                        up: true,
+                        uv: false,
+                    },
+                    pin_uv_auth_param: None,
+                    pin_uv_auth_protocol: None,
+                };
+                let get_resp = ctap_state
+                    .process_get_assertion(&mut env, get_params, DUMMY_CHANNEL)
+                    .unwrap();
+                match get_resp {
+                    ResponseData::AuthenticatorGetAssertion(r) => {
+                        let mut signed_data = r.auth_data.clone();
+                        signed_data.extend_from_slice(&[0xAB; 32]);
+                        match cred_param.alg {
+                            SignatureAlgorithm::Esb384 => {
+                                let x: [u8; ESB384_FIELD_SIZE] =
+                                    x_vec.as_slice().try_into().unwrap();
+                                let y: [u8; ESB384_FIELD_SIZE] =
+                                    y_vec.as_slice().try_into().unwrap();
+                                let pk = Esb384PublicKey::from_coordinates(&x, &y).unwrap();
+                                assert!(pk.verify_der(&signed_data, &r.signature));
+                            }
+                            SignatureAlgorithm::Esb512 => {
+                                let x: [u8; ESB512_FIELD_SIZE] =
+                                    x_vec.as_slice().try_into().unwrap();
+                                let y: [u8; ESB512_FIELD_SIZE] =
+                                    y_vec.as_slice().try_into().unwrap();
+                                let pk = Esb512PublicKey::from_coordinates(&x, &y).unwrap();
+                                assert!(pk.verify_der(&signed_data, &r.signature));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => panic!("Expected AuthenticatorGetAssertion"),
+                }
+            }
+        }
     }
 }
 

@@ -233,6 +233,8 @@ def sync_mds_metadata_files(
         "secp384r1_ecdsa_sha384_raw",
         "secp521r1_ecdsa_sha512_raw",
         "secp256k1_ecdsa_sha256_raw",
+        "brainpoolp384r1_ecdsa_sha384_raw",
+        "brainpoolp512r1_ecdsa_sha512_raw",
         "ed25519_eddsa_sha512_raw",
         "ed448_eddsa_shake256_raw",
         "mldsa44_mldsa_raw",
@@ -250,7 +252,7 @@ def sync_mds_metadata_files(
     ]
     canonical_get_info_algs = [
         {"type": "public-key", "alg": alg_id}
-        for alg_id in [-7, -35, -36, -47, -8, -53, -48, -49, -50, -54, -55, -56, -57, -58, -59, -60, -61, -257]
+        for alg_id in [-7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -54, -55, -56, -57, -58, -59, -60, -61, -257]
     ]
     canonical_extensions = [
         "hmac-secret",
