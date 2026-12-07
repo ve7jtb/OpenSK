@@ -1518,7 +1518,7 @@ impl<E: Env> CtapState<E> {
                     PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
                         .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                 let alg = attestation_key.signature_algorithm() as i64;
-                let sig = attestation_key.sign_and_encode(&signature_data)?;
+                let sig = attestation_key.sign_and_encode(env.rng(), &signature_data)?;
                 // WebAuthn Level 4 §8.10: `attStmt.mtcCert` on the wire is always the
                 // ultra-compact 2-field `mtcKeyRef` (`{ caId, serial }`).
                 let wire_mtc_cert = mtc_att.cert.to_key_ref();
@@ -1543,7 +1543,7 @@ impl<E: Env> CtapState<E> {
                         PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
                             .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                     let alg = attestation_key.signature_algorithm() as i64;
-                    let sig = attestation_key.sign_and_encode(&signature_data)?;
+                    let sig = attestation_key.sign_and_encode(env.rng(), &signature_data)?;
                     (
                         String::from("packed"),
                         alg,
@@ -1564,7 +1564,7 @@ impl<E: Env> CtapState<E> {
                     let classical_att_key = PrivateKey::<E>::from_attestation_bytes(&c_key)
                         .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                     let c_alg = classical_att_key.signature_algorithm() as i64;
-                    let c_sig = classical_att_key.sign_and_encode(&signature_data)?;
+                    let c_sig = classical_att_key.sign_and_encode(env.rng(), &signature_data)?;
                     (
                         String::from("packed"),
                         c_alg,
@@ -1587,7 +1587,7 @@ impl<E: Env> CtapState<E> {
                         PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
                             .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                     let alg = attestation_key.signature_algorithm() as i64;
-                    let sig = attestation_key.sign_and_encode(&signature_data)?;
+                    let sig = attestation_key.sign_and_encode(env.rng(), &signature_data)?;
                     (
                         String::from("packed"),
                         alg,
@@ -1600,7 +1600,7 @@ impl<E: Env> CtapState<E> {
                 _ => (
                     String::from("packed"),
                     algorithm as i64,
-                    private_key.sign_and_encode(&signature_data)?,
+                    private_key.sign_and_encode(env.rng(), &signature_data)?,
                     None,
                     None,
                     None,
@@ -1751,7 +1751,7 @@ impl<E: Env> CtapState<E> {
 
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
-        let signature = private_key.sign_and_encode(&signature_data)?;
+        let signature = private_key.sign_and_encode(env.rng(), &signature_data)?;
 
         let cred_desc = PublicKeyCredentialDescriptor {
             key_type: PublicKeyCredentialType::PublicKey,

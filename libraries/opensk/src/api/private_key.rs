@@ -259,7 +259,8 @@ impl<E: Env> PrivateKey<E> {
     }
 
     /// Returns the encoded signature for a given message.
-    pub fn sign_and_encode(&self, message: &[u8]) -> CtapResult<Vec<u8>> {
+    #[cfg_attr(not(feature = "brainpool"), allow(unused_variables))]
+    pub fn sign_and_encode(&self, rng: &mut E::Rng, message: &[u8]) -> CtapResult<Vec<u8>> {
         Ok(match self {
             PrivateKey::Ecdsa(key) => key.sign(message).to_der(),
             #[cfg(feature = "es384")]
@@ -269,9 +270,9 @@ impl<E: Env> PrivateKey<E> {
             #[cfg(feature = "es256k")]
             PrivateKey::Es256k(key) => key.sign_der(message),
             #[cfg(feature = "brainpool")]
-            PrivateKey::Esb384(key) => key.sign_der(message),
+            PrivateKey::Esb384(key) => key.sign_der(rng, message),
             #[cfg(feature = "brainpool")]
-            PrivateKey::Esb512(key) => key.sign_der(message),
+            PrivateKey::Esb512(key) => key.sign_der(rng, message),
             #[cfg(feature = "ed25519")]
             PrivateKey::Ed25519(key) => key.sign(message).to_bytes(),
             #[cfg(feature = "ed448")]
@@ -538,7 +539,7 @@ mod test {
         let ecdsa_key = EcdsaSk::<TestEnv>::random(env.rng());
         let signature = ecdsa_key.sign(&message).to_der();
         let private_key = PrivateKey::<TestEnv>::Ecdsa(ecdsa_key);
-        assert_eq!(private_key.sign_and_encode(&message), Ok(signature));
+        assert_eq!(private_key.sign_and_encode(env.rng(), &message), Ok(signature));
     }
 
     fn test_private_key_signature_algorithm(signature_algorithm: SignatureAlgorithm) {
@@ -680,7 +681,7 @@ mod test {
         let message = [0x5A; 32];
 
         let sk44 = PrivateKey::<TestEnv>::new(&mut env, SignatureAlgorithm::MlDsa44);
-        let sig44 = sk44.sign_and_encode(&message).unwrap();
+        let sig44 = sk44.sign_and_encode(env.rng(), &message).unwrap();
         assert_eq!(sig44.len(), 2420);
         let cose44 = cbor::Value::from(sk44.get_pub_key().unwrap());
         assert_eq!(CoseKey::try_from(cose44), sk44.get_pub_key());

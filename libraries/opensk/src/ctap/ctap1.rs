@@ -291,7 +291,7 @@ impl Ctap1Command {
         let attestation_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
             .ok_or(Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
         let signature = attestation_key
-            .sign_and_encode(&signature_data)
+            .sign_and_encode(env.rng(), &signature_data)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
 
         response.extend(signature);
@@ -348,7 +348,7 @@ impl Ctap1Command {
         let private_key = PrivateKey::<E>::from_cbor(credential_source.wrapped_private_key)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
         let signature = private_key
-            .sign_and_encode(&signature_data)
+            .sign_and_encode(env.rng(), &signature_data)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
 
         let mut response = signature_data[application.len()..application.len() + 5].to_vec();

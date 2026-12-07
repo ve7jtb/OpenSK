@@ -73,6 +73,9 @@ ed448 = ["dep:shake"]
 es384 = ["dep:p384"]
 es512 = ["dep:p521", "sha2"]
 es256k = ["dep:k256", "sha2"]
+# EXPERIMENTAL: Brainpool P-384r1 (ESB384, -267) & P-512r1 (ESB512, -268) signing has not
+# undergone formal physical/microarchitectural side-channel audit; disable `--no-default-features`
+# or omit `brainpool` for non-experimental deployments.
 brainpool = ["dep:crypto-bigint", "sha2", "hmac"]
 mldsa = ["dep:ml-dsa"]
 pq_composite = ["mldsa", "es384", "ed25519", "ed448", "sha2"]

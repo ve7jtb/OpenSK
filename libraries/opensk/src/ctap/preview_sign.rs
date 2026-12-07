@@ -550,7 +550,7 @@ fn build_signing_key_att_obj<E: Env>(
             let att_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
                 .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
             let alg = att_key.signature_algorithm() as i64;
-            let sig = att_key.sign_and_encode(&sig_data)?;
+            let sig = att_key.sign_and_encode(env.rng(), &sig_data)?;
             let wire_mtc_cert = mtc_att.cert.to_key_ref();
             (
                 String::from(mtc::MTC_FORMAT_STR),
@@ -579,7 +579,7 @@ fn build_signing_key_att_obj<E: Env>(
                     String::from("packed"),
                     PackedAttestationStatement {
                         alg: att_key.signature_algorithm() as i64,
-                        sig: att_key.sign_and_encode(&sig_data)?,
+                        sig: att_key.sign_and_encode(env.rng(), &sig_data)?,
                         x5c: Some(vec![certificate]),
                         ecdaa_key_id: None,
                         pub_key: None,
@@ -602,7 +602,7 @@ fn build_signing_key_att_obj<E: Env>(
                     String::from("packed"),
                     PackedAttestationStatement {
                         alg: c_att_key.signature_algorithm() as i64,
-                        sig: c_att_key.sign_and_encode(&sig_data)?,
+                        sig: c_att_key.sign_and_encode(env.rng(), &sig_data)?,
                         x5c: Some(vec![c_x5c]),
                         ecdaa_key_id: None,
                         pub_key: None,
@@ -626,7 +626,7 @@ fn build_signing_key_att_obj<E: Env>(
                     String::from("packed"),
                     PackedAttestationStatement {
                         alg: att_key.signature_algorithm() as i64,
-                        sig: att_key.sign_and_encode(&sig_data)?,
+                        sig: att_key.sign_and_encode(env.rng(), &sig_data)?,
                         x5c: Some(vec![x5c_der]),
                         ecdaa_key_id: None,
                         pub_key: None,

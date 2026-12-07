@@ -15,6 +15,7 @@
 
 set -e
 
+# NOTE: `brainpool` (ESB384 / ESB512) is EXPERIMENTAL and pending formal side-channel review.
 FEATURES="ctap1,config-command,ed25519,ed448,es384,es512,es256k,brainpool,mldsa,pq-composite,rs256,fndsa,no-reset-restrictions,debug"
 
 usage() {

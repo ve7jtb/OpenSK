@@ -16,16 +16,38 @@
 //! and `brainpoolP512r1` (`ESB512`, COSE `alg: -268`, `crv: 259`) per RFC 5639, RFC 6979,
 //! and RFC 9864.
 //!
-//! Untwisted Brainpool `r1` curves have prime order ($h = 1$) and general $a \not\equiv -3 \pmod p$.
-//! Group operations use the complete, exception-free homogeneous projective formulas for
-//! prime-order short-Weierstrass curves with arbitrary $a$ from Renes, Costello, and Batina
-//! (Eurocrypt 2016, Algorithms 1 and 3) over constant-time Montgomery arithmetic (`crypto-bigint`).
+//! # EXPERIMENTAL — PENDING FORMAL SIDE-CHANNEL REVIEW
+//!
+//! **Security Notice:** This Brainpool (`ESB384` / `ESB512`) implementation is **experimental**
+//! and has **not** undergone formal physical side-channel (power/EM DPA/CPA) or microarchitectural
+//! audit. Keep Brainpool signing scoped to experimental, interoperability, and conformance testing
+//! environments until formal side-channel review is completed.
+//!
+//! ## Implemented Hardening Controls
+//! - **Complete Group Formulas:** Untwisted Brainpool `r1` curves have prime order ($h = 1$) and
+//!   general $a \not\equiv -3 \pmod p$. Point operations use complete, exception-free homogeneous
+//!   projective addition and doubling formulas from Renes, Costello, and Batina (Eurocrypt 2016,
+//!   Algorithms 1 and 3) over constant-time Montgomery arithmetic (`crypto-bigint`).
+//! - **Constant-Time Range & Low-S Checks:** All secret scalar/nonce range checks (`1 <= x < n`,
+//!   `1 <= z < p`) and low-`S` normalization use borrow-checked limb arithmetic (`Uint::sbb` +
+//!   `subtle::ConstantTimeEq` / `ConditionallySelectable`) rather than variable-time `Ord`.
+//! - **Hedged RFC 6979 §3.6 + Fixed-Batch Candidate Selection:** Production signing mixes fresh
+//!   per-signature RNG entropy (`extra_entropy`, RFC 6979 §3.6) into the HMAC-DRBG seed and
+//!   evaluates fixed 8-candidate constant-time Step `h` batches so the ~45% (`brainpoolP384r1`) /
+//!   ~33% (`brainpoolP512r1`) single-draw rejection rate does not branch per candidate or
+//!   correlate deterministically with `(d, h1)`.
+//! - **Projective `Z`-Blinding & Multiplicative Scalar/Inversion Blinding:** Production signing
+//!   randomizes the base point representation $(G_x \cdot z : G_y \cdot z : z)$ with random
+//!   $z \in [1, p - 1]$ before `[k]G`, and blinds modular inversion and secret-key multiplication
+//!   with random $b \in [1, n - 1]$ via $u = k \cdot b \bmod n$ and
+//!   $s = u^{-1} \cdot ((b \cdot z_h) + (b \cdot r) \cdot d) \bmod n$.
 
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{Ordering, compiler_fence};
 use crypto_bigint::modular::constant_mod::Residue;
-use crypto_bigint::{Encoding, U384, U512, impl_modulus};
+use crypto_bigint::{Encoding, Limb, U384, U512, Uint, impl_modulus};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha384, Sha512};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -37,7 +59,34 @@ pub const ESB384_FIELD_SIZE: usize = 48;
 /// Field coordinate and secret scalar size in bytes for `brainpoolP512r1` (512 bits = 64 bytes).
 pub const ESB512_FIELD_SIZE: usize = 64;
 
-/// Encodes positive big-endian `r` and `s` scalars into canonical ASN.1 DER
+/// Number of RFC 6979 Step `h` candidates evaluated per constant-time batch.
+/// Since `n / 2^384 ~= 0.55` (`ESB384`) and `n / 2^512 ~= 0.67` (`ESB512`), a fixed batch of 8
+/// succeeds in a single branchless pass for >99.83% (`ESB384`) and >99.98% (`ESB512`) of draws.
+const RFC6979_STEP_H_BATCH: usize = 8;
+
+/// Constant-time check that `1 <= val < max` without short-circuit limb comparisons.
+#[inline(always)]
+fn ct_in_range_1_to_max_exclusive<const LIMBS: usize>(
+    val: &Uint<LIMBS>,
+    max: &Uint<LIMBS>,
+) -> Choice {
+    let is_nonzero = !val.ct_eq(&Uint::<LIMBS>::ZERO);
+    let (_, borrow) = val.sbb(max, Limb::ZERO);
+    let is_lt_max = !borrow.ct_eq(&Limb::ZERO);
+    is_nonzero & is_lt_max
+}
+
+/// Volatile zeroization helper for stack-allocated `crypto_bigint::Uint` temporaries.
+#[inline(always)]
+fn zeroize_uint<const LIMBS: usize>(val: &mut Uint<LIMBS>) {
+    // SAFETY: `val` is a valid, aligned mutable reference to a plain-old-data `Uint<LIMBS>`.
+    unsafe {
+        core::ptr::write_volatile(val, Uint::<LIMBS>::ZERO);
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Encodes positive big-endian public signature scalars `r` and `s` into canonical ASN.1 DER
 /// `SEQUENCE { INTEGER r, INTEGER s }`.
 fn encode_ecdsa_der(r_be: &[u8], s_be: &[u8]) -> Vec<u8> {
     fn trim_positive_int(bytes: &[u8]) -> (&[u8], bool) {
@@ -206,6 +255,17 @@ macro_rules! define_brainpool_curve {
                     z: Fe::ONE,
                 };
 
+                /// Randomizes homogeneous projective coordinates `(X : Y : Z) -> (X*z : Y*z : Z*z)`
+                /// for non-zero `z_blind in F_p^*`.
+                #[inline(always)]
+                fn blind_with_z(&self, z_blind: Fe) -> Self {
+                    Self {
+                        x: self.x * z_blind,
+                        y: self.y * z_blind,
+                        z: self.z * z_blind,
+                    }
+                }
+
                 /// Renes–Costello–Batina (Eurocrypt 2016) Algorithm 1:
                 /// Complete prime-order short-Weierstrass addition for general $a$.
                 #[inline(never)]
@@ -321,7 +381,7 @@ macro_rules! define_brainpool_curve {
                     Some((ax, ay))
                 }
 
-                /// Validates and constructs an affine curve point from big-endian `(x, y)`.
+                /// Validates and constructs an affine curve point from public big-endian `(x, y)`.
                 fn from_affine_bytes(
                     x_bytes: &[u8; $FIELD_SIZE],
                     y_bytes: &[u8; $FIELD_SIZE],
@@ -343,31 +403,88 @@ macro_rules! define_brainpool_curve {
 
             /// Reduces an arbitrary `$FIELD_SIZE`-byte digest integer modulo subgroup order `n`.
             fn reduce_mod_n(int_val: &$Uint) -> $Uint {
-                // Since `p` and `n` have identical bit lengths (384 or 512 bits) and `n > 2^(bits-1)`,
-                // any `bits`-bit integer is `< 2n`, so at most one conditional subtraction of `n` is needed,
-                // which `Sc::new` performs in constant time via Montgomery conversion.
                 Sc::new(int_val).retrieve()
             }
 
-            /// RFC 6979 §3.2 deterministic ECDSA nonce generator for prime order `n` where
-            /// `qlen == hlen` (`384` bits with `SHA-384` or `512` bits with `SHA-512`).
+            /// Samples a uniform non-zero field element `z in [1, p - 1]` for projective Z-blinding.
+            fn sample_nonzero_fe(rng: &mut impl Rng) -> Fe {
+                let mut buf = [0u8; $FIELD_SIZE];
+                loop {
+                    rng.fill_bytes(&mut buf);
+                    let mut cand = <$Uint>::from_be_slice(&buf);
+                    if bool::from(ct_in_range_1_to_max_exclusive(&cand, &CURVE_P)) {
+                        let fe = Fe::new(&cand);
+                        zeroize_uint(&mut cand);
+                        buf.zeroize();
+                        return fe;
+                    }
+                    zeroize_uint(&mut cand);
+                }
+            }
+
+            /// Samples a uniform non-zero scalar `b in [1, n - 1]` for multiplicative blinding.
+            fn sample_nonzero_sc(rng: &mut impl Rng) -> Sc {
+                let mut buf = [0u8; $FIELD_SIZE];
+                loop {
+                    rng.fill_bytes(&mut buf);
+                    let mut cand = <$Uint>::from_be_slice(&buf);
+                    if bool::from(ct_in_range_1_to_max_exclusive(&cand, &CURVE_N)) {
+                        let sc = Sc::new(&cand);
+                        zeroize_uint(&mut cand);
+                        buf.zeroize();
+                        return sc;
+                    }
+                    zeroize_uint(&mut cand);
+                }
+            }
+
+            /// Derives a secret-dependent non-zero projective Z-blinding factor for
+            /// `public_key_coordinates(&self)` when no mutable RNG reference is passed.
+            fn derive_deterministic_z_blind(secret_d_be: &[u8; $FIELD_SIZE]) -> Fe {
+                let mut counter = 0u32;
+                loop {
+                    let mut mac =
+                        <Hmac<$Hash> as Mac>::new_from_slice(b"OpenSK-Brainpool-Projective-Z-Blind")
+                            .unwrap();
+                    mac.update(secret_d_be);
+                    mac.update(&counter.to_be_bytes());
+                    let tag = mac.finalize().into_bytes();
+                    let mut cand = <$Uint>::from_be_slice(&tag);
+                    if bool::from(ct_in_range_1_to_max_exclusive(&cand, &CURVE_P)) {
+                        let fe = Fe::new(&cand);
+                        zeroize_uint(&mut cand);
+                        return fe;
+                    }
+                    zeroize_uint(&mut cand);
+                    counter = counter.wrapping_add(1);
+                }
+            }
+
+            /// RFC 6979 §3.2 / §3.6 ECDSA nonce generator for prime order `n` (`qlen == hlen`),
+            /// supporting optional §3.6 `extra_entropy` hedging and constant-time 8-candidate
+            /// Step `h` batch selection.
             #[inline(never)]
             fn rfc6979_generate_k(
                 secret_d_be: &[u8; $FIELD_SIZE],
                 h1_digest: &[u8; $FIELD_SIZE],
+                extra_entropy: Option<&[u8; $FIELD_SIZE]>,
             ) -> ([u8; $FIELD_SIZE], $Uint) {
-                let z_int = <$Uint>::from_be_slice(h1_digest);
-                let h1_mod_n = reduce_mod_n(&z_int).to_be_bytes();
+                let mut z_int = <$Uint>::from_be_slice(h1_digest);
+                let mut h1_mod_n = reduce_mod_n(&z_int).to_be_bytes();
+                zeroize_uint(&mut z_int);
 
                 let mut v = [0x01u8; $FIELD_SIZE];
                 let mut k = [0x00u8; $FIELD_SIZE];
 
-                // Step d: K = HMAC_K(V || 0x00 || int2octets(x) || bits2octets(h1))
+                // Step d: K = HMAC_K(V || 0x00 || int2octets(x) || bits2octets(h1) [|| k'])
                 let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
                 mac.update(&v);
                 mac.update(&[0x00]);
                 mac.update(secret_d_be);
                 mac.update(h1_mod_n.as_ref());
+                if let Some(ent) = extra_entropy {
+                    mac.update(ent);
+                }
                 k.copy_from_slice(&mac.finalize().into_bytes());
 
                 // Step e: V = HMAC_K(V)
@@ -375,46 +492,63 @@ macro_rules! define_brainpool_curve {
                 mac.update(&v);
                 v.copy_from_slice(&mac.finalize().into_bytes());
 
-                // Step f: K = HMAC_K(V || 0x01 || int2octets(x) || bits2octets(h1))
+                // Step f: K = HMAC_K(V || 0x01 || int2octets(x) || bits2octets(h1) [|| k'])
                 let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
                 mac.update(&v);
                 mac.update(&[0x01]);
                 mac.update(secret_d_be);
                 mac.update(h1_mod_n.as_ref());
+                if let Some(ent) = extra_entropy {
+                    mac.update(ent);
+                }
                 k.copy_from_slice(&mac.finalize().into_bytes());
+                h1_mod_n.as_mut().zeroize();
 
                 // Step g: V = HMAC_K(V)
                 let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
                 mac.update(&v);
                 v.copy_from_slice(&mac.finalize().into_bytes());
 
-                // Step h: generate candidate k in [1, n - 1]
+                // Step h: evaluate fixed batches of `RFC6979_STEP_H_BATCH` candidates in constant
+                // time, selecting the first valid candidate in `[1, n - 1]`.
                 loop {
-                    let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
-                    mac.update(&v);
-                    v.copy_from_slice(&mac.finalize().into_bytes());
+                    let mut chosen = <$Uint>::ZERO;
+                    let mut found = Choice::from(0u8);
 
-                    let cand = <$Uint>::from_be_slice(&v);
-                    if cand > <$Uint>::ZERO && cand < CURVE_N {
-                        let mut k_be = [0u8; $FIELD_SIZE];
-                        k_be.copy_from_slice(&v);
-                        k.zeroize();
-                        v.zeroize();
-                        return (k_be, cand);
+                    for _ in 0..RFC6979_STEP_H_BATCH {
+                        let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
+                        mac.update(&v);
+                        v.copy_from_slice(&mac.finalize().into_bytes());
+
+                        let mut cand = <$Uint>::from_be_slice(&v);
+                        let is_valid = ct_in_range_1_to_max_exclusive(&cand, &CURVE_N);
+                        let take = is_valid & !found;
+                        chosen = <$Uint>::conditional_select(&chosen, &cand, take);
+                        found |= is_valid;
+                        zeroize_uint(&mut cand);
+
+                        // Advance DRBG state unconditionally across the batch (RFC 6979 §3.2 h.3).
+                        let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
+                        mac.update(&v);
+                        mac.update(&[0x00]);
+                        k.copy_from_slice(&mac.finalize().into_bytes());
+
+                        let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
+                        mac.update(&v);
+                        v.copy_from_slice(&mac.finalize().into_bytes());
                     }
 
-                    let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
-                    mac.update(&v);
-                    mac.update(&[0x00]);
-                    k.copy_from_slice(&mac.finalize().into_bytes());
-
-                    let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(&k).unwrap();
-                    mac.update(&v);
-                    v.copy_from_slice(&mac.finalize().into_bytes());
+                    if bool::from(found) {
+                        let mut k_be = [0u8; $FIELD_SIZE];
+                        k_be.copy_from_slice(chosen.to_be_bytes().as_ref());
+                        k.zeroize();
+                        v.zeroize();
+                        return (k_be, chosen);
+                    }
                 }
             }
 
-            /// Brainpool ECDSA signing key.
+            /// Experimental Brainpool ECDSA signing key (pending formal side-channel review).
             #[derive(Clone)]
             pub struct $sk_name {
                 scalar_bytes: [u8; $FIELD_SIZE],
@@ -447,8 +581,10 @@ macro_rules! define_brainpool_curve {
                     let mut buf = [0u8; $FIELD_SIZE];
                     loop {
                         rng.fill_bytes(&mut buf);
-                        let d = <$Uint>::from_be_slice(&buf);
-                        if d > <$Uint>::ZERO && d < CURVE_N {
+                        let mut d = <$Uint>::from_be_slice(&buf);
+                        let ok = bool::from(ct_in_range_1_to_max_exclusive(&d, &CURVE_N));
+                        zeroize_uint(&mut d);
+                        if ok {
                             return Self { scalar_bytes: buf };
                         }
                     }
@@ -459,7 +595,10 @@ macro_rules! define_brainpool_curve {
                 pub fn public_key_coordinates(
                     &self,
                 ) -> ([u8; $FIELD_SIZE], [u8; $FIELD_SIZE]) {
-                    let pk_point = ProjectivePoint::GENERATOR.mul(&self.scalar_bytes);
+                    let z_blind = derive_deterministic_z_blind(&self.scalar_bytes);
+                    let pk_point = ProjectivePoint::GENERATOR
+                        .blind_with_z(z_blind)
+                        .mul(&self.scalar_bytes);
                     let (ax, ay) = pk_point
                         .to_affine()
                         .expect("valid scalar in [1, n-1] cannot yield identity");
@@ -470,44 +609,101 @@ macro_rules! define_brainpool_curve {
                     (x, y)
                 }
 
-                /// Signs `message` using deterministic ECDSA (RFC 6979) with low-S normalization
-                /// and encodes the signature as canonical ASN.1 DER.
+                /// Signs `message` using hedged RFC 6979 §3.6 ECDSA with projective `Z`-blinding,
+                /// multiplicative inversion/key blinding, constant-time low-S normalization, and
+                /// canonical ASN.1 DER encoding.
+                ///
+                /// **Note:** Experimental — pending formal side-channel audit.
                 #[inline(never)]
-                pub fn sign_der(&self, message: &[u8]) -> Vec<u8> {
+                pub fn sign_der(&self, rng: &mut impl Rng, message: &[u8]) -> Vec<u8> {
+                    let mut extra_entropy = [0u8; $FIELD_SIZE];
+                    loop {
+                        rng.fill_bytes(&mut extra_entropy);
+                        let z_blind = sample_nonzero_fe(rng);
+                        let b_sc = sample_nonzero_sc(rng);
+                        if let Some(der) =
+                            self.sign_der_core(message, Some(&extra_entropy), z_blind, b_sc)
+                        {
+                            extra_entropy.zeroize();
+                            return der;
+                        }
+                    }
+                }
+
+                /// Internal core signer shared by hedged/blinded production signing and
+                /// unhedged RFC 6979 §3.2 Known-Answer Tests.
+                #[inline(never)]
+                fn sign_der_core(
+                    &self,
+                    message: &[u8],
+                    extra_entropy: Option<&[u8; $FIELD_SIZE]>,
+                    z_blind: Fe,
+                    b_sc: Sc,
+                ) -> Option<Vec<u8>> {
                     let digest = <$Hash>::digest(message);
                     let mut h1 = [0u8; $FIELD_SIZE];
                     h1.copy_from_slice(&digest);
 
-                    let z_sc = Sc::new(&<$Uint>::from_be_slice(&h1));
-                    let d_sc = Sc::new(&<$Uint>::from_be_slice(&self.scalar_bytes));
+                    let mut z_uint = <$Uint>::from_be_slice(&h1);
+                    let z_sc = Sc::new(&z_uint);
+                    zeroize_uint(&mut z_uint);
 
-                    let (mut k_be, k_uint) = rfc6979_generate_k(&self.scalar_bytes, &h1);
-                    let r_point = ProjectivePoint::GENERATOR.mul(&k_be);
+                    let mut d_uint = <$Uint>::from_be_slice(&self.scalar_bytes);
+                    let d_sc = Sc::new(&d_uint);
+                    zeroize_uint(&mut d_uint);
+
+                    let (mut k_be, mut k_uint) =
+                        rfc6979_generate_k(&self.scalar_bytes, &h1, extra_entropy);
+                    h1.zeroize();
+
+                    let blinded_gen = ProjectivePoint::GENERATOR.blind_with_z(z_blind);
+                    let r_point = blinded_gen.mul(&k_be);
                     k_be.zeroize();
 
-                    let (rx, _ry) = r_point
-                        .to_affine()
-                        .expect("valid RFC 6979 nonce in [1, n-1] cannot yield identity");
+                    let (rx, _ry) = r_point.to_affine()?;
                     let r_sc = Sc::new(&rx);
                     let r_uint = r_sc.retrieve();
-                    assert!(r_uint != <$Uint>::ZERO);
-
-                    let k_sc = Sc::new(&k_uint);
-                    let (k_inv, is_inv) = k_sc.invert();
-                    assert!(bool::from(is_inv));
-
-                    let s_sc = k_inv * (z_sc + r_sc * d_sc);
-                    let mut s_uint = s_sc.retrieve();
-                    assert!(s_uint != <$Uint>::ZERO);
-
-                    // Low-S normalization (`s <= (n - 1) / 2`).
-                    if s_uint > CURVE_N_HALF {
-                        s_uint = CURVE_N.wrapping_sub(&s_uint);
+                    if bool::from(r_uint.ct_eq(&<$Uint>::ZERO)) {
+                        zeroize_uint(&mut k_uint);
+                        return None;
                     }
 
+                    // Multiplicatively blind both modular inversion of `k` and secret multiplication `r * d`:
+                    //   u = k * b mod n
+                    //   s = u^-1 * ((b * z) + ((b * r) * d)) mod n = k^-1 * (z + r * d) mod n
+                    let k_sc = Sc::new(&k_uint);
+                    zeroize_uint(&mut k_uint);
+                    let u_sc = k_sc * b_sc;
+                    let (u_inv, is_inv) = u_sc.invert();
+                    if !bool::from(is_inv) {
+                        return None;
+                    }
+
+                    let bz_sc = b_sc * z_sc;
+                    let br_sc = b_sc * r_sc;
+                    let s_sc = u_inv * (bz_sc + br_sc * d_sc);
+                    let s_uint = s_sc.retrieve();
+                    if bool::from(s_uint.ct_eq(&<$Uint>::ZERO)) {
+                        return None;
+                    }
+
+                    // Constant-time low-S normalization (`s <= (n - 1) / 2`).
+                    let (_, borrow) = CURVE_N_HALF.sbb(&s_uint, Limb::ZERO);
+                    let is_high_s = !borrow.ct_eq(&Limb::ZERO);
+                    let neg_s = CURVE_N.wrapping_sub(&s_uint);
+                    let s_norm = <$Uint>::conditional_select(&s_uint, &neg_s, is_high_s);
+
                     let r_bytes = r_uint.to_be_bytes();
-                    let s_bytes = s_uint.to_be_bytes();
-                    encode_ecdsa_der(r_bytes.as_ref(), s_bytes.as_ref())
+                    let s_bytes = s_norm.to_be_bytes();
+                    Some(encode_ecdsa_der(r_bytes.as_ref(), s_bytes.as_ref()))
+                }
+
+                /// Pure deterministic RFC 6979 §3.2 signer (`extra_entropy = None`, `z_blind = 1`,
+                /// `b = 1`) exposed ONLY to unit tests for Known-Answer Test cross-verification.
+                #[cfg(test)]
+                pub(super) fn sign_der_deterministic_kat(&self, message: &[u8]) -> Vec<u8> {
+                    self.sign_der_core(message, None, Fe::ONE, Sc::ONE)
+                        .expect("deterministic KAT vector must produce non-zero (r, s)")
                 }
 
                 /// Exports the big-endian secret scalar.
@@ -515,13 +711,16 @@ macro_rules! define_brainpool_curve {
                     self.scalar_bytes.to_vec()
                 }
 
-                /// Imports a signing key from its big-endian secret scalar, rejecting `0` and `>= n`.
+                /// Imports a signing key from its big-endian secret scalar, rejecting `0` and `>= n`
+                /// in constant time.
                 pub fn import(bytes: &[u8]) -> Option<Self> {
                     if bytes.len() != $FIELD_SIZE {
                         return None;
                     }
-                    let d = <$Uint>::from_be_slice(bytes);
-                    if d == <$Uint>::ZERO || d >= CURVE_N {
+                    let mut d = <$Uint>::from_be_slice(bytes);
+                    let ok = bool::from(ct_in_range_1_to_max_exclusive(&d, &CURVE_N));
+                    zeroize_uint(&mut d);
+                    if !ok {
                         return None;
                     }
                     let mut scalar_bytes = [0u8; $FIELD_SIZE];
@@ -670,7 +869,7 @@ mod tests {
         assert_eq!(y, expected_y);
 
         let msg = b"CTAP2 Brainpool ECDSA cross-verification test message";
-        let der_sig = sk.sign_der(msg);
+        let der_sig = sk.sign_der_deterministic_kat(msg);
         let expected_rfc6979_der = hex_to_vec(
             "306502310088fba1ce521fd7f0d9cbf824c37e6783064982aa73611a639ca44b1cbdcb473e5cd7376e0c9d34cd6cb0ec556d40748602303fd90c6e95d05ea35f67630956855c6b02b96e1aa4c5d926f9379c3b347c5d6fee0b92ae4e88384a6052e0febf219338",
         );
@@ -679,7 +878,6 @@ mod tests {
         let pk = Esb384PublicKey::from_coordinates(&x, &y).unwrap();
         assert!(pk.verify_der(msg, &der_sig));
 
-        // Also verify a randomized OpenSSL-generated signature over the same key and message.
         let openssl_rand_sig = encode_ecdsa_der(
             &hex_to_array::<ESB384_FIELD_SIZE>(
                 "36028ca55f72ec572a4a76f2568c10ffa04b465f74cfcbd21f803e3f9c08850301e41523f72c61cb391f40e1344b16c1",
@@ -711,7 +909,7 @@ mod tests {
         assert_eq!(y, expected_y);
 
         let msg = b"CTAP2 Brainpool ECDSA cross-verification test message";
-        let der_sig = sk.sign_der(msg);
+        let der_sig = sk.sign_der_deterministic_kat(msg);
         let expected_rfc6979_der = hex_to_vec(
             "30818402403212434e70b0e334f11e48ed2997364a423857b28bc77968551bbfd664eb7366ec076ab1ef449a7d0e299291bade75b5360fd6cb5e343b3156d25d44d9f0b5e2024026f0af2d6c3f170ede247b956e85f37c2f8ae6593622267c0895d3e2c13a3eb7ce20f0f6e1b5731f6f7ac0a8bc9c55ee531f5517e43216bd7fa6780460ad61ab",
         );
@@ -733,34 +931,80 @@ mod tests {
     }
 
     #[test]
-    fn test_brainpool_random_roundtrip_and_invalid_inputs() {
+    fn test_brainpool_hedged_blinded_signing_and_boundary_ranges() {
         let mut env = TestEnv::default();
+
+        // Exact boundary checks on constant-time range validator (0, 1, n-1, n, all-0xff).
+        let n384 = hex_to_array::<ESB384_FIELD_SIZE>(
+            "8CB91E82A3386D280F5D6F7E50E641DF152F7109ED5456B31F166E6CAC0425A7CF3AB6AF6B7FC3103B883202E9046565",
+        );
+        let mut n384_minus_1 = n384;
+        n384_minus_1[ESB384_FIELD_SIZE - 1] -= 1;
+        let mut one384 = [0u8; ESB384_FIELD_SIZE];
+        one384[ESB384_FIELD_SIZE - 1] = 1;
+
+        assert!(Esb384SecretKey::import(&[0u8; ESB384_FIELD_SIZE]).is_none());
+        assert!(Esb384SecretKey::import(&n384).is_none());
+        assert!(Esb384SecretKey::import(&[0xffu8; ESB384_FIELD_SIZE]).is_none());
+        assert!(Esb384SecretKey::import(&one384).is_some());
+        assert!(Esb384SecretKey::import(&n384_minus_1).is_some());
 
         let sk384 = Esb384SecretKey::random(env.rng());
         let exp384 = sk384.export();
         assert_eq!(exp384.len(), ESB384_FIELD_SIZE);
         assert_eq!(Esb384SecretKey::import(&exp384).unwrap(), sk384);
-        assert!(Esb384SecretKey::import(&[0u8; ESB384_FIELD_SIZE]).is_none());
-        assert!(Esb384SecretKey::import(&[0xffu8; ESB384_FIELD_SIZE]).is_none());
 
         let (mut x384, y384) = sk384.public_key_coordinates();
         let pk384 = Esb384PublicKey::from_coordinates(&x384, &y384).unwrap();
-        let sig384 = sk384.sign_der(b"random esb384");
-        assert!(pk384.verify_der(b"random esb384", &sig384));
+        let sig384_a = sk384.sign_der(env.rng(), b"hedged esb384");
+        let sig384_b = sk384.sign_der(env.rng(), b"hedged esb384");
+        // Hedged RFC 6979 §3.6 must produce distinct valid low-S signatures across calls.
+        assert_ne!(sig384_a, sig384_b);
+        assert!(pk384.verify_der(b"hedged esb384", &sig384_a));
+        assert!(pk384.verify_der(b"hedged esb384", &sig384_b));
+        let (_, s_a) = decode_ecdsa_der::<ESB384_FIELD_SIZE>(&sig384_a).unwrap();
+        let (_, s_b) = decode_ecdsa_der::<ESB384_FIELD_SIZE>(&sig384_b).unwrap();
+        let n384_half = U384::from_be_hex(
+            "465C8F41519C369407AEB7BF287320EF8A97B884F6AA2B598F8B3736560212D3E79D5B57B5BFE1881DC41901748232B2",
+        );
+        assert!(U384::from_be_slice(&s_a) <= n384_half);
+        assert!(U384::from_be_slice(&s_b) <= n384_half);
         x384[47] ^= 0x01;
         assert!(Esb384PublicKey::from_coordinates(&x384, &y384).is_none());
+
+        let n512 = hex_to_array::<ESB512_FIELD_SIZE>(
+            "AADD9DB8DBE9C48B3FD4E6AE33C9FC07CB308DB3B3C9D20ED6639CCA70330870553E5C414CA92619418661197FAC10471DB1D381085DDADDB58796829CA90069",
+        );
+        let mut n512_minus_1 = n512;
+        n512_minus_1[ESB512_FIELD_SIZE - 1] -= 1;
+        let mut one512 = [0u8; ESB512_FIELD_SIZE];
+        one512[ESB512_FIELD_SIZE - 1] = 1;
+
+        assert!(Esb512SecretKey::import(&[0u8; ESB512_FIELD_SIZE]).is_none());
+        assert!(Esb512SecretKey::import(&n512).is_none());
+        assert!(Esb512SecretKey::import(&[0xffu8; ESB512_FIELD_SIZE]).is_none());
+        assert!(Esb512SecretKey::import(&one512).is_some());
+        assert!(Esb512SecretKey::import(&n512_minus_1).is_some());
 
         let sk512 = Esb512SecretKey::random(env.rng());
         let exp512 = sk512.export();
         assert_eq!(exp512.len(), ESB512_FIELD_SIZE);
         assert_eq!(Esb512SecretKey::import(&exp512).unwrap(), sk512);
-        assert!(Esb512SecretKey::import(&[0u8; ESB512_FIELD_SIZE]).is_none());
-        assert!(Esb512SecretKey::import(&[0xffu8; ESB512_FIELD_SIZE]).is_none());
 
         let (mut x512, y512) = sk512.public_key_coordinates();
         let pk512 = Esb512PublicKey::from_coordinates(&x512, &y512).unwrap();
-        let sig512 = sk512.sign_der(b"random esb512");
-        assert!(pk512.verify_der(b"random esb512", &sig512));
+        let sig512_a = sk512.sign_der(env.rng(), b"hedged esb512");
+        let sig512_b = sk512.sign_der(env.rng(), b"hedged esb512");
+        assert_ne!(sig512_a, sig512_b);
+        assert!(pk512.verify_der(b"hedged esb512", &sig512_a));
+        assert!(pk512.verify_der(b"hedged esb512", &sig512_b));
+        let (_, s512_a) = decode_ecdsa_der::<ESB512_FIELD_SIZE>(&sig512_a).unwrap();
+        let (_, s512_b) = decode_ecdsa_der::<ESB512_FIELD_SIZE>(&sig512_b).unwrap();
+        let n512_half = U512::from_be_hex(
+            "556ECEDC6DF4E2459FEA735719E4FE03E59846D9D9E4E9076B31CE65381984382A9F2E20A654930CA0C3308CBFD608238ED8E9C0842EED6EDAC3CB414E548034",
+        );
+        assert!(U512::from_be_slice(&s512_a) <= n512_half);
+        assert!(U512::from_be_slice(&s512_b) <= n512_half);
         x512[63] ^= 0x01;
         assert!(Esb512PublicKey::from_coordinates(&x512, &y512).is_none());
     }
