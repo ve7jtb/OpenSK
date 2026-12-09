@@ -219,9 +219,10 @@ def sync_mds_metadata_files(
     """Propagates firmwareVersion, attestationRootCertificates, batch trust anchor, and enterprise trust anchor into metadata/*.json."""
     default_ent_dir = os.path.join(repo_root, "crypto_data_enterprise")
     pq_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca.pem")
+    es512_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_es512.pem")
     es384_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_es384.pem")
     root_certs_b64 = []
-    for r_pem in [pq_root_pem, es384_root_pem]:
+    for r_pem in [pq_root_pem, es512_root_pem, es384_root_pem]:
         if os.path.exists(r_pem):
             with open(r_pem, "rb") as rf:
                 r_cert = x509.load_pem_x509_certificate(rf.read())
@@ -711,9 +712,15 @@ def main(args):
             provisioned_mtc["x5c"] = cert_der
 
         # Second Non-Enterprise Batch Key + X.509 Certificate (`cKey` + `cX5c`)
-        # for non-ML-DSA MakeCredential operations:
+        # for non-ML-DSA MakeCredential operations (prefers P-521 in crypto_data_p521/, falls back to crypto_data/):
         if not args.no_classical_batch and cose_alg in (-48, -49, -50):
-            default_classical_dir = os.path.join(repo_root, "crypto_data")
+            p521_classical_dir = os.path.join(repo_root, "crypto_data_p521")
+            default_classical_dir = (
+                p521_classical_dir
+                if os.path.exists(os.path.join(p521_classical_dir, "fidont.key"))
+                and os.path.exists(os.path.join(p521_classical_dir, "fidont_cert.pem"))
+                else os.path.join(repo_root, "crypto_data")
+            )
             c_key_raw = None
             if args.classical_priv_key is not None:
                 c_key_raw = args.classical_priv_key.read()
@@ -1176,7 +1183,8 @@ if __name__ == "__main__":
         dest="classical_certificate",
         help=(
             "Optional PEM file for the second Non-Enterprise (classical) batch X.509 certificate "
-            "used on non-ML-DSA MakeCredential operations (defaults to crypto_data/fidont_cert.pem)."
+            "used on non-ML-DSA MakeCredential operations (defaults to crypto_data_p521/fidont_cert.pem, "
+            "falling back to crypto_data/fidont_cert.pem)."
         ),
     )
     parser.add_argument(
@@ -1187,7 +1195,8 @@ if __name__ == "__main__":
         dest="classical_priv_key",
         help=(
             "Optional PEM file for the second Non-Enterprise (classical) batch private key "
-            "used on non-ML-DSA MakeCredential operations (defaults to crypto_data/fidont.key)."
+            "used on non-ML-DSA MakeCredential operations (defaults to crypto_data_p521/fidont.key, "
+            "falling back to crypto_data/fidont.key)."
         ),
     )
     parser.add_argument(

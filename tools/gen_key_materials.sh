@@ -14,7 +14,14 @@
 # limitations under the License.
 
 generate_pki () {
-  # Curve parameters
+  # Curve parameters (default NIST P-521 / secp521r1 for non-PQ attestation; override with OPENSK_EC_CURVE)
+  local ec_curve="${OPENSK_EC_CURVE:-secp521r1}"
+  local ec_md="sha512"
+  case "${ec_curve}" in
+    prime256v1|secp256r1|secp256k1) ec_md="sha256" ;;
+    secp384r1|brainpoolP384r1) ec_md="sha384" ;;
+    *) ec_md="sha512" ;;
+  esac
   local ecparams_file=crypto_data/ecparams.pem
   # OpenSK AAGUID
   local aaguid_file=crypto_data/aaguid.txt
@@ -98,9 +105,9 @@ generate_pki () {
     uuidgen > "${aaguid_file}"
   fi
 
-  if [ ! -f "${ecparams_file}" ]
+  if [ "${force_generate}" = "Y" -o ! -f "${ecparams_file}" ]
   then
-    "${openssl}" ecparam -param_enc "named_curve" -name "prime256v1" -out "${ecparams_file}"
+    "${openssl}" ecparam -param_enc "named_curve" -name "${ec_curve}" -out "${ecparams_file}"
   fi
 
   if [ "${force_generate}" = "Y" -o ! -f "${ca_cert_name}.pem" ]
@@ -108,6 +115,7 @@ generate_pki () {
     # Create root CA request and key pair
     "${openssl}" req \
       -new \
+      "-${ec_md}" \
       -config tools/openssl/root-ca.conf \
       -out "${ca_cert_name}.csr" \
       -keyout "${ca_priv_key}" \
@@ -118,6 +126,7 @@ generate_pki () {
     # Make root CA certificate
     "${openssl}" ca \
       -selfsign \
+      -md "${ec_md}" \
       -config tools/openssl/root-ca.conf \
       "${openssl_batch}" \
       -in "${ca_cert_name}.csr" \
@@ -130,6 +139,7 @@ generate_pki () {
     # Create signing CA request
     "${openssl}" req \
       -new \
+      "-${ec_md}" \
       -config tools/openssl/signing-ca.conf \
       -out "${signing_ca_cert_name}.csr" \
       -keyout "${signing_ca_priv_key}" \
@@ -139,6 +149,7 @@ generate_pki () {
 
     # Make signing CA certificate
     "${openssl}" ca \
+      -md "${ec_md}" \
       -config tools/openssl/root-ca.conf \
       "${openssl_batch}" \
       -in "${signing_ca_cert_name}.csr" \
@@ -149,7 +160,14 @@ generate_pki () {
 
 generate_new_batch () {
   local openssl=${OPENSSL:-$(which openssl)}
-  # Curve parameters
+  # Curve parameters (default NIST P-521 / secp521r1 for non-PQ attestation; override with OPENSK_EC_CURVE)
+  local ec_curve="${OPENSK_EC_CURVE:-secp521r1}"
+  local ec_md="sha512"
+  case "${ec_curve}" in
+    prime256v1|secp256r1|secp256k1) ec_md="sha256" ;;
+    secp384r1|brainpoolP384r1) ec_md="sha384" ;;
+    *) ec_md="sha512" ;;
+  esac
   local ecparams_file=crypto_data/ecparams.pem
   # OpenSK AAGUID
   local aaguid_file=crypto_data/aaguid.txt
@@ -199,9 +217,19 @@ generate_new_batch () {
     openssl_batch=""
   fi
 
+  local ec_md="sha512"
+  local detected_curve
+  detected_curve=$("${openssl}" ecparam -in "${ecparams_file}" -noout -text 2>/dev/null | awk '/ASN1 OID:/ {print $3}')
+  case "${detected_curve}" in
+    prime256v1|secp256r1|secp256k1) ec_md="sha256" ;;
+    secp384r1|brainpoolP384r1) ec_md="sha384" ;;
+    *) ec_md="sha512" ;;
+  esac
+
   # Generate certificate request for the current batch
   "${openssl}" req \
     -new \
+    "-${ec_md}" \
     -config "tools/openssl/fidont.conf" \
     -keyout "crypto_data/${fidont_key}" \
     -out "crypto_data/${fidont_cert_name}.csr" \
@@ -210,6 +238,7 @@ generate_new_batch () {
     -newkey "ec:${ecparams_file}"
   # Sign it using signing-CA and injecting the AAGUID as an extension
   "${openssl}" ca \
+    -md "${ec_md}" \
     -config "tools/openssl/signing-ca.conf" \
     "${openssl_batch}" \
     -in "crypto_data/${fidont_cert_name}.csr" \

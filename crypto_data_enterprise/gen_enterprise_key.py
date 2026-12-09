@@ -95,7 +95,7 @@ def cbor_encode(obj) -> bytes:
 
 
 def extract_cose_public_key_from_der(cert_der: bytes) -> tuple[int, bytes]:
-    """Extracts (cose_alg, canonical_cbor_cose_key) from an ML-DSA or P-256 X.509 DER cert."""
+    """Extracts (cose_alg, canonical_cbor_cose_key) from an ML-DSA or NIST P-256/P-384/P-521 X.509 DER cert."""
     for _alg_name, (oid_bytes, cose_alg, pk_len) in MLDSA_SPECS.items():
         bit_string_tag = bytes(
             [0x03, 0x82, ((pk_len + 1) >> 8) & 0xFF, (pk_len + 1) & 0xFF, 0x00]
@@ -106,6 +106,22 @@ def extract_cose_public_key_from_der(cert_der: bytes) -> tuple[int, bytes]:
             pk_start = idx + len(spki_pattern)
             pk_bytes = cert_der[pk_start : pk_start + pk_len]
             return cose_alg, cbor_encode({1: 7, 3: cose_alg, -1: pk_bytes})
+    # Check P-521 (secp521r1 OID 1.3.132.0.35 + BIT STRING 0x03 0x81 0x86 0x00 0x04 <66B X> <66B Y>)
+    p521_pattern = bytes.fromhex("06052b81040023") + b"\x03\x81\x86\x00\x04"
+    idx = cert_der.find(p521_pattern)
+    if idx != -1 and len(cert_der) >= idx + len(p521_pattern) + 132:
+        pt_off = idx + len(p521_pattern)
+        x_bytes = cert_der[pt_off : pt_off + 66]
+        y_bytes = cert_der[pt_off + 66 : pt_off + 132]
+        return -36, cbor_encode({1: 2, 3: -36, -1: 3, -2: x_bytes, -3: y_bytes})
+    # Check P-384 (secp384r1 OID 1.3.132.0.34 + BIT STRING 0x03 0x62 0x00 0x04 <48B X> <48B Y>)
+    p384_pattern = bytes.fromhex("06052b81040022") + b"\x03\x62\x00\x04"
+    idx = cert_der.find(p384_pattern)
+    if idx != -1 and len(cert_der) >= idx + len(p384_pattern) + 96:
+        pt_off = idx + len(p384_pattern)
+        x_bytes = cert_der[pt_off : pt_off + 48]
+        y_bytes = cert_der[pt_off + 48 : pt_off + 96]
+        return -35, cbor_encode({1: 2, 3: -35, -1: 2, -2: x_bytes, -3: y_bytes})
     # Check P-256 uncompressed point (0x03 0x42 0x00 0x04 <32B X> <32B Y>)
     p256_tag = b"\x03\x42\x00\x04"
     idx = cert_der.find(p256_tag)
@@ -498,7 +514,7 @@ def main():
     parser.add_argument(
         "--alg",
         default="ML-DSA-44",
-        choices=["ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "P-256"],
+        choices=["ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "P-256", "P-384", "P-521"],
         help="Key algorithm for the Enterprise attestation key (default: ML-DSA-44).",
     )
     parser.add_argument(
@@ -574,7 +590,14 @@ def main():
 
     # 1. Write fidont_ext.cnf with the requested serial number and firmware version
     write_fidont_ext_cnf(cnf_path, aaguid_hex, args.serial, args.fw_version)
-    for b_dir_name in ["crypto_data", "crypto_data_mldsa44", "crypto_data_mldsa65", "crypto_data_mldsa87"]:
+    os.makedirs(os.path.join(repo_root, "crypto_data_p521"), exist_ok=True)
+    for b_dir_name in [
+        "crypto_data",
+        "crypto_data_p521",
+        "crypto_data_mldsa44",
+        "crypto_data_mldsa65",
+        "crypto_data_mldsa87",
+    ]:
         b_dir = os.path.join(repo_root, b_dir_name)
         if os.path.isdir(b_dir):
             write_batch_ext_cnf(os.path.join(b_dir, "fidont_ext.cnf"), aaguid_hex, args.fw_version)
@@ -629,14 +652,34 @@ def main():
             reuse_existing_leaf_cert = True
 
     if not reuse_existing_leaf_cert:
+        ec_curve_map = {
+            "P-256": ("prime256v1", "-sha256"),
+            "P-384": ("secp384r1", "-sha384"),
+            "P-521": ("secp521r1", "-sha512"),
+        }
         csr_cmd = ["openssl", "req", "-new", "-nodes", "-config", cnf_path]
         if args.reuse_key and os.path.exists(key_path):
             csr_cmd.extend(["-key", key_path])
+        elif args.alg in ec_curve_map:
+            curve_name, hash_flag = ec_curve_map[args.alg]
+            subprocess.run(
+                [
+                    "openssl",
+                    "ecparam",
+                    "-param_enc",
+                    "named_curve",
+                    "-name",
+                    curve_name,
+                    "-genkey",
+                    "-noout",
+                    "-out",
+                    key_path,
+                ],
+                check=True,
+            )
+            csr_cmd.extend(["-key", key_path, hash_flag])
         else:
-            if args.alg == "P-256":
-                csr_cmd.extend(["-newkey", f"ec:{ecparams_path}", "-keyout", key_path])
-            else:
-                csr_cmd.extend(["-newkey", args.alg, "-keyout", key_path])
+            csr_cmd.extend(["-newkey", args.alg, "-keyout", key_path])
         csr_cmd.extend(["-out", csr_path])
         subprocess.run(csr_cmd, check=True)
 
@@ -848,12 +891,175 @@ def main():
                 check=True,
             )
 
+    # 2e. Generate (or reuse) non-PQ P-521 (ES512 / SHA-512) Root CA and sign the P-521 classical batch key
+    # in crypto_data_p521/ (used for all non-post-quantum MakeCredential operations).
+    es512_root_key_path = os.path.join(ent_dir, "enterprise_root_ca_es512.key")
+    es512_root_cert_path = os.path.join(ent_dir, "enterprise_root_ca_es512.pem")
+    if not (
+        args.reuse_key
+        and os.path.exists(es512_root_key_path)
+        and os.path.exists(es512_root_cert_path)
+    ):
+        if not (args.reuse_key and os.path.exists(es512_root_key_path)):
+            subprocess.run(
+                [
+                    "openssl",
+                    "ecparam",
+                    "-param_enc",
+                    "named_curve",
+                    "-name",
+                    "secp521r1",
+                    "-genkey",
+                    "-noout",
+                    "-out",
+                    es512_root_key_path,
+                ],
+                check=True,
+            )
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-new",
+                "-key",
+                es512_root_key_path,
+                "-sha512",
+                "-days",
+                "3650",
+                "-config",
+                cnf_path,
+                "-reqexts",
+                "root_ca_extensions",
+                "-extensions",
+                "root_ca_extensions",
+                "-subj",
+                "/CN=Fidont Enterprise Root CA ES512/O=John Bradley/OU=Authenticator Attestation/C=CA",
+                "-out",
+                es512_root_cert_path,
+            ],
+            check=True,
+        )
+
+    p521_dir = os.path.join(repo_root, "crypto_data_p521")
+    os.makedirs(p521_dir, exist_ok=True)
+    p521_aaguid = os.path.join(p521_dir, "aaguid.txt")
+    if not os.path.exists(p521_aaguid):
+        with open(p521_aaguid, "w", encoding="utf-8") as af:
+            af.write(f"{str(aaguid_obj).upper()}\n")
+    p521_ecparams = os.path.join(p521_dir, "ecparams.pem")
+    if not os.path.exists(p521_ecparams):
+        subprocess.run(
+            [
+                "openssl",
+                "ecparam",
+                "-param_enc",
+                "named_curve",
+                "-name",
+                "secp521r1",
+                "-out",
+                p521_ecparams,
+            ],
+            check=True,
+        )
+    p521_key = os.path.join(p521_dir, "fidont.key")
+    p521_cnf = os.path.join(p521_dir, "fidont_ext.cnf")
+    p521_csr = os.path.join(p521_dir, "fidont.csr")
+    p521_cert = os.path.join(p521_dir, "fidont_cert.pem")
+    p521_cert_der_path = os.path.join(p521_dir, "fidont_cert.der")
+    if not (args.reuse_key and os.path.exists(p521_key)):
+        subprocess.run(
+            [
+                "openssl",
+                "ecparam",
+                "-param_enc",
+                "named_curve",
+                "-name",
+                "secp521r1",
+                "-genkey",
+                "-noout",
+                "-out",
+                p521_key,
+            ],
+            check=True,
+        )
+    p521_needs_signing = True
+    if args.reuse_key and os.path.exists(p521_cert):
+        p521_der_check = subprocess.check_output(
+            ["openssl", "x509", "-in", p521_cert, "-outform", "DER"]
+        )
+        iss_sub = subprocess.check_output(
+            ["openssl", "x509", "-in", p521_cert, "-noout", "-issuer", "-subject"],
+            text=True,
+        ).splitlines()
+        v_res = subprocess.run(
+            ["openssl", "verify", "-CAfile", es512_root_cert_path, p521_cert],
+            capture_output=True,
+        )
+        if (
+            v_res.returncode == 0
+            and len(iss_sub) == 2
+            and iss_sub[0].split("=", 1)[1] != iss_sub[1].split("=", 1)[1]
+            and fido_fwversion_oid_der in p521_der_check
+            and fido_fwversion_ext_der in p521_der_check
+        ):
+            p521_needs_signing = False
+    if p521_needs_signing:
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-new",
+                "-nodes",
+                "-key",
+                p521_key,
+                "-sha512",
+                "-config",
+                p521_cnf,
+                "-out",
+                p521_csr,
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "x509",
+                "-req",
+                "-in",
+                p521_csr,
+                "-CA",
+                es512_root_cert_path,
+                "-CAkey",
+                es512_root_key_path,
+                "-CAcreateserial",
+                "-sha512",
+                "-days",
+                "3650",
+                "-extfile",
+                p521_cnf,
+                "-extensions",
+                "fido_extensions",
+                "-out",
+                p521_cert,
+            ],
+            check=True,
+        )
+    p521_batch_cert_der = subprocess.check_output(
+        ["openssl", "x509", "-in", p521_cert, "-outform", "DER"]
+    )
+    with open(p521_cert_der_path, "wb") as df:
+        df.write(p521_batch_cert_der)
+
     # 3. Read DER certificate and extract COSE_Key and timestamps
     root_cert_der = subprocess.check_output(
         ["openssl", "x509", "-in", root_cert_path, "-outform", "DER"]
     )
     es384_root_cert_der = subprocess.check_output(
         ["openssl", "x509", "-in", es384_root_cert_path, "-outform", "DER"]
+    )
+    es512_root_cert_der = subprocess.check_output(
+        ["openssl", "x509", "-in", es512_root_cert_path, "-outform", "DER"]
     )
     root_cose_alg, root_cose_pk = extract_cose_public_key_from_der(root_cert_der)
     cert_der = subprocess.check_output(
@@ -1000,6 +1206,22 @@ def main():
             "derLengthBytes": len(es384_root_cert_der),
             "derBase64": base64.b64encode(es384_root_cert_der).decode("ascii"),
         },
+        "rootCaCertificateEs512": {
+            "algorithm": "ES512",
+            "coseAlg": -36,
+            "pemFile": "enterprise_root_ca_es512.pem",
+            "privateKeyFile": "enterprise_root_ca_es512.key",
+            "derLengthBytes": len(es512_root_cert_der),
+            "derBase64": base64.b64encode(es512_root_cert_der).decode("ascii"),
+        },
+        "classicalBatchCertificateP521": {
+            "algorithm": "ES512",
+            "coseAlg": -36,
+            "pemFile": "../crypto_data_p521/fidont_cert.pem",
+            "privateKeyFile": "../crypto_data_p521/fidont.key",
+            "signedBy": "enterprise_root_ca_es512.pem",
+            "derLengthBytes": len(p521_batch_cert_der),
+        },
         "x509Certificate": {
             "pemFile": "fidont_cert.pem",
             "privateKeyFile": "fidont.key",
@@ -1072,9 +1294,15 @@ def main():
         json.dump(info_json["enterpriseInventoryManifest"], f, indent=2)
         f.write("\n")
 
-    print(f"[OK] Generated/Verified Enterprise CA ({active_root_alg_label} + ES384) & signed Enterprise X.509 cert ({args.alg}) in {ent_dir}")
+    print(
+        f"[OK] Generated/Verified Enterprise CA ({active_root_alg_label} + ES512 + ES384), "
+        f"P-521 classical batch cert ({len(p521_batch_cert_der)} B), & Enterprise X.509 cert ({args.alg}) in {ent_dir}"
+    )
     print(f"     FIDO Serial Number ({FIDO_SERIAL_OID}): \"{args.serial}\" (DER OCTET STRING: {fido_serial_ext_der.hex()})")
-    print(f"     PQ CA DER: {len(root_cert_der)} B | ES384 Root CA DER: {len(es384_root_cert_der)} B | Enterprise X.509 DER: {len(cert_der)} B")
+    print(
+        f"     PQ CA DER: {len(root_cert_der)} B | ES512 Root CA DER: {len(es512_root_cert_der)} B | "
+        f"ES384 Root CA DER: {len(es384_root_cert_der)} B | Enterprise X.509 DER: {len(cert_der)} B"
+    )
     print(f"     Subtree checkpoint signed by PQ CA ({active_root_alg_label}, alg={root_cose_alg}): {len(checkpoint_sig)} B signature")
     print(f"     Provisioned dual (mtcCert + x5c) CBOR size: {len(provisioned_cbor)} B")
     print(f"     MTC rootHash: {b64url_encode(landmark_root)}")

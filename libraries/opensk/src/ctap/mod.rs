@@ -1330,6 +1330,20 @@ impl<E: Env> CtapState<E> {
                 Some(SignatureAlgorithm::MlDsa65) => 3309,
                 #[cfg(feature = "mldsa")]
                 Some(SignatureAlgorithm::MlDsa87) => 4627,
+                #[cfg(feature = "fndsa")]
+                Some(SignatureAlgorithm::FnDsa512) => 666,
+                #[cfg(feature = "fndsa")]
+                Some(SignatureAlgorithm::FnDsa1024) => 1280,
+                #[cfg(feature = "es384")]
+                Some(SignatureAlgorithm::Es384) => 106,
+                #[cfg(feature = "es512")]
+                Some(SignatureAlgorithm::Es512) => 141,
+                #[cfg(feature = "brainpool")]
+                Some(SignatureAlgorithm::Esb384) => 106,
+                #[cfg(feature = "brainpool")]
+                Some(SignatureAlgorithm::Esb512) => 141,
+                #[cfg(feature = "ed448")]
+                Some(SignatureAlgorithm::Ed448) => 114,
                 _ => 72,
             };
             let use_tier1_packed = !explicit_mtc_pref
@@ -7138,6 +7152,140 @@ mod test {
                     }
                     _ => panic!("Expected AuthenticatorGetAssertion"),
                 }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "es512", feature = "mldsa"))]
+    #[test]
+    fn test_make_credential_p521_classical_batch_attestation_for_non_pq() {
+        use crate::api::crypto::es512::Es512SecretKey;
+        use crate::api::crypto::mldsa::{MlDsaSecretKey, MlDsaVariant};
+        use crate::api::persist::Attestation;
+        use p521::ecdsa::signature::Verifier as _;
+        use sk_cbor::{cbor_array, cbor_bool, cbor_bytes, cbor_int, cbor_map, cbor_text};
+
+        let mut env = TestEnv::default();
+        let pq_sk = MlDsaSecretKey::random(env.rng(), MlDsaVariant::MlDsa44);
+        let mut pq_key_cbor = Vec::new();
+        cbor_write(
+            cbor_array![
+                cbor_int!(SignatureAlgorithm::MlDsa44 as i64),
+                cbor_bytes!(pq_sk.export()),
+            ],
+            &mut pq_key_cbor,
+        )
+        .unwrap();
+
+        let p521_sk = Es512SecretKey::random(env.rng());
+        let (px, py) = p521_sk.public_key_coordinates();
+        let mut sec1 = vec![0x04];
+        sec1.extend_from_slice(&px);
+        sec1.extend_from_slice(&py);
+        let p521_vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+
+        let mut p521_key_cbor = Vec::new();
+        cbor_write(
+            cbor_array![
+                cbor_int!(SignatureAlgorithm::Es512 as i64),
+                cbor_bytes!(p521_sk.export()),
+            ],
+            &mut p521_key_cbor,
+        )
+        .unwrap();
+        let fake_p521_cert_der = vec![0x30, 0x82, 0x02, 0x90, 0xAA, 0xBB, 0xCC, 0xDD];
+
+        let mtc_proof = vec![0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0x00, 0x00, 0, 0, 0];
+        let mut provisioned_mtc_bytes = Vec::new();
+        cbor_write(
+            cbor_map! {
+                "fmt" => cbor_text!("mtc"),
+                "keyRef" => cbor_bool!(true),
+                "cKey" => cbor_bytes!(p521_key_cbor),
+                "cX5c" => cbor_bytes!(fake_p521_cert_der.clone()),
+                "mtcCert" => cbor_map! {
+                    "caId" => cbor_bytes!(vec![0x83, 0x99, 0x3f, 0x01, 0x01]),
+                    "serial" => cbor_int!(0x0007_0000_0000_0000i64),
+                    "notBefore" => cbor_int!(1_700_000_000i64),
+                    "notAfter" => cbor_int!(253_402_300_799i64),
+                    "mtcProof" => cbor_bytes!(mtc_proof),
+                    "firmwareVersion" => cbor_int!(256),
+                },
+            },
+            &mut provisioned_mtc_bytes,
+        )
+        .unwrap();
+
+        env.persist()
+            .set_attestation(AttestationId::Batch, None)
+            .unwrap();
+        env.persist()
+            .set_attestation(
+                AttestationId::Batch,
+                Some(&Attestation {
+                    wrapped_private_key: pq_key_cbor,
+                    certificate: provisioned_mtc_bytes,
+                }),
+            )
+            .unwrap();
+
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+        let mut non_pq_algs = vec![SignatureAlgorithm::Es256, SignatureAlgorithm::Es512];
+        #[cfg(feature = "es384")]
+        non_pq_algs.push(SignatureAlgorithm::Es384);
+        #[cfg(feature = "brainpool")]
+        {
+            non_pq_algs.push(SignatureAlgorithm::Esb384);
+            non_pq_algs.push(SignatureAlgorithm::Esb512);
+        }
+        #[cfg(feature = "ed25519")]
+        non_pq_algs.push(SignatureAlgorithm::Eddsa);
+
+        for alg in non_pq_algs {
+            let cdh = vec![0x5A; 32];
+            let make_params = AuthenticatorMakeCredentialParameters {
+                client_data_hash: cdh.clone(),
+                rp: PublicKeyCredentialRpEntity {
+                    rp_id: String::from("example.com"),
+                    rp_name: None,
+                    rp_icon: None,
+                },
+                user: PublicKeyCredentialUserEntity {
+                    user_id: vec![0x11, 0x22, 0x33, 0x44],
+                    user_name: Some(String::from("alice")),
+                    user_display_name: None,
+                    user_icon: None,
+                },
+                pub_key_cred_params: vec![PublicKeyCredentialParameter {
+                    cred_type: PublicKeyCredentialType::PublicKey,
+                    alg,
+                }],
+                exclude_list: None,
+                extensions: Default::default(),
+                options: MakeCredentialOptions {
+                    rk: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+                enterprise_attestation: None,
+                attestation_formats_preference: None,
+            };
+            let resp = ctap_state
+                .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+                .unwrap();
+            match resp {
+                ResponseData::AuthenticatorMakeCredential(r) => {
+                    assert_eq!(r.fmt, "packed");
+                    assert_eq!(r.att_stmt.alg, SignatureAlgorithm::Es512 as i64);
+                    assert_eq!(r.att_stmt.x5c, Some(vec![fake_p521_cert_der.clone()]));
+                    assert!(r.att_stmt.mtc_cert.is_none());
+                    let mut signed = r.auth_data;
+                    signed.extend_from_slice(&cdh);
+                    let sig = p521::ecdsa::Signature::from_der(&r.att_stmt.sig).unwrap();
+                    assert!(p521_vk.verify(&signed, &sig).is_ok());
+                }
+                _ => panic!("Expected AuthenticatorMakeCredential"),
             }
         }
     }
