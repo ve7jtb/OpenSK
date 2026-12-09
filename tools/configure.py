@@ -15,9 +15,13 @@
 """Tools that implements vendor-specific CTAP2 commands to configure OpenSK."""
 
 import argparse
+import base64
 import datetime
 import getpass
+import hashlib
+import json
 import os
+import struct
 import sys
 import uuid
 from unittest.mock import patch
@@ -26,7 +30,7 @@ import colorama
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from fido2 import ctap, ctap2, hid
+from fido2 import cbor, ctap, ctap2, hid
 from tqdm.auto import tqdm
 
 OPENSK_VID_PID = (0x18D1, 0x0239)
@@ -79,13 +83,6 @@ def get_opensk_devices(batch_mode):
                 return [ctap2.Ctap2(dev)]
     return devices
 
-
-import base64
-import hashlib
-import json
-import struct
-
-from fido2 import cbor
 
 COSE_ALG_MAP = {
     "es256": -7,
