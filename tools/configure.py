@@ -219,10 +219,15 @@ def sync_mds_metadata_files(
     """Propagates firmwareVersion, attestationRootCertificates, batch trust anchor, and enterprise trust anchor into metadata/*.json."""
     default_ent_dir = os.path.join(repo_root, "crypto_data_enterprise")
     pq_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca.pem")
-    es512_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_es512.pem")
+    rsa4096_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_rsa4096.pem")
     es384_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_es384.pem")
+    classical_roots = (
+        [rsa4096_root_pem]
+        if os.path.exists(rsa4096_root_pem)
+        else [es384_root_pem]
+    )
     root_certs_b64 = []
-    for r_pem in [pq_root_pem, es512_root_pem, es384_root_pem]:
+    for r_pem in [pq_root_pem, *classical_roots]:
         if os.path.exists(r_pem):
             with open(r_pem, "rb") as rf:
                 r_cert = x509.load_pem_x509_certificate(rf.read())

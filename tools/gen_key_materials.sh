@@ -14,8 +14,9 @@
 # limitations under the License.
 
 generate_pki () {
-  # Curve parameters (default NIST P-521 / secp521r1 for non-PQ attestation; override with OPENSK_EC_CURVE)
+  # Curve parameters (default NIST P-521 / secp521r1 batch key under RSA-4096 CA; override with OPENSK_EC_CURVE / OPENSK_CA_TYPE)
   local ec_curve="${OPENSK_EC_CURVE:-secp521r1}"
+  local ca_type="${OPENSK_CA_TYPE:-rsa4096}"
   local ec_md="sha512"
   case "${ec_curve}" in
     prime256v1|secp256r1|secp256k1) ec_md="sha256" ;;
@@ -23,6 +24,11 @@ generate_pki () {
     *) ec_md="sha512" ;;
   esac
   local ecparams_file=crypto_data/ecparams.pem
+  local ca_newkey_arg="rsa:4096"
+  if [ "${ca_type}" = "ec" ]
+  then
+    ca_newkey_arg="ec:${ecparams_file}"
+  fi
   # OpenSK AAGUID
   local aaguid_file=crypto_data/aaguid.txt
 
@@ -121,7 +127,7 @@ generate_pki () {
       -keyout "${ca_priv_key}" \
       "${openssl_keypwd}" \
       "${openssl_batch}" \
-      -newkey "ec:${ecparams_file}"
+      -newkey "${ca_newkey_arg}"
     
     # Make root CA certificate
     "${openssl}" ca \
@@ -145,7 +151,7 @@ generate_pki () {
       -keyout "${signing_ca_priv_key}" \
       "${openssl_keypwd}" \
       "${openssl_batch}" \
-      -newkey "ec:${ecparams_file}"
+      -newkey "${ca_newkey_arg}"
 
     # Make signing CA certificate
     "${openssl}" ca \
@@ -160,14 +166,7 @@ generate_pki () {
 
 generate_new_batch () {
   local openssl=${OPENSSL:-$(which openssl)}
-  # Curve parameters (default NIST P-521 / secp521r1 for non-PQ attestation; override with OPENSK_EC_CURVE)
-  local ec_curve="${OPENSK_EC_CURVE:-secp521r1}"
-  local ec_md="sha512"
-  case "${ec_curve}" in
-    prime256v1|secp256r1|secp256k1) ec_md="sha256" ;;
-    secp384r1|brainpoolP384r1) ec_md="sha384" ;;
-    *) ec_md="sha512" ;;
-  esac
+  # Curve parameters
   local ecparams_file=crypto_data/ecparams.pem
   # OpenSK AAGUID
   local aaguid_file=crypto_data/aaguid.txt
