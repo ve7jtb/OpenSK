@@ -15,9 +15,9 @@
 pub mod keys;
 
 use crate::ctap::PIN_AUTH_LENGTH;
-use crate::ctap::cbor_write;
 #[cfg(feature = "fingerprint")]
 use crate::ctap::cbor_read;
+use crate::ctap::cbor_write;
 use crate::ctap::data_formats::{
     SignatureAlgorithm, extract_byte_string, extract_map, ok_or_missing,
 };

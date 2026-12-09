@@ -14,28 +14,20 @@
 # Lint as: python3
 """Tools that implements vendor-specific CTAP2 commands to configure OpenSK."""
 
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import argparse
-import getpass
 import datetime
+import getpass
 import os
 import sys
-from unittest.mock import patch
 import uuid
+from unittest.mock import patch
 
 import colorama
-from tqdm.auto import tqdm
-
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-
-from fido2 import ctap
-from fido2 import ctap2
-from fido2 import hid
+from fido2 import ctap, ctap2, hid
+from tqdm.auto import tqdm
 
 OPENSK_VID_PID = (0x18D1, 0x0239)
 OPENSK_VENDOR_CONFIGURE = 0x40
@@ -77,12 +69,14 @@ def trigger_opensk_up(status_code):
 def get_opensk_devices(batch_mode):
     devices = []
     for dev in hid.CtapHidDevice.list_devices():
-        if (dev.descriptor.vid, dev.descriptor.pid) == OPENSK_VID_PID:
-            if dev.capabilities & hid.CAPABILITY.CBOR:
-                if batch_mode:
-                    devices.append(ctap2.Ctap2(dev))
-                else:
-                    return [ctap2.Ctap2(dev)]
+        if (
+            dev.descriptor.vid,
+            dev.descriptor.pid,
+        ) == OPENSK_VID_PID and dev.capabilities & hid.CAPABILITY.CBOR:
+            if batch_mode:
+                devices.append(ctap2.Ctap2(dev))
+            else:
+                return [ctap2.Ctap2(dev)]
     return devices
 
 
@@ -201,10 +195,15 @@ def read_opensk_firmware_version(repo_root: str) -> int:
     if os.path.exists(env_rs_path):
         with open(env_rs_path, "r", encoding="utf-8") as f:
             text = f.read()
-        m = re.search(r"OPENSK_FIRMWARE_VERSION\s*:\s*u64\s*=\s*(0x[0-9a-fA-F_]+|\d+)", text)
+        m = re.search(
+            r"OPENSK_FIRMWARE_VERSION\s*:\s*u64\s*=\s*(0x[0-9a-fA-F_]+|\d+)", text
+        )
         if m:
             return int(m.group(1).replace("_", ""), 0)
-        m2 = re.search(r"fn\s+firmware_version\s*\([^)]*\)\s*->\s*Option<u64>\s*\{\s*Some\((0x[0-9a-fA-F_]+|\d+)\)", text)
+        m2 = re.search(
+            r"fn\s+firmware_version\s*\([^)]*\)\s*->\s*Option<u64>\s*\{\s*Some\((0x[0-9a-fA-F_]+|\d+)\)",
+            text,
+        )
         if m2:
             return int(m2.group(1).replace("_", ""), 0)
     return 256
@@ -222,9 +221,7 @@ def sync_mds_metadata_files(
     rsa4096_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_rsa4096.pem")
     es384_root_pem = os.path.join(default_ent_dir, "enterprise_root_ca_es384.pem")
     classical_roots = (
-        [rsa4096_root_pem]
-        if os.path.exists(rsa4096_root_pem)
-        else [es384_root_pem]
+        [rsa4096_root_pem] if os.path.exists(rsa4096_root_pem) else [es384_root_pem]
     )
     root_certs_b64 = []
     for r_pem in [pq_root_pem, *classical_roots]:
@@ -258,7 +255,28 @@ def sync_mds_metadata_files(
     ]
     canonical_get_info_algs = [
         {"type": "public-key", "alg": alg_id}
-        for alg_id in [-7, -35, -36, -47, -267, -268, -8, -53, -48, -49, -50, -54, -55, -56, -57, -58, -59, -60, -61, -257]
+        for alg_id in [
+            -7,
+            -35,
+            -36,
+            -47,
+            -267,
+            -268,
+            -8,
+            -53,
+            -48,
+            -49,
+            -50,
+            -54,
+            -55,
+            -56,
+            -57,
+            -58,
+            -59,
+            -60,
+            -61,
+            -257,
+        ]
     ]
     canonical_extensions = [
         "hmac-secret",
@@ -286,23 +304,31 @@ def sync_mds_metadata_files(
         with open(mds_path, "r", encoding="utf-8") as f:
             mds = json.load(f)
         mds["authenticationAlgorithms"] = canonical_auth_algs
-        if "authenticatorGetInfo" in mds and isinstance(mds["authenticatorGetInfo"], dict):
+        if "authenticatorGetInfo" in mds and isinstance(
+            mds["authenticatorGetInfo"], dict
+        ):
             mds["authenticatorGetInfo"]["algorithms"] = canonical_get_info_algs
             mds["authenticatorGetInfo"]["extensions"] = canonical_extensions
         if fw_version is not None:
             mds["authenticatorVersion"] = fw_version
-            if "authenticatorGetInfo" in mds and isinstance(mds["authenticatorGetInfo"], dict):
+            if "authenticatorGetInfo" in mds and isinstance(
+                mds["authenticatorGetInfo"], dict
+            ):
                 mds["authenticatorGetInfo"]["firmwareVersion"] = fw_version
         if root_certs_b64:
             mds["attestationRootCertificates"] = root_certs_b64
         for ta in mds.get("mtcTrustAnchors", []):
             ca_id_str = ta.get("caId")
-            if batch_trust_anchor is not None and ca_id_str == batch_trust_anchor.get("caId"):
+            if batch_trust_anchor is not None and ca_id_str == batch_trust_anchor.get(
+                "caId"
+            ):
                 ta["maxBatchWindow"] = batch_trust_anchor["maxBatchWindow"]
                 ta["subtrees"] = batch_trust_anchor["subtrees"]
                 if "batchKeys" in batch_trust_anchor:
                     ta["batchKeys"] = batch_trust_anchor["batchKeys"]
-            elif ent_trust_anchor is not None and ca_id_str == ent_trust_anchor.get("caId"):
+            elif ent_trust_anchor is not None and ca_id_str == ent_trust_anchor.get(
+                "caId"
+            ):
                 ta["maxBatchWindow"] = ent_trust_anchor["maxBatchWindow"]
                 ta["subtrees"] = ent_trust_anchor["subtrees"]
             for bk in ta.get("batchKeys", []):
@@ -313,11 +339,20 @@ def sync_mds_metadata_files(
         with open(mds_path, "w", encoding="utf-8") as f:
             json.dump(mds, f, indent=2)
             f.write("\n")
-    info("Synchronized metadata/metadata_mldsa*.json with stateless Root CAs, firmwareVersion, and MTC trust anchors.")
+    info(
+        "Synchronized metadata/metadata_mldsa*.json with stateless Root CAs, firmwareVersion, and MTC trust anchors."
+    )
 
 
 def fido_mtc_leaf_hash(
-    ca_id, serial, not_before, not_after, aaguid_bytes, fw_version, pub_key_hash, extensions=b""
+    ca_id,
+    serial,
+    not_before,
+    not_after,
+    aaguid_bytes,
+    fw_version,
+    pub_key_hash,
+    extensions=b"",
 ):
     """Computes RFC 9162 §2.1.1 leaf hash SHA-256(0x00 || FidoMtcLogEntry)."""
     buf = bytearray()
@@ -381,7 +416,7 @@ def encode_mtc_proof_tls(start, end, inclusion_path, extensions=b"", signatures=
     out.extend(struct.pack(">H", len(extensions)))
     out.extend(extensions)
     out.extend(start.to_bytes(8, "big")[2:8])  # uint48 start
-    out.extend(end.to_bytes(8, "big")[2:8])    # uint48 end
+    out.extend(end.to_bytes(8, "big")[2:8])  # uint48 end
     out.extend(struct.pack(">H", len(proof_concat)))
     out.extend(proof_concat)
     sig_len = len(signatures)
@@ -413,9 +448,7 @@ def sign_subtree_checkpoint_with_root_ca(
     ca_id, log_number, start, end, root_hash, root_key_path, root_cert_path
 ):
     """Signs FidoMtcSubtreeCheckpoint with the stateless Enterprise Root CA key."""
-    checkpoint = encode_mtc_subtree_checkpoint(
-        ca_id, log_number, start, end, root_hash
-    )
+    checkpoint = encode_mtc_subtree_checkpoint(ca_id, log_number, start, end, root_hash)
     if not (os.path.exists(root_key_path) and os.path.exists(root_cert_path)):
         return None
     import subprocess
@@ -564,7 +597,7 @@ def main(args):
         cert_pem = args.certificate.read()
     cert = x509.load_pem_x509_certificate(cert_pem)
     # Some sanity/validity checks
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     if cert.not_valid_before_utc > now:
         fatal("Certificate validity starts in the future.")
     if cert.not_valid_after_utc <= now:
@@ -634,7 +667,9 @@ def main(args):
                     with open(sib_cert_path, "rb") as scf:
                         sib_cert = x509.load_pem_x509_certificate(scf.read())
                     sib_der = sib_cert.public_bytes(serialization.Encoding.DER)
-                    sib_cose_pk = extract_cose_public_key_from_cert(sib_cert, sib_der, sib_alg)
+                    sib_cose_pk = extract_cose_public_key_from_cert(
+                        sib_cert, sib_der, sib_alg
+                    )
                     sib_nb = int(sib_cert.not_valid_before_utc.timestamp())
                     sib_na = (
                         int(sib_cert.not_valid_after_utc.timestamp())
@@ -730,14 +765,18 @@ def main(args):
             if args.classical_priv_key is not None:
                 c_key_raw = args.classical_priv_key.read()
             elif os.path.exists(os.path.join(default_classical_dir, "fidont.key")):
-                with open(os.path.join(default_classical_dir, "fidont.key"), "rb") as ckf:
+                with open(
+                    os.path.join(default_classical_dir, "fidont.key"), "rb"
+                ) as ckf:
                     c_key_raw = ckf.read()
 
             c_cert_pem = None
             if args.classical_certificate is not None:
                 c_cert_pem = args.classical_certificate.read()
             elif os.path.exists(os.path.join(default_classical_dir, "fidont_cert.pem")):
-                with open(os.path.join(default_classical_dir, "fidont_cert.pem"), "rb") as ccf:
+                with open(
+                    os.path.join(default_classical_dir, "fidont_cert.pem"), "rb"
+                ) as ccf:
                     c_cert_pem = ccf.read()
 
             if c_key_raw is not None and c_cert_pem is not None:
@@ -749,9 +788,7 @@ def main(args):
                     fatal("Classical batch certificate expired.")
                 c_cert_der = c_cert.public_bytes(serialization.Encoding.DER)
                 c_key_encoded = (
-                    c_key_bytes
-                    if c_alg is None
-                    else cbor.encode([c_alg, c_key_bytes])
+                    c_key_bytes if c_alg is None else cbor.encode([c_alg, c_key_bytes])
                 )
                 provisioned_mtc["cKey"] = c_key_encoded
                 provisioned_mtc["cX5c"] = c_cert_der
@@ -827,23 +864,25 @@ def main(args):
 
     ent_cbor_data = None
     ent_extra_cert_chunk = b""
-    batch_trust_anchor_obj = trust_anchor if (mtc_format is not None and args.mtc_trust_anchor_out) else None
+    batch_trust_anchor_obj = (
+        trust_anchor if (mtc_format is not None and args.mtc_trust_anchor_out) else None
+    )
     ent_trust_anchor_obj = None
     if args.enterprise:
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         default_ent_dir = os.path.join(repo_root, "crypto_data_enterprise")
 
         if args.enterprise_priv_key is not None:
-            ent_cose_alg, ent_key_bytes, ent_priv_key = extract_key_material(
+            ent_cose_alg, ent_key_bytes, _ent_priv_key = extract_key_material(
                 args.enterprise_priv_key.read()
             )
         elif os.path.exists(os.path.join(default_ent_dir, "fidont.key")):
             with open(os.path.join(default_ent_dir, "fidont.key"), "rb") as ekf:
-                ent_cose_alg, ent_key_bytes, ent_priv_key = extract_key_material(
+                ent_cose_alg, ent_key_bytes, _ent_priv_key = extract_key_material(
                     ekf.read()
                 )
         else:
-            ent_cose_alg, ent_key_bytes, ent_priv_key = cose_alg, key_bytes, priv_key
+            ent_cose_alg, ent_key_bytes = cose_alg, key_bytes
 
         if args.enterprise_certificate is not None:
             ent_cert_pem = args.enterprise_certificate.read()
@@ -1040,7 +1079,9 @@ def main(args):
                     on_keepalive=trigger_opensk_up,
                 )
             if ent_cbor_data is not None:
-                info("Programming Enterprise Attestation key + dual (mtcCert + x5c) certificate (touch if prompted)...")
+                info(
+                    "Programming Enterprise Attestation key + dual (mtcCert + x5c) certificate (touch if prompted)..."
+                )
                 result = authenticator.send_cbor(
                     OPENSK_VENDOR_CONFIGURE,
                     data=ent_cbor_data,
@@ -1062,17 +1103,13 @@ def main(args):
                 error("Failed to configure OpenSK (unsupported command).")
             elif ex.code.value == 0xF2:  # VENDOR_INTERNAL_ERROR
                 error(
-                    (
-                        "Failed to configure OpenSK (lockdown conditions not met "
-                        "or hardware error)."
-                    )
+                    "Failed to configure OpenSK (lockdown conditions not met "
+                    "or hardware error)."
                 )
             elif ex.code.value == ctap.CtapError.ERR.INVALID_PARAMETER:
                 error(
-                    (
-                        "Failed to configure OpenSK (device is partially programmed but "
-                        "the given cert/key don't match the ones currently programmed)."
-                    )
+                    "Failed to configure OpenSK (device is partially programmed but "
+                    "the given cert/key don't match the ones currently programmed)."
                 )
             else:
                 error(f"Failed to configure OpenSK (unknown error: {ex})")
@@ -1268,7 +1305,7 @@ if __name__ == "__main__":
         default="123456",
         dest="enterprise_serial",
         help=(
-            'Settable FIDO Enterprise serial number (OID 1.3.6.1.4.1.45724.1.1.2) for the '
+            "Settable FIDO Enterprise serial number (OID 1.3.6.1.4.1.45724.1.1.2) for the "
             'Enterprise key and X.509 certificate (default: "123456").'
         ),
     )
@@ -1309,4 +1346,3 @@ if __name__ == "__main__":
         help="Optional path to write the Enterprise FIDO MDS MtcTrustAnchor JSON (with batchKeys=[]).",
     )
     main(parser.parse_args())
-

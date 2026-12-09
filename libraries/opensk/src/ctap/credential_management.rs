@@ -1117,7 +1117,8 @@ mod test {
             credential_id: Some(credential_id.clone()),
             user: Some(attempted_user),
         };
-        let mut update_auth_data = vec![CredentialManagementSubCommand::UpdateUserInformation as u8];
+        let mut update_auth_data =
+            vec![CredentialManagementSubCommand::UpdateUserInformation as u8];
         super::super::cbor_write(update_params.clone().into(), &mut update_auth_data).unwrap();
         let update_pin_uv_auth_param = authenticate_pin_uv_auth_token(
             &persistent_token,

@@ -46,7 +46,7 @@ const MAX_USER_HANDLE_LENGTH: usize = 64;
 
 // CTAP specification (version 20190130) section 6.1
 #[derive(Debug, PartialEq, Eq)]
-#[allow(clippy::enum_variant_names)]
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
 pub enum Command {
     AuthenticatorMakeCredential(AuthenticatorMakeCredentialParameters),
     AuthenticatorGetAssertion(AuthenticatorGetAssertionParameters),
@@ -186,7 +186,10 @@ impl core::fmt::Debug for AuthenticatorMakeCredentialParameters {
             .field("exclude_list", &self.exclude_list)
             .field("extensions", &self.extensions)
             .field("options", &self.options)
-            .field("pin_uv_auth_param", &self.pin_uv_auth_param.as_ref().map(|p| TruncatedBytes(p)))
+            .field(
+                "pin_uv_auth_param",
+                &self.pin_uv_auth_param.as_ref().map(|p| TruncatedBytes(p)),
+            )
             .field("pin_uv_auth_protocol", &self.pin_uv_auth_protocol)
             .field("enterprise_attestation", &self.enterprise_attestation)
             .field(
@@ -316,7 +319,10 @@ impl core::fmt::Debug for AuthenticatorGetAssertionParameters {
             .field("allow_list", &self.allow_list)
             .field("extensions", &self.extensions)
             .field("options", &self.options)
-            .field("pin_uv_auth_param", &self.pin_uv_auth_param.as_ref().map(|p| TruncatedBytes(p)))
+            .field(
+                "pin_uv_auth_param",
+                &self.pin_uv_auth_param.as_ref().map(|p| TruncatedBytes(p)),
+            )
             .field("pin_uv_auth_protocol", &self.pin_uv_auth_protocol)
             .finish()
     }
@@ -399,9 +405,18 @@ impl core::fmt::Debug for AuthenticatorClientPinParameters {
             .field("pin_uv_auth_protocol", &self.pin_uv_auth_protocol)
             .field("sub_command", &self.sub_command)
             .field("key_agreement", &self.key_agreement)
-            .field("pin_uv_auth_param", &self.pin_uv_auth_param.as_ref().map(|p| TruncatedBytes(p)))
-            .field("new_pin_enc", &self.new_pin_enc.as_ref().map(|p| TruncatedBytes(p)))
-            .field("pin_hash_enc", &self.pin_hash_enc.as_ref().map(|p| TruncatedBytes(p)))
+            .field(
+                "pin_uv_auth_param",
+                &self.pin_uv_auth_param.as_ref().map(|p| TruncatedBytes(p)),
+            )
+            .field(
+                "new_pin_enc",
+                &self.new_pin_enc.as_ref().map(|p| TruncatedBytes(p)),
+            )
+            .field(
+                "pin_hash_enc",
+                &self.pin_hash_enc.as_ref().map(|p| TruncatedBytes(p)),
+            )
             .field("permissions", &self.permissions)
             .field("permissions_rp_id", &self.permissions_rp_id)
             .finish()

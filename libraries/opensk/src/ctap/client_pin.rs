@@ -2148,8 +2148,7 @@ mod test {
         );
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
-        params.permissions =
-            Some(0xFF & !(PinPermission::PersistentCredentialManagementReadOnly as u8));
+        params.permissions = Some(!(PinPermission::PersistentCredentialManagementReadOnly as u8));
         #[cfg(not(feature = "config_command"))]
         {
             params.permissions = params
@@ -2215,8 +2214,7 @@ mod test {
         );
         let mut env = TestEnv::default();
         set_standard_pin(&mut env);
-        params.permissions =
-            Some(0xFF & !(PinPermission::PersistentCredentialManagementReadOnly as u8));
+        params.permissions = Some(!(PinPermission::PersistentCredentialManagementReadOnly as u8));
         #[cfg(not(feature = "config_command"))]
         {
             params.permissions = params

@@ -20,7 +20,7 @@ subtle = { version = "2.2", default-features = false, features = ["nightly"] }
 arbitrary = { version = "0.4.7", features = ["derive"], optional = true }
 ed25519-compact = { version = "1", default-features = false, optional = true }
 fn-dsa = { path = "../fn-dsa/fn-dsa", default-features = false, optional = true }
-ml-dsa = { version = "0.1.1", default-features = false, optional = true }
+ml-dsa = { path = "../ml-dsa", default-features = false, optional = true }
 shake = { version = "0.1", default-features = false, optional = true }
 rand_core = "0.6.4"
 rand = { version = "0.8.6", default-features = false, optional = true }
@@ -87,7 +87,4 @@ up_always_true = []
 
 [dev-dependencies]
 enum-iterator = "0.6.0"
-
-[patch.crates-io]
-ml-dsa = { path = "../ml-dsa" }
 

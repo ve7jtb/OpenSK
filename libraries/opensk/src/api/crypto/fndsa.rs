@@ -274,8 +274,8 @@ impl FnDsaSecretKey {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::env::test::TestEnv;
     use crate::env::Env;
+    use crate::env::test::TestEnv;
     use fn_dsa::{VerifyingKey, VerifyingKeyStandard};
 
     #[test]

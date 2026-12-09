@@ -1334,9 +1334,9 @@ impl TryFrom<cbor::Value> for CoseKey {
         #[cfg(feature = "mldsa")]
         if matches!(
             algorithm.as_ref().cloned().map(extract_integer),
-            Some(Ok(
-                ML_DSA_44_ALGORITHM | ML_DSA_65_ALGORITHM | ML_DSA_87_ALGORITHM
-            ))
+            Some(Ok(ML_DSA_44_ALGORITHM
+                | ML_DSA_65_ALGORITHM
+                | ML_DSA_87_ALGORITHM))
         ) {
             use crate::api::crypto::mldsa::{
                 ML_DSA_44_PK_SIZE, ML_DSA_65_PK_SIZE, ML_DSA_87_PK_SIZE,
@@ -1391,14 +1391,12 @@ impl TryFrom<cbor::Value> for CoseKey {
         #[cfg(feature = "pq_composite")]
         if matches!(
             algorithm.as_ref().cloned().map(extract_integer),
-            Some(Ok(
-                ML_DSA_44_ES256_ALGORITHM
-                    | ML_DSA_65_ES256_ALGORITHM
-                    | ML_DSA_87_ES384_ALGORITHM
-                    | ML_DSA_44_ED25519_ALGORITHM
-                    | ML_DSA_65_ED25519_ALGORITHM
-                    | ML_DSA_87_ED448_ALGORITHM
-            ))
+            Some(Ok(ML_DSA_44_ES256_ALGORITHM
+                | ML_DSA_65_ES256_ALGORITHM
+                | ML_DSA_87_ES384_ALGORITHM
+                | ML_DSA_44_ED25519_ALGORITHM
+                | ML_DSA_65_ED25519_ALGORITHM
+                | ML_DSA_87_ED448_ALGORITHM))
         ) {
             use crate::api::crypto::composite::{
                 ML_DSA_44_ED25519_PK_SIZE, ML_DSA_44_ES256_PK_SIZE, ML_DSA_65_ED25519_PK_SIZE,
@@ -1474,7 +1472,9 @@ impl TryFrom<cbor::Value> for CoseKey {
             ES384_ALGORITHM => {
                 use crate::api::crypto::es384::ES384_FIELD_SIZE;
                 if x_bytes.len() != ES384_FIELD_SIZE
-                    || y_bytes.as_ref().is_some_and(|y| y.len() != ES384_FIELD_SIZE)
+                    || y_bytes
+                        .as_ref()
+                        .is_some_and(|y| y.len() != ES384_FIELD_SIZE)
                 {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }
@@ -1489,7 +1489,9 @@ impl TryFrom<cbor::Value> for CoseKey {
             ES512_ALGORITHM => {
                 use crate::api::crypto::es512::ES512_FIELD_SIZE;
                 if x_bytes.len() != ES512_FIELD_SIZE
-                    || y_bytes.as_ref().is_some_and(|y| y.len() != ES512_FIELD_SIZE)
+                    || y_bytes
+                        .as_ref()
+                        .is_some_and(|y| y.len() != ES512_FIELD_SIZE)
                 {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }
@@ -1504,7 +1506,9 @@ impl TryFrom<cbor::Value> for CoseKey {
             ES256K_ALGORITHM => {
                 use crate::api::crypto::es256k::ES256K_FIELD_SIZE;
                 if x_bytes.len() != ES256K_FIELD_SIZE
-                    || y_bytes.as_ref().is_some_and(|y| y.len() != ES256K_FIELD_SIZE)
+                    || y_bytes
+                        .as_ref()
+                        .is_some_and(|y| y.len() != ES256K_FIELD_SIZE)
                 {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }
@@ -1519,7 +1523,9 @@ impl TryFrom<cbor::Value> for CoseKey {
             ESB384_ALGORITHM => {
                 use crate::api::crypto::brainpool::ESB384_FIELD_SIZE;
                 if x_bytes.len() != ESB384_FIELD_SIZE
-                    || y_bytes.as_ref().is_some_and(|y| y.len() != ESB384_FIELD_SIZE)
+                    || y_bytes
+                        .as_ref()
+                        .is_some_and(|y| y.len() != ESB384_FIELD_SIZE)
                 {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }
@@ -1534,7 +1540,9 @@ impl TryFrom<cbor::Value> for CoseKey {
             ESB512_ALGORITHM => {
                 use crate::api::crypto::brainpool::ESB512_FIELD_SIZE;
                 if x_bytes.len() != ESB512_FIELD_SIZE
-                    || y_bytes.as_ref().is_some_and(|y| y.len() != ESB512_FIELD_SIZE)
+                    || y_bytes
+                        .as_ref()
+                        .is_some_and(|y| y.len() != ESB512_FIELD_SIZE)
                 {
                     return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
                 }

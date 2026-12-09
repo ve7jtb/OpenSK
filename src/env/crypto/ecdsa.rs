@@ -41,10 +41,10 @@ impl EcSecretKey for SecretKey {
     fn random(rng: &mut impl Rng) -> Self {
         loop {
             let bytes = rng.gen_uniform_u8x32();
-            if let Ok(private) = Private::import(&bytes) {
-                if private.public().is_ok() {
-                    return SecretKey(private);
-                }
+            if let Ok(private) = Private::import(&bytes)
+                && private.public().is_ok()
+            {
+                return SecretKey(private);
             }
         }
     }

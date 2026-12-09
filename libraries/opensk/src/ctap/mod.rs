@@ -540,19 +540,17 @@ pub fn check_user_presence<E: Env>(env: &mut E, channel: Channel) -> CtapResult<
                 let _ = send_packets(env, endpoint, keepalive_msg);
                 keepalive_timer = env.clock().make_timer(KEEPALIVE_DELAY_MS);
             }
-            match env.hid_connection().recv(&mut packet, 20) {
-                Ok(RecvStatus::Received(rx_endpoint)) => {
-                    let (received_cid, processed_packet) =
-                        CtapHid::<E>::process_single_packet(&packet);
-                    if rx_endpoint != endpoint || received_cid != cid {
-                        let busy_error = CtapHid::<E>::busy_error(received_cid);
-                        let _ = send_packets(env, rx_endpoint, busy_error);
-                    } else if is_cancel(&processed_packet) {
-                        debug_ctap!(env, "User presence check cancelled");
-                        return Err(Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL);
-                    }
+            if let Ok(RecvStatus::Received(rx_endpoint)) =
+                env.hid_connection().recv(&mut packet, 20)
+            {
+                let (received_cid, processed_packet) = CtapHid::<E>::process_single_packet(&packet);
+                if rx_endpoint != endpoint || received_cid != cid {
+                    let busy_error = CtapHid::<E>::busy_error(received_cid);
+                    let _ = send_packets(env, rx_endpoint, busy_error);
+                } else if is_cancel(&processed_packet) {
+                    debug_ctap!(env, "User presence check cancelled");
+                    return Err(Ctap2StatusCode::CTAP2_ERR_KEEPALIVE_CANCEL);
                 }
-                _ => (),
             }
         }
 
@@ -1275,17 +1273,19 @@ impl<E: Env> CtapState<E> {
 
         use preview_sign::SelectedAttestationFormat;
 
-        let explicit_mtc_pref = attestation_formats_preference.as_deref().is_some_and(|prefs| {
-            prefs.iter().any(|pref| {
-                mtc_att.is_some()
-                    && matches!(
-                        pref.as_str(),
-                        mtc::MTC_FORMAT_STR
-                            | mtc::MTC_KEYREF_FORMAT_STR
-                            | mtc::MTC_MDS_FORMAT_STR
-                    )
-            })
-        });
+        let explicit_mtc_pref = attestation_formats_preference
+            .as_deref()
+            .is_some_and(|prefs| {
+                prefs.iter().any(|pref| {
+                    mtc_att.is_some()
+                        && matches!(
+                            pref.as_str(),
+                            mtc::MTC_FORMAT_STR
+                                | mtc::MTC_KEYREF_FORMAT_STR
+                                | mtc::MTC_MDS_FORMAT_STR
+                        )
+                })
+            });
         let default_format = match &mtc_att {
             Some(_) => SelectedAttestationFormat::Mtc,
             None => SelectedAttestationFormat::Packed,
@@ -1294,9 +1294,7 @@ impl<E: Env> CtapState<E> {
             Some(prefs) => prefs
                 .iter()
                 .find_map(|pref| match pref.as_str() {
-                    mtc::MTC_FORMAT_STR
-                    | mtc::MTC_KEYREF_FORMAT_STR
-                    | mtc::MTC_MDS_FORMAT_STR
+                    mtc::MTC_FORMAT_STR | mtc::MTC_KEYREF_FORMAT_STR | mtc::MTC_MDS_FORMAT_STR
                         if mtc_att.is_some() =>
                     {
                         Some(SelectedAttestationFormat::Mtc)
@@ -1347,10 +1345,9 @@ impl<E: Env> CtapState<E> {
                 _ => 72,
             };
             let use_tier1_packed = !explicit_mtc_pref
-                && active_mtc
-                    .x5c
-                    .as_ref()
-                    .is_some_and(|x5c_der| auth_data.len() + est_sig_len + x5c_der.len() + 60 <= 7550);
+                && active_mtc.x5c.as_ref().is_some_and(|x5c_der| {
+                    auth_data.len() + est_sig_len + x5c_der.len() + 60 <= 7550
+                });
             if use_classical_packed || use_tier1_packed {
                 selected_format = SelectedAttestationFormat::Packed;
             }
@@ -1434,9 +1431,7 @@ impl<E: Env> CtapState<E> {
                 // `deviceSerial` MUST ONLY be populated when Enterprise Attestation (`ep_att == true`)
                 // was granted. For non-enterprise registrations (`ep_att == false`), `deviceSerial`
                 // MUST be omitted to preserve batch anonymity.
-                let device_serial_opt = if ep_att
-                    && let Some(ent_mtc) = mtc_att.as_ref()
-                {
+                let device_serial_opt = if ep_att && let Some(ent_mtc) = mtc_att.as_ref() {
                     mtc::MtcProof::from_tls_bytes(&ent_mtc.cert.mtc_proof).and_then(|p| {
                         if p.extensions.is_empty() {
                             None
@@ -1514,23 +1509,17 @@ impl<E: Env> CtapState<E> {
         signature_data.extend(client_data_hash);
 
         let (fmt, alg, signature, x5c, pub_key, mtc_cert) = match selected_format {
-            SelectedAttestationFormat::NoneFormat => (
-                String::from("none"),
-                0,
-                Vec::new(),
-                None,
-                None,
-                None,
-            ),
+            SelectedAttestationFormat::NoneFormat => {
+                (String::from("none"), 0, Vec::new(), None, None, None)
+            }
             SelectedAttestationFormat::Mtc => {
                 let Attestation {
                     wrapped_private_key,
                     ..
                 } = attestation.ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                 let mtc_att = mtc_att.ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-                let attestation_key =
-                    PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
-                        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let attestation_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
                 let alg = attestation_key.signature_algorithm() as i64;
                 let sig = attestation_key.sign_and_encode(env.rng(), &signature_data)?;
                 // WebAuthn Level 4 §8.10: `attStmt.mtcCert` on the wire is always the
@@ -2040,11 +2029,12 @@ impl<E: Env> CtapState<E> {
             options.push((String::from("uv"), has_fingerprint));
             options.push((String::from("bioEnroll"), has_fingerprint));
         }
-        let has_enterprise_attestation = env.customization().enterprise_attestation_mode().is_some()
-            || env
-                .persist()
-                .get_attestation(AttestationId::Enterprise)?
-                .is_some();
+        let has_enterprise_attestation =
+            env.customization().enterprise_attestation_mode().is_some()
+                || env
+                    .persist()
+                    .get_attestation(AttestationId::Enterprise)?
+                    .is_some();
         if has_enterprise_attestation {
             options.push((String::from("ep"), storage::enterprise_attestation(env)?));
         }
@@ -2065,10 +2055,7 @@ impl<E: Env> CtapState<E> {
             .and_then(|att| mtc::ProvisionedMtcAttestation::from_bytes(&att.certificate))
             .is_some();
         let attestation_formats = if supports_mtc {
-            vec![
-                String::from(mtc::MTC_FORMAT_STR),
-                String::from("packed"),
-            ]
+            vec![String::from(mtc::MTC_FORMAT_STR), String::from("packed")]
         } else {
             vec![String::from("packed")]
         };
@@ -2457,8 +2444,7 @@ mod test {
             0x16 => cbor_array!["packed"],
             0x19 => enc_id,
             0x1E => enc_state,
-            #[cfg(feature = "config_command")]
-            0x1F => cbor_array![2, 3],
+            0x1F => cfg!(feature = "config_command").then(|| cbor_array![2, 3]),
         };
 
         let mut response_cbor = vec![0x00];
@@ -3981,10 +3967,12 @@ mod test {
             _ => panic!("Invalid response type"),
         };
         let non_rk_cred_id = if !rk {
-            Some(parse_credential_id_from_non_resident_make_credential_response(
-                &mut env,
-                make_credential_response,
-            ))
+            Some(
+                parse_credential_id_from_non_resident_make_credential_response(
+                    &mut env,
+                    make_credential_response,
+                ),
+            )
         } else {
             None
         };
@@ -4112,9 +4100,9 @@ mod test {
         assert_eq!(
             salt1,
             [
-                0x52, 0x74, 0x13, 0xeb, 0xb4, 0x82, 0x93, 0x77, 0x2d, 0xf3, 0x0f, 0x03, 0x1c,
-                0x5a, 0xc4, 0x65, 0x0c, 0x7d, 0xe1, 0x4b, 0xf9, 0x49, 0x86, 0x71, 0xae, 0x16,
-                0x34, 0x47, 0xb6, 0xa7, 0x72, 0xb3,
+                0x52, 0x74, 0x13, 0xeb, 0xb4, 0x82, 0x93, 0x77, 0x2d, 0xf3, 0x0f, 0x03, 0x1c, 0x5a,
+                0xc4, 0x65, 0x0c, 0x7d, 0xe1, 0x4b, 0xf9, 0x49, 0x86, 0x71, 0xae, 0x16, 0x34, 0x47,
+                0xb6, 0xa7, 0x72, 0xb3,
             ]
         );
 
@@ -4124,9 +4112,9 @@ mod test {
         assert_eq!(
             salt2,
             [
-                0xd6, 0x8a, 0xc0, 0x33, 0x29, 0xa1, 0x0e, 0xe5, 0xe0, 0xec, 0x83, 0x44, 0x92,
-                0xbb, 0x9a, 0x96, 0xa0, 0xe5, 0x47, 0xba, 0xf5, 0x63, 0xbf, 0x78, 0xcc, 0xbe,
-                0x87, 0x89, 0xb2, 0x2e, 0x77, 0x6b,
+                0xd6, 0x8a, 0xc0, 0x33, 0x29, 0xa1, 0x0e, 0xe5, 0xe0, 0xec, 0x83, 0x44, 0x92, 0xbb,
+                0x9a, 0x96, 0xa0, 0xe5, 0x47, 0xba, 0xf5, 0x63, 0xbf, 0x78, 0xcc, 0xbe, 0x87, 0x89,
+                0xb2, 0x2e, 0x77, 0x6b,
             ]
         );
 
@@ -5546,10 +5534,8 @@ mod test {
                                 let mut sec1 = vec![0x04];
                                 sec1.extend_from_slice(&x_bytes);
                                 sec1.extend_from_slice(&y_bytes);
-                                let vk =
-                                    p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
-                                let sig =
-                                    p384::ecdsa::Signature::from_der(&r.signature).unwrap();
+                                let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+                                let sig = p384::ecdsa::Signature::from_der(&r.signature).unwrap();
                                 assert!(vk.verify(&signed_data, &sig).is_ok());
                             }
                             SignatureAlgorithm::Es512 => {
@@ -5565,10 +5551,8 @@ mod test {
                                 let mut sec1 = vec![0x04];
                                 sec1.extend_from_slice(&x_bytes);
                                 sec1.extend_from_slice(&y_bytes);
-                                let vk =
-                                    p521::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
-                                let sig =
-                                    p521::ecdsa::Signature::from_der(&r.signature).unwrap();
+                                let vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+                                let sig = p521::ecdsa::Signature::from_der(&r.signature).unwrap();
                                 assert!(vk.verify(&signed_data, &sig).is_ok());
                             }
                             SignatureAlgorithm::Ed448 => {
@@ -5685,10 +5669,8 @@ mod test {
                     _ => unreachable!(),
                 };
                 let mldsa_sk = MlDsaSecretKey::import(variant, &seed).unwrap();
-                let cose_pk = CoseKey::from_mldsa_public_key(
-                    att_alg as i64,
-                    mldsa_sk.public_key_bytes(),
-                );
+                let cose_pk =
+                    CoseKey::from_mldsa_public_key(att_alg as i64, mldsa_sk.public_key_bytes());
                 let mut canonical_cose_pk_bytes = Vec::new();
                 cbor_write(cbor::Value::from(cose_pk), &mut canonical_cose_pk_bytes).unwrap();
                 let pub_key_hash = Sha::<TestEnv>::digest(&canonical_cose_pk_bytes);
@@ -5768,10 +5750,7 @@ mod test {
                 match get_info_resp {
                     ResponseData::AuthenticatorGetInfo(info) => {
                         let formats = info.attestation_formats.unwrap();
-                        assert_eq!(
-                            formats,
-                            vec![String::from("mtc"), String::from("packed")]
-                        );
+                        assert_eq!(formats, vec![String::from("mtc"), String::from("packed")]);
                         assert!(
                             info.extensions
                                 .unwrap()
@@ -5868,10 +5847,11 @@ mod test {
                     {
                         let mut small_cred_params = make_params.clone();
                         small_cred_params.user.user_id = vec![smaller_cred_alg as i64 as u8; 16];
-                        small_cred_params.pub_key_cred_params = vec![PublicKeyCredentialParameter {
-                            cred_type: PublicKeyCredentialType::PublicKey,
-                            alg: smaller_cred_alg,
-                        }];
+                        small_cred_params.pub_key_cred_params =
+                            vec![PublicKeyCredentialParameter {
+                                cred_type: PublicKeyCredentialType::PublicKey,
+                                alg: smaller_cred_alg,
+                            }];
                         small_cred_params.attestation_formats_preference = None;
                         let small_resp = ctap_state
                             .process_make_credential(&mut env, small_cred_params, DUMMY_CHANNEL)
@@ -5900,10 +5880,7 @@ mod test {
                     ResponseData::AuthenticatorMakeCredential(pr) => {
                         assert_eq!(pr.fmt, "packed");
                         assert_eq!(pr.att_stmt.alg, att_alg as i64);
-                        assert_eq!(
-                            pr.att_stmt.x5c.as_ref(),
-                            Some(&vec![mock_x509_der.clone()])
-                        );
+                        assert_eq!(pr.att_stmt.x5c.as_ref(), Some(&vec![mock_x509_der.clone()]));
                         assert!(pr.att_stmt.pub_key.is_none());
                         assert!(pr.att_stmt.mtc_cert.is_none());
                         assert_eq!(
@@ -6048,12 +6025,10 @@ mod test {
                                         user_display_name: None,
                                         user_icon: None,
                                     },
-                                    pub_key_cred_params: vec![
-                                        PublicKeyCredentialParameter {
-                                            cred_type: PublicKeyCredentialType::PublicKey,
-                                            alg: nr_alg,
-                                        },
-                                    ],
+                                    pub_key_cred_params: vec![PublicKeyCredentialParameter {
+                                        cred_type: PublicKeyCredentialType::PublicKey,
+                                        alg: nr_alg,
+                                    }],
                                     exclude_list: None,
                                     extensions: MakeCredentialExtensions::default(),
                                     options: MakeCredentialOptions {
@@ -6066,19 +6041,14 @@ mod test {
                                     attestation_formats_preference: None,
                                 };
                                 let nr_resp = ctap_state
-                                    .process_make_credential(
-                                        &mut env,
-                                        nr_params,
-                                        DUMMY_CHANNEL,
-                                    )
+                                    .process_make_credential(&mut env, nr_params, DUMMY_CHANNEL)
                                     .unwrap();
                                 let (nr_cbor_val, cred_id) = match nr_resp {
                                     ResponseData::AuthenticatorMakeCredential(nr_r) => {
                                         assert_eq!(nr_r.fmt, "mtc");
                                         let cred_len = ((nr_r.auth_data[53] as usize) << 8)
                                             | (nr_r.auth_data[54] as usize);
-                                        let cid =
-                                            nr_r.auth_data[55..55 + cred_len].to_vec();
+                                        let cid = nr_r.auth_data[55..55 + cred_len].to_vec();
                                         (cbor::Value::from(nr_r), cid)
                                     }
                                     _ => unreachable!(),
@@ -6109,11 +6079,7 @@ mod test {
                                     pin_uv_auth_protocol: None,
                                 };
                                 let ga_resp = ctap_state
-                                    .process_get_assertion(
-                                        &mut env,
-                                        ga_params,
-                                        DUMMY_CHANNEL,
-                                    )
+                                    .process_get_assertion(&mut env, ga_params, DUMMY_CHANNEL)
                                     .unwrap();
                                 match ga_resp {
                                     ResponseData::AuthenticatorGetAssertion(ga_r) => {
@@ -6162,9 +6128,8 @@ mod test {
                                     EncodedVerifyingKey::<MlDsa44>::try_from(pk_raw.as_slice())
                                         .unwrap();
                                 let vk = VerifyingKey::<MlDsa44>::decode(&pk_enc);
-                                let sig =
-                                    Signature::<MlDsa44>::try_from(r.att_stmt.sig.as_slice())
-                                        .unwrap();
+                                let sig = Signature::<MlDsa44>::try_from(r.att_stmt.sig.as_slice())
+                                    .unwrap();
                                 assert!(vk.verify(&signed_data, &sig).is_ok());
                             }
                             SignatureAlgorithm::MlDsa65 => {
@@ -6172,9 +6137,8 @@ mod test {
                                     EncodedVerifyingKey::<MlDsa65>::try_from(pk_raw.as_slice())
                                         .unwrap();
                                 let vk = VerifyingKey::<MlDsa65>::decode(&pk_enc);
-                                let sig =
-                                    Signature::<MlDsa65>::try_from(r.att_stmt.sig.as_slice())
-                                        .unwrap();
+                                let sig = Signature::<MlDsa65>::try_from(r.att_stmt.sig.as_slice())
+                                    .unwrap();
                                 assert!(vk.verify(&signed_data, &sig).is_ok());
                             }
                             SignatureAlgorithm::MlDsa87 => {
@@ -6182,9 +6146,8 @@ mod test {
                                     EncodedVerifyingKey::<MlDsa87>::try_from(pk_raw.as_slice())
                                         .unwrap();
                                 let vk = VerifyingKey::<MlDsa87>::decode(&pk_enc);
-                                let sig =
-                                    Signature::<MlDsa87>::try_from(r.att_stmt.sig.as_slice())
-                                        .unwrap();
+                                let sig = Signature::<MlDsa87>::try_from(r.att_stmt.sig.as_slice())
+                                    .unwrap();
                                 assert!(vk.verify(&signed_data, &sig).is_ok());
                             }
                             _ => unreachable!(),
@@ -6246,10 +6209,7 @@ mod test {
                 // Verify authenticatorGetInfo (0x04) advertises ["mtc", "packed"].
                 match ctap_state.process_get_info(&mut env).unwrap() {
                     ResponseData::AuthenticatorGetInfo(info_resp) => {
-                        let expected_formats = vec![
-                            String::from("mtc"),
-                            String::from("packed"),
-                        ];
+                        let expected_formats = vec![String::from("mtc"), String::from("packed")];
                         assert_eq!(info_resp.attestation_formats, Some(expected_formats));
                     }
                     _ => panic!("Expected AuthenticatorGetInfo"),
@@ -6412,11 +6372,7 @@ mod test {
         // Verify both Batch and Enterprise keys coexist and "ep": true is advertised in GetInfo.
         match ctap_state.process_get_info(&mut env).unwrap() {
             ResponseData::AuthenticatorGetInfo(info) => {
-                assert!(
-                    info.options
-                        .unwrap()
-                        .contains(&(String::from("ep"), true))
-                );
+                assert!(info.options.unwrap().contains(&(String::from("ep"), true)));
             }
             _ => panic!("Expected AuthenticatorGetInfo"),
         }
@@ -6776,9 +6732,9 @@ mod test {
 
     #[test]
     fn test_persistent_pin_uv_auth_token_and_encrypted_get_info() {
+        use crate::ctap::data_formats::CredentialManagementSubCommandParameters;
         use aes::cipher::generic_array::GenericArray;
         use aes::cipher::{BlockDecryptMut, KeyIvInit};
-        use crate::ctap::data_formats::CredentialManagementSubCommandParameters;
 
         fn decrypt_with_ppuat(ppuat: &[u8], info: &[u8], iv_and_ct: &[u8]) -> [u8; 16] {
             assert_eq!(iv_and_ct.len(), 32);
@@ -6788,7 +6744,8 @@ mod test {
             let iv = &iv_and_ct[..16];
             let mut block = [0u8; 16];
             block.copy_from_slice(&iv_and_ct[16..32]);
-            let mut decryptor = cbc::Decryptor::<aes::Aes128>::new_from_slices(aes_key, iv).unwrap();
+            let mut decryptor =
+                cbc::Decryptor::<aes::Aes128>::new_from_slices(aes_key, iv).unwrap();
             decryptor.decrypt_block_mut(GenericArray::from_mut_slice(&mut block));
             block
         }
@@ -6937,8 +6894,7 @@ mod test {
             CredentialManagementSubCommand::EnumerateRpsBegin,
         ] {
             let msg = [sub_command as u8];
-            let auth_param =
-                authenticate_pin_uv_auth_token(&ppuat, &msg, PinUvAuthProtocol::V2);
+            let auth_param = authenticate_pin_uv_auth_token(&ppuat, &msg, PinUvAuthProtocol::V2);
             let cm_resp = ctap_state.process_parsed_command(
                 &mut env,
                 Command::AuthenticatorCredentialManagement(
@@ -6960,7 +6916,8 @@ mod test {
             credential_id: None,
             user: None,
         };
-        let mut enum_cred_msg = vec![CredentialManagementSubCommand::EnumerateCredentialsBegin as u8];
+        let mut enum_cred_msg =
+            vec![CredentialManagementSubCommand::EnumerateCredentialsBegin as u8];
         cbor_write(sub_params.clone().into(), &mut enum_cred_msg).unwrap();
         let enum_cred_auth =
             authenticate_pin_uv_auth_token(&ppuat, &enum_cred_msg, PinUvAuthProtocol::V2);
@@ -7195,7 +7152,9 @@ mod test {
         .unwrap();
         let fake_p521_cert_der = vec![0x30, 0x82, 0x02, 0x90, 0xAA, 0xBB, 0xCC, 0xDD];
 
-        let mtc_proof = vec![0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0x00, 0x00, 0, 0, 0];
+        let mtc_proof = vec![
+            0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0x00, 0x00, 0, 0, 0,
+        ];
         let mut provisioned_mtc_bytes = Vec::new();
         cbor_write(
             cbor_map! {
@@ -7290,4 +7249,3 @@ mod test {
         }
     }
 }
-

@@ -42,13 +42,13 @@ impl Fe {
     #[cfg(test)]
     fn from_le_bytes_56(bytes: &[u8; 56]) -> Self {
         let mut limbs = [0u64; 8];
-        for i in 0..8 {
+        for (i, limb) in limbs.iter_mut().enumerate() {
             let offset = i * 7;
             let mut w = 0u64;
             for j in 0..7 {
                 w |= (bytes[offset + j] as u64) << (j * 8);
             }
-            limbs[i] = w;
+            *limb = w;
         }
         Self(limbs)
     }
@@ -62,7 +62,7 @@ impl Fe {
         let mut le56 = [0u8; 56];
         le56.copy_from_slice(&bytes[..56]);
         let fe = Self::from_le_bytes_56(&le56);
-        if &fe.to_bytes()[..56] != &le56[..] {
+        if fe.to_bytes()[..56] != le56[..] {
             return None;
         }
         Some(fe)
@@ -87,8 +87,8 @@ impl Fe {
 
     fn add(&self, rhs: &Self) -> Self {
         let mut out = [0u64; 8];
-        for i in 0..8 {
-            out[i] = self.0[i] + rhs.0[i];
+        for (i, item) in out.iter_mut().enumerate() {
+            *item = self.0[i] + rhs.0[i];
         }
         let mut res = Self(out);
         res.reduce_weak();
@@ -98,13 +98,9 @@ impl Fe {
     fn sub(&self, rhs: &Self) -> Self {
         // Add 2*p to avoid underflow before weak reduction.
         let mut out = [0u64; 8];
-        for i in 0..8 {
-            let two_p_i = if i == 4 {
-                2 * (MASK56 - 1)
-            } else {
-                2 * MASK56
-            };
-            out[i] = self.0[i] + two_p_i - rhs.0[i];
+        for (i, item) in out.iter_mut().enumerate() {
+            let two_p_i = if i == 4 { 2 * (MASK56 - 1) } else { 2 * MASK56 };
+            *item = self.0[i] + two_p_i - rhs.0[i];
         }
         let mut res = Self(out);
         res.reduce_weak();
@@ -118,8 +114,8 @@ impl Fe {
 
     fn mul_small(&self, rhs: u64) -> Self {
         let mut c = [0u128; 8];
-        for i in 0..8 {
-            c[i] = (self.0[i] as u128) * (rhs as u128);
+        for (i, item) in c.iter_mut().enumerate() {
+            *item = (self.0[i] as u128) * (rhs as u128);
         }
         Self::reduce_u128(&mut c)
     }
@@ -166,17 +162,17 @@ impl Fe {
         let v0 = (out[0] as u128) + carry;
         out[0] = (v0 as u64) & MASK56;
         let mut c_lo = (v0 >> 56) as u64;
-        for i in 1..4 {
-            let v = out[i] + c_lo;
-            out[i] = v & MASK56;
+        for item in &mut out[1..4] {
+            let v = *item + c_lo;
+            *item = v & MASK56;
             c_lo = v >> 56;
         }
         let v4 = (out[4] as u128) + carry + (c_lo as u128);
         out[4] = (v4 as u64) & MASK56;
         let mut c_hi = (v4 >> 56) as u64;
-        for i in 5..8 {
-            let v = out[i] + c_hi;
-            out[i] = v & MASK56;
+        for item in &mut out[5..8] {
+            let v = *item + c_hi;
+            *item = v & MASK56;
             c_hi = v >> 56;
         }
         out[0] += c_hi;
@@ -187,8 +183,8 @@ impl Fe {
     }
 
     /// Computes canonical 57-byte little-endian encoding of `self mod p`.
-    fn to_bytes(&self) -> [u8; ED448_KEY_SIZE] {
-        let mut tmp = *self;
+    fn to_bytes(self) -> [u8; ED448_KEY_SIZE] {
+        let mut tmp = self;
         tmp.reduce_weak();
         for i in 0..7 {
             let c = tmp.0[i] >> 56;
@@ -208,10 +204,10 @@ impl Fe {
         // Conditionally subtract p if tmp >= p.
         let mut diff = [0u64; 8];
         let mut borrow: i64 = 0;
-        for i in 0..8 {
+        for (i, diff_item) in diff.iter_mut().enumerate() {
             let p_i = if i == 4 { MASK56 - 1 } else { MASK56 };
             let v = (tmp.0[i] as i64) - (p_i as i64) - borrow;
-            diff[i] = (v as u64) & MASK56;
+            *diff_item = (v as u64) & MASK56;
             borrow = (v >> 56) & 1;
         }
         // If borrow == 0, tmp >= p so use diff; if borrow == 1, keep tmp.0.
@@ -284,8 +280,8 @@ impl Fe {
     fn ct_select(a: &Self, b: &Self, choice: u64) -> Self {
         let mask = choice.wrapping_neg();
         let mut out = [0u64; 8];
-        for i in 0..8 {
-            out[i] = (a.0[i] & !mask) | (b.0[i] & mask);
+        for (i, item) in out.iter_mut().enumerate() {
+            *item = (a.0[i] & !mask) | (b.0[i] & mask);
         }
         Self(out)
     }
@@ -315,37 +311,373 @@ const ORDER_L: [u64; 7] = [
 /// Stored in affine coordinates (x, y) where each coordinate is 8 x 56-bit radix limbs.
 const BASE_COMB_TABLE: [(Fe, Fe); 16] = [
     // Index  0 (b3..b0 = 0000)
-    (Fe([0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000]), Fe([0x00000000000001, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000, 0x00000000000000])),
+    (
+        Fe([
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+        ]),
+        Fe([
+            0x00000000000001,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+            0x00000000000000,
+        ]),
+    ),
     // Index  1 (b3..b0 = 0001)
-    (Fe([0x26a82bc70cc05e, 0x80e18b00938e26, 0xf72ab66511433b, 0xa3d3a46412ae1a, 0x0f1767ea6de324, 0x36da9e14657047, 0xed221d15a622bf, 0x4f1970c66bed0d]), Fe([0x08795bf230fa14, 0x132c4ed7c8ad98, 0x1ce67c39c4fdbd, 0x05a0c2d73ad3ff, 0xa3984087789c1e, 0xc7624bea73736c, 0x248876203756c9, 0x693f46716eb6bc])),
+    (
+        Fe([
+            0x26a82bc70cc05e,
+            0x80e18b00938e26,
+            0xf72ab66511433b,
+            0xa3d3a46412ae1a,
+            0x0f1767ea6de324,
+            0x36da9e14657047,
+            0xed221d15a622bf,
+            0x4f1970c66bed0d,
+        ]),
+        Fe([
+            0x08795bf230fa14,
+            0x132c4ed7c8ad98,
+            0x1ce67c39c4fdbd,
+            0x05a0c2d73ad3ff,
+            0xa3984087789c1e,
+            0xc7624bea73736c,
+            0x248876203756c9,
+            0x693f46716eb6bc,
+        ]),
+    ),
     // Index  2 (b3..b0 = 0010)
-    (Fe([0x0079817464238e, 0x21103020d381ca, 0x1cc4c6ed9f01b5, 0x5e35dc55a131b1, 0xb61848d06944eb, 0x83792a029631a3, 0xbe1017fafca0dd, 0x70aaa01782fcbb]), Fe([0xc63b7a099945e7, 0xe9164ecc4486c1, 0xb133e35885f2c1, 0x186f0d3c99ae02, 0x2fca4922bf53e6, 0xf922aa248a02bc, 0x4fe64900dd3dca, 0xe8c313ff6a8207])),
+    (
+        Fe([
+            0x0079817464238e,
+            0x21103020d381ca,
+            0x1cc4c6ed9f01b5,
+            0x5e35dc55a131b1,
+            0xb61848d06944eb,
+            0x83792a029631a3,
+            0xbe1017fafca0dd,
+            0x70aaa01782fcbb,
+        ]),
+        Fe([
+            0xc63b7a099945e7,
+            0xe9164ecc4486c1,
+            0xb133e35885f2c1,
+            0x186f0d3c99ae02,
+            0x2fca4922bf53e6,
+            0xf922aa248a02bc,
+            0x4fe64900dd3dca,
+            0xe8c313ff6a8207,
+        ]),
+    ),
     // Index  3 (b3..b0 = 0011)
-    (Fe([0xb2f9f62e7661f9, 0x3b9980309fae89, 0x67900ef66014d2, 0xc8eacf36556c10, 0x20a44d0ad4a82e, 0xe7819e70572f1c, 0xc0ed140fd08cdf, 0xa16934a9aee1da]), Fe([0xa1ffe8b579a4e2, 0x1d006b3ce472b4, 0x7c8f68989def96, 0x79d7bd1a32ae93, 0xebb47763a02760, 0x19b3c6c5b4c55e, 0x66ff7827da436f, 0xee40076659536d])),
+    (
+        Fe([
+            0xb2f9f62e7661f9,
+            0x3b9980309fae89,
+            0x67900ef66014d2,
+            0xc8eacf36556c10,
+            0x20a44d0ad4a82e,
+            0xe7819e70572f1c,
+            0xc0ed140fd08cdf,
+            0xa16934a9aee1da,
+        ]),
+        Fe([
+            0xa1ffe8b579a4e2,
+            0x1d006b3ce472b4,
+            0x7c8f68989def96,
+            0x79d7bd1a32ae93,
+            0xebb47763a02760,
+            0x19b3c6c5b4c55e,
+            0x66ff7827da436f,
+            0xee40076659536d,
+        ]),
+    ),
     // Index  4 (b3..b0 = 0100)
-    (Fe([0xa7ea98991780c7, 0x04e4eccd2476b6, 0x0af9f58c494b68, 0xe0f269fdee64fd, 0x85a61f6021bd26, 0xc265c35b5d284b, 0x58755ea3775afd, 0x617f1742ecf2c6]), Fe([0x50109e25ec556a, 0x235366bfd57e39, 0x7b3c97644b6b2e, 0xf7f9e82b2b7b9c, 0xb6196ab0ec6409, 0x88f1d160a20d9e, 0xe3be3b4586f761, 0x9983c26e26395d])),
+    (
+        Fe([
+            0xa7ea98991780c7,
+            0x04e4eccd2476b6,
+            0x0af9f58c494b68,
+            0xe0f269fdee64fd,
+            0x85a61f6021bd26,
+            0xc265c35b5d284b,
+            0x58755ea3775afd,
+            0x617f1742ecf2c6,
+        ]),
+        Fe([
+            0x50109e25ec556a,
+            0x235366bfd57e39,
+            0x7b3c97644b6b2e,
+            0xf7f9e82b2b7b9c,
+            0xb6196ab0ec6409,
+            0x88f1d160a20d9e,
+            0xe3be3b4586f761,
+            0x9983c26e26395d,
+        ]),
+    ),
     // Index  5 (b3..b0 = 0101)
-    (Fe([0xdbf4eb667f4947, 0x2206a2ab8716d9, 0x4a148b0e7cad5a, 0xfbf12cde483133, 0xe022d5ac6458f7, 0xa60afe61b7e39d, 0xc62f4585a5208c, 0xa08a4c33311553]), Fe([0xded288efab8e56, 0xa4e6f4e57277e6, 0xa2a4c4fe949681, 0x508a46c721fdb3, 0xf98049efb44de2, 0x71f37242fb0f31, 0xd3fbbb39067763, 0x696ec4aa83faaa])),
+    (
+        Fe([
+            0xdbf4eb667f4947,
+            0x2206a2ab8716d9,
+            0x4a148b0e7cad5a,
+            0xfbf12cde483133,
+            0xe022d5ac6458f7,
+            0xa60afe61b7e39d,
+            0xc62f4585a5208c,
+            0xa08a4c33311553,
+        ]),
+        Fe([
+            0xded288efab8e56,
+            0xa4e6f4e57277e6,
+            0xa2a4c4fe949681,
+            0x508a46c721fdb3,
+            0xf98049efb44de2,
+            0x71f37242fb0f31,
+            0xd3fbbb39067763,
+            0x696ec4aa83faaa,
+        ]),
+    ),
     // Index  6 (b3..b0 = 0110)
-    (Fe([0xad5dc54054a90d, 0x97f2af40ac9fd6, 0x1b0f7b3f4ddbc7, 0x1d5d092324ce0b, 0x8cb96e2cd2798f, 0xbd045b5957bc39, 0x46308a9f76fbfb, 0xc86d628ef679ce]), Fe([0xf52ae707a04bb0, 0x784d14bae14cdb, 0x9aa386934acc37, 0x8f79c879703f7b, 0x859cde5264026c, 0xb2a45f7486b035, 0x809740f3d5144b, 0xdcf324d416dc87])),
+    (
+        Fe([
+            0xad5dc54054a90d,
+            0x97f2af40ac9fd6,
+            0x1b0f7b3f4ddbc7,
+            0x1d5d092324ce0b,
+            0x8cb96e2cd2798f,
+            0xbd045b5957bc39,
+            0x46308a9f76fbfb,
+            0xc86d628ef679ce,
+        ]),
+        Fe([
+            0xf52ae707a04bb0,
+            0x784d14bae14cdb,
+            0x9aa386934acc37,
+            0x8f79c879703f7b,
+            0x859cde5264026c,
+            0xb2a45f7486b035,
+            0x809740f3d5144b,
+            0xdcf324d416dc87,
+        ]),
+    ),
     // Index  7 (b3..b0 = 0111)
-    (Fe([0xf251539d5d9262, 0x240708f711a956, 0x7f7e4dd4a0b0bc, 0x65dd24f55b70a8, 0xe83cec77ef8979, 0xf1db2d19589db8, 0xfcc7e8a9d93037, 0xcb99f0b4e0b8f4]), Fe([0x4125ceca0c8bc7, 0xd30ff7eeac3f20, 0x6901f0529ad678, 0x33c307d4805ff1, 0x80f071049d6a79, 0xd1ba22b2dece6c, 0x1692a0b778cccb, 0xf8c02d32df78fb])),
+    (
+        Fe([
+            0xf251539d5d9262,
+            0x240708f711a956,
+            0x7f7e4dd4a0b0bc,
+            0x65dd24f55b70a8,
+            0xe83cec77ef8979,
+            0xf1db2d19589db8,
+            0xfcc7e8a9d93037,
+            0xcb99f0b4e0b8f4,
+        ]),
+        Fe([
+            0x4125ceca0c8bc7,
+            0xd30ff7eeac3f20,
+            0x6901f0529ad678,
+            0x33c307d4805ff1,
+            0x80f071049d6a79,
+            0xd1ba22b2dece6c,
+            0x1692a0b778cccb,
+            0xf8c02d32df78fb,
+        ]),
+    ),
     // Index  8 (b3..b0 = 1000)
-    (Fe([0x6f241004acea57, 0xdace1c6da68597, 0xea7dd4150ce77f, 0x1aecb841585884, 0x92ff208ea4a85c, 0xde9433c88eebd2, 0x53cd3183f4d289, 0x397085826539af]), Fe([0x4b57599b827d87, 0xdc82ac03d77638, 0x694336652f6e61, 0xb8fc4b0ad5e8a6, 0x1b6f7dcf388642, 0x6f24533a74dd57, 0xc66937841750cf, 0x06757eb28a37af])),
+    (
+        Fe([
+            0x6f241004acea57,
+            0xdace1c6da68597,
+            0xea7dd4150ce77f,
+            0x1aecb841585884,
+            0x92ff208ea4a85c,
+            0xde9433c88eebd2,
+            0x53cd3183f4d289,
+            0x397085826539af,
+        ]),
+        Fe([
+            0x4b57599b827d87,
+            0xdc82ac03d77638,
+            0x694336652f6e61,
+            0xb8fc4b0ad5e8a6,
+            0x1b6f7dcf388642,
+            0x6f24533a74dd57,
+            0xc66937841750cf,
+            0x06757eb28a37af,
+        ]),
+    ),
     // Index  9 (b3..b0 = 1001)
-    (Fe([0x6e9fd2bd229665, 0x49345aa878dd51, 0xccde72af45bacf, 0xbc249d1be16b6f, 0xa25bae9448a61d, 0xc93b6ead773878, 0x55f708a2cda508, 0xfa568528cf49e6]), Fe([0xef186a880128d5, 0x1ceb43b4a54843, 0xc112a4245be148, 0x621b93a1ac9412, 0xa2ca24f5e16552, 0xcf3fecf86301c0, 0x51088055c2e2e0, 0xd2ba3419e9d8ab])),
+    (
+        Fe([
+            0x6e9fd2bd229665,
+            0x49345aa878dd51,
+            0xccde72af45bacf,
+            0xbc249d1be16b6f,
+            0xa25bae9448a61d,
+            0xc93b6ead773878,
+            0x55f708a2cda508,
+            0xfa568528cf49e6,
+        ]),
+        Fe([
+            0xef186a880128d5,
+            0x1ceb43b4a54843,
+            0xc112a4245be148,
+            0x621b93a1ac9412,
+            0xa2ca24f5e16552,
+            0xcf3fecf86301c0,
+            0x51088055c2e2e0,
+            0xd2ba3419e9d8ab,
+        ]),
+    ),
     // Index 10 (b3..b0 = 1010)
-    (Fe([0x7bec8db93bfef9, 0xce4dcdcfafda3d, 0xa75c8726f62ed7, 0xc39ac927b3dadd, 0xae1b8d1f926d90, 0xd7dbeca48da0a9, 0xec13f742a52b3b, 0x2071ceed4c5ce2]), Fe([0xf0d3e4c2138911, 0x62382cec1a371b, 0x9d954e75b3a392, 0x047d71a517d2a1, 0x9cd17337f70073, 0x549d0d1efc3aea, 0x666e074df78457, 0xf67e924a48e084])),
+    (
+        Fe([
+            0x7bec8db93bfef9,
+            0xce4dcdcfafda3d,
+            0xa75c8726f62ed7,
+            0xc39ac927b3dadd,
+            0xae1b8d1f926d90,
+            0xd7dbeca48da0a9,
+            0xec13f742a52b3b,
+            0x2071ceed4c5ce2,
+        ]),
+        Fe([
+            0xf0d3e4c2138911,
+            0x62382cec1a371b,
+            0x9d954e75b3a392,
+            0x047d71a517d2a1,
+            0x9cd17337f70073,
+            0x549d0d1efc3aea,
+            0x666e074df78457,
+            0xf67e924a48e084,
+        ]),
+    ),
     // Index 11 (b3..b0 = 1011)
-    (Fe([0xe56b0a95a644a6, 0x1ecf90ebe6360b, 0xc3bbcf723b73a8, 0x5417d25292054b, 0xca1ea057b91b46, 0x1560b217ea6c44, 0x463cd2a4f12989, 0x092781c3d7e086]), Fe([0x73bec50b3114fe, 0x1c5e7b6e8b6172, 0xa1c3ae1e896bcc, 0xbb3f870bcd8cab, 0xeea85467e9fa9d, 0x56431f0042e2cf, 0x8eb9b9c469e8d2, 0x6856458a9adf2c])),
+    (
+        Fe([
+            0xe56b0a95a644a6,
+            0x1ecf90ebe6360b,
+            0xc3bbcf723b73a8,
+            0x5417d25292054b,
+            0xca1ea057b91b46,
+            0x1560b217ea6c44,
+            0x463cd2a4f12989,
+            0x092781c3d7e086,
+        ]),
+        Fe([
+            0x73bec50b3114fe,
+            0x1c5e7b6e8b6172,
+            0xa1c3ae1e896bcc,
+            0xbb3f870bcd8cab,
+            0xeea85467e9fa9d,
+            0x56431f0042e2cf,
+            0x8eb9b9c469e8d2,
+            0x6856458a9adf2c,
+        ]),
+    ),
     // Index 12 (b3..b0 = 1100)
-    (Fe([0xce08d7ed59796d, 0xe46444355bc822, 0x542002fd243cc4, 0x44fc57698259b3, 0x865055012781de, 0x137f762055e6b4, 0xa391cccfbf007e, 0xa9c9ad339fe6f6]), Fe([0x18555307b2cfdd, 0x181624673bd43a, 0x2f82d128897062, 0x65178573563816, 0x529bf2e394a8c7, 0x660c4f275a3141, 0x787c8ad18e5a16, 0xabaec0145b679e])),
+    (
+        Fe([
+            0xce08d7ed59796d,
+            0xe46444355bc822,
+            0x542002fd243cc4,
+            0x44fc57698259b3,
+            0x865055012781de,
+            0x137f762055e6b4,
+            0xa391cccfbf007e,
+            0xa9c9ad339fe6f6,
+        ]),
+        Fe([
+            0x18555307b2cfdd,
+            0x181624673bd43a,
+            0x2f82d128897062,
+            0x65178573563816,
+            0x529bf2e394a8c7,
+            0x660c4f275a3141,
+            0x787c8ad18e5a16,
+            0xabaec0145b679e,
+        ]),
+    ),
     // Index 13 (b3..b0 = 1101)
-    (Fe([0xccddbb01ca2765, 0x5d18f4c563b46c, 0x2ff700d462647e, 0x670b143822dc83, 0x1627d780013963, 0x435f41355dbfb9, 0x66c95cd63d41e8, 0x8e27dfbc797bba]), Fe([0x7c9fabb6d87d9e, 0x673b28a3b2a99d, 0xefb205e68816ee, 0x3d21920dd5e3d5, 0x85f40c27544f4d, 0x57d045b6fb538d, 0x28a93c35470e4e, 0xd1cf7a563adfd4])),
+    (
+        Fe([
+            0xccddbb01ca2765,
+            0x5d18f4c563b46c,
+            0x2ff700d462647e,
+            0x670b143822dc83,
+            0x1627d780013963,
+            0x435f41355dbfb9,
+            0x66c95cd63d41e8,
+            0x8e27dfbc797bba,
+        ]),
+        Fe([
+            0x7c9fabb6d87d9e,
+            0x673b28a3b2a99d,
+            0xefb205e68816ee,
+            0x3d21920dd5e3d5,
+            0x85f40c27544f4d,
+            0x57d045b6fb538d,
+            0x28a93c35470e4e,
+            0xd1cf7a563adfd4,
+        ]),
+    ),
     // Index 14 (b3..b0 = 1110)
-    (Fe([0x1ff4dd63da4531, 0x2d0de4ccd39a3c, 0x003561ebc9da8d, 0x01eea0033e1e9a, 0x5458c5378bf710, 0x69043abf56338e, 0x637cf4161ffba0, 0xfc0975739fb551]), Fe([0xc83c8376699694, 0x621103f386dade, 0x6058f43f247dc3, 0xb1ac29aaec07c3, 0x6e35e33bde5d50, 0x516263c78fd31c, 0x4a133790a9d127, 0xf39316a78bec6e])),
+    (
+        Fe([
+            0x1ff4dd63da4531,
+            0x2d0de4ccd39a3c,
+            0x003561ebc9da8d,
+            0x01eea0033e1e9a,
+            0x5458c5378bf710,
+            0x69043abf56338e,
+            0x637cf4161ffba0,
+            0xfc0975739fb551,
+        ]),
+        Fe([
+            0xc83c8376699694,
+            0x621103f386dade,
+            0x6058f43f247dc3,
+            0xb1ac29aaec07c3,
+            0x6e35e33bde5d50,
+            0x516263c78fd31c,
+            0x4a133790a9d127,
+            0xf39316a78bec6e,
+        ]),
+    ),
     // Index 15 (b3..b0 = 1111)
-    (Fe([0xf1e0e38256141f, 0xefd5f470ab2673, 0xb749116af4a4af, 0x4242f82ac6540b, 0xb26730cabaf195, 0x76fbe60d06842d, 0x2613d91580cad8, 0xc2e5b1db568ae0]), Fe([0x5ecf40ee26ea19, 0x7c284a03bdf1b5, 0x83934626f461fa, 0x7d4f6a564a69aa, 0x23059e96e88ea4, 0xc4a8035f92bd0b, 0xfccec22c5c44a2, 0x598207c7f57ea1])),
+    (
+        Fe([
+            0xf1e0e38256141f,
+            0xefd5f470ab2673,
+            0xb749116af4a4af,
+            0x4242f82ac6540b,
+            0xb26730cabaf195,
+            0x76fbe60d06842d,
+            0x2613d91580cad8,
+            0xc2e5b1db568ae0,
+        ]),
+        Fe([
+            0x5ecf40ee26ea19,
+            0x7c284a03bdf1b5,
+            0x83934626f461fa,
+            0x7d4f6a564a69aa,
+            0x23059e96e88ea4,
+            0xc4a8035f92bd0b,
+            0xfccec22c5c44a2,
+            0x598207c7f57ea1,
+        ]),
+    ),
 ];
 
 impl Point {
@@ -501,13 +833,13 @@ impl Point {
             if j < 111 {
                 acc = acc.double();
             }
-            let b0 = ((scalar[j / 8] >> (j % 8)) & 1) as u8;
+            let b0 = (scalar[j / 8] >> (j % 8)) & 1;
             let j1 = j + 112;
-            let b1 = ((scalar[j1 / 8] >> (j1 % 8)) & 1) as u8;
+            let b1 = (scalar[j1 / 8] >> (j1 % 8)) & 1;
             let j2 = j + 224;
-            let b2 = ((scalar[j2 / 8] >> (j2 % 8)) & 1) as u8;
+            let b2 = (scalar[j2 / 8] >> (j2 % 8)) & 1;
             let j3 = j + 336;
-            let b3 = ((scalar[j3 / 8] >> (j3 % 8)) & 1) as u8;
+            let b3 = (scalar[j3 / 8] >> (j3 % 8)) & 1;
             let idx = b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
             let (px, py) = Self::ct_select_affine(&BASE_COMB_TABLE, idx);
             acc = acc.add_affine(&px, &py);
@@ -601,8 +933,8 @@ fn reduce_114_mod_l(hash: &[u8; 114]) -> [u64; 7] {
     let mut padded = [0u8; 120];
     padded[..114].copy_from_slice(hash);
     let mut limbs = [0u64; 15];
-    for i in 0..15 {
-        limbs[i] = u64::from_le_bytes(*array_ref![padded, 8 * i, 8]);
+    for (i, limb) in limbs.iter_mut().enumerate() {
+        *limb = u64::from_le_bytes(*array_ref![padded, 8 * i, 8]);
     }
     reduce_limbs_mod_l(&limbs)
 }
@@ -616,15 +948,17 @@ fn scalar_to_57_bytes(scalar: &[u64; 7]) -> [u8; ED448_KEY_SIZE] {
 }
 
 /// Computes `(r + k * s) mod L` and returns its 57-byte little-endian encoding.
-fn compute_s_scalar(r: &[u64; 7], k: &[u64; 7], s_bytes: &[u8; ED448_KEY_SIZE]) -> [u8; ED448_KEY_SIZE] {
+fn compute_s_scalar(
+    r: &[u64; 7],
+    k: &[u64; 7],
+    s_bytes: &[u8; ED448_KEY_SIZE],
+) -> [u8; ED448_KEY_SIZE] {
     let mut s_limbs = [0u64; 7];
-    for i in 0..7 {
-        s_limbs[i] = u64::from_le_bytes(*array_ref![s_bytes, 8 * i, 8]);
+    for (i, limb) in s_limbs.iter_mut().enumerate() {
+        *limb = u64::from_le_bytes(*array_ref![s_bytes, 8 * i, 8]);
     }
     let mut prod = [0u64; 14];
-    for i in 0..7 {
-        prod[i] = r[i];
-    }
+    prod[..7].copy_from_slice(r);
     for i in 0..7 {
         let mut carry: u128 = 0;
         let k_i = k[i] as u128;
@@ -761,8 +1095,8 @@ pub fn verify_with_context(
         return false;
     }
     let mut s_limbs = [0u64; 7];
-    for i in 0..7 {
-        s_limbs[i] = u64::from_le_bytes(*array_ref![s_raw, 8 * i, 8]);
+    for (i, limb) in s_limbs.iter_mut().enumerate() {
+        *limb = u64::from_le_bytes(*array_ref![s_raw, 8 * i, 8]);
     }
     // Check S < L
     let mut check = [0u64; 8];

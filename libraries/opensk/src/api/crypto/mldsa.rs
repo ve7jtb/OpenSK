@@ -15,9 +15,7 @@
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
-use ml_dsa::{
-    MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed, SigningKey,
-};
+use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams, Seed, SigningKey};
 
 /// The size in bytes of the FIPS 204 key generation seed (xi).
 pub const ML_DSA_SEED_SIZE: usize = 32;

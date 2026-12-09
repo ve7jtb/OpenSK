@@ -184,7 +184,10 @@ impl<E: Env> PartialEq for CompositeSecretKey<E> {
 
 impl<E: Env> CompositeSecretKey<E> {
     /// Derives both component private keys deterministically from a 32-byte master seed.
-    pub fn from_master_seed(variant: CompositeVariant, master_seed: [u8; ML_DSA_SEED_SIZE]) -> Option<Self> {
+    pub fn from_master_seed(
+        variant: CompositeVariant,
+        master_seed: [u8; ML_DSA_SEED_SIZE],
+    ) -> Option<Self> {
         let mut hasher = Shake256::default();
         hasher.update(b"OpenSK-Composite-KeyGen-v1");
         hasher.update(variant.label());
@@ -460,7 +463,8 @@ impl<E: Env> CompositeSecretKey<E> {
                     && trad_bytes.starts_with(&P256_RFC5915_PREFIX)
                     && trad_bytes.ends_with(&P256_RFC5915_SUFFIX)
                 {
-                    &trad_bytes[P256_RFC5915_PREFIX.len()..P256_RFC5915_PREFIX.len() + EC_FIELD_SIZE]
+                    &trad_bytes
+                        [P256_RFC5915_PREFIX.len()..P256_RFC5915_PREFIX.len() + EC_FIELD_SIZE]
                 } else {
                     trad_bytes
                 };
@@ -516,9 +520,7 @@ impl<E: Env> CompositeSecretKey<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::crypto::mldsa::{
-        ML_DSA_44_SIG_SIZE, ML_DSA_65_SIG_SIZE, ML_DSA_87_SIG_SIZE,
-    };
+    use crate::api::crypto::mldsa::{ML_DSA_44_SIG_SIZE, ML_DSA_65_SIG_SIZE, ML_DSA_87_SIG_SIZE};
     use crate::env::test::TestEnv;
     use sk_cbor as cbor;
     use sk_cbor::{cbor_array, cbor_bytes, cbor_map, cbor_text};
@@ -621,8 +623,7 @@ mod tests {
         );
         // Verify P-256 ECDSA DER signature component over M'
         let trad_der = &sig[ML_DSA_44_SIG_SIZE..];
-        let p256_vk =
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(&pk[ML_DSA_44_PK_SIZE..]).unwrap();
+        let p256_vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&pk[ML_DSA_44_PK_SIZE..]).unwrap();
         let p256_sig = p256::ecdsa::Signature::from_der(trad_der).unwrap();
         use p256::ecdsa::signature::Verifier as _;
         assert!(p256_vk.verify(&m_prime, &p256_sig).is_ok());

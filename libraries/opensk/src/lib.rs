@@ -121,11 +121,15 @@ impl<E: Env> Ctap<E> {
     pub fn process_apdu_cbor(&mut self, command_cbor: &[u8]) -> alloc::vec::Vec<u8> {
         self.hid.should_wink(&mut self.env);
         if self.hid.has_channel_lock(&mut self.env) {
-            return alloc::vec![crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8];
+            return alloc::vec![
+                crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8
+            ];
         }
         #[cfg(feature = "vendor_hid")]
         if self.vendor_hid.has_channel_lock(&mut self.env) {
-            return alloc::vec![crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8];
+            return alloc::vec![
+                crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8
+            ];
         }
         self.state
             .process_command(&mut self.env, command_cbor, crate::ctap::Channel::Ccid)
@@ -340,7 +344,9 @@ mod test {
         let mut init_response = ctap.process_hid_packet(&init_packet(), Transport::MainHid);
         let response_packet = init_response.next().unwrap();
         let cid = *array_ref!(response_packet, 15, 4);
-        let _ = ctap.process_hid_packet(&lock_packet(&cid), Transport::MainHid).next();
+        let _ = ctap
+            .process_hid_packet(&lock_packet(&cid), Transport::MainHid)
+            .next();
 
         let busy_resp = ctap.process_apdu_cbor(&[0x04]);
         assert_eq!(

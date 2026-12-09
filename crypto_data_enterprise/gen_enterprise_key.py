@@ -21,9 +21,8 @@ import datetime
 import hashlib
 import json
 import os
-import subprocess
 import struct
-import sys
+import subprocess
 import uuid
 
 # NIST ML-DSA OIDs (2.16.840.1.101.3.4.3.{17,18,19}) in DER
@@ -46,10 +45,15 @@ def read_opensk_firmware_version(repo_root: str) -> int:
     if os.path.exists(env_rs_path):
         with open(env_rs_path, "r", encoding="utf-8") as f:
             text = f.read()
-        m = re.search(r"OPENSK_FIRMWARE_VERSION\s*:\s*u64\s*=\s*(0x[0-9a-fA-F_]+|\d+)", text)
+        m = re.search(
+            r"OPENSK_FIRMWARE_VERSION\s*:\s*u64\s*=\s*(0x[0-9a-fA-F_]+|\d+)", text
+        )
         if m:
             return int(m.group(1).replace("_", ""), 0)
-        m2 = re.search(r"fn\s+firmware_version\s*\([^)]*\)\s*->\s*Option<u64>\s*\{\s*Some\((0x[0-9a-fA-F_]+|\d+)\)", text)
+        m2 = re.search(
+            r"fn\s+firmware_version\s*\([^)]*\)\s*->\s*Option<u64>\s*\{\s*Some\((0x[0-9a-fA-F_]+|\d+)\)",
+            text,
+        )
         if m2:
             return int(m2.group(1).replace("_", ""), 0)
     return 256
@@ -96,7 +100,7 @@ def cbor_encode(obj) -> bytes:
 
 def extract_cose_public_key_from_der(cert_der: bytes) -> tuple[int, bytes]:
     """Extracts (cose_alg, canonical_cbor_cose_key) from an ML-DSA or NIST P-256/P-384/P-521 X.509 DER cert."""
-    for _alg_name, (oid_bytes, cose_alg, pk_len) in MLDSA_SPECS.items():
+    for oid_bytes, cose_alg, pk_len in MLDSA_SPECS.values():
         bit_string_tag = bytes(
             [0x03, 0x82, ((pk_len + 1) >> 8) & 0xFF, (pk_len + 1) & 0xFF, 0x00]
         )
@@ -144,13 +148,13 @@ def parse_cert_timestamps(cert_pem_path: str) -> tuple[int, int]:
         if line.startswith("notBefore="):
             dt_str = line.split("=", 1)[1].strip()
             dt = datetime.datetime.strptime(dt_str, "%b %d %H:%M:%S %Y %Z").replace(
-                tzinfo=datetime.timezone.utc
+                tzinfo=datetime.UTC
             )
             not_before = int(dt.timestamp())
         elif line.startswith("notAfter="):
             dt_str = line.split("=", 1)[1].strip()
             dt = datetime.datetime.strptime(dt_str, "%b %d %H:%M:%S %Y %Z").replace(
-                tzinfo=datetime.timezone.utc
+                tzinfo=datetime.UTC
             )
             not_after = int(dt.timestamp())
     if not_before is None or not_after is None:
@@ -373,6 +377,7 @@ def verify_metadata_enterprise_ca_id(
                             "-sigfile",
                             sf.name,
                         ],
+                        check=False,
                         capture_output=True,
                         text=True,
                     )
@@ -408,7 +413,7 @@ def encode_mtc_proof_tls(
     out.extend(struct.pack(">H", len(extensions)))
     out.extend(extensions)
     out.extend(start.to_bytes(8, "big")[2:8])  # uint48 start
-    out.extend(end.to_bytes(8, "big")[2:8])    # uint48 end
+    out.extend(end.to_bytes(8, "big")[2:8])  # uint48 end
     out.extend(struct.pack(">H", len(proof_concat)))
     out.extend(proof_concat)
     sig_len = len(signatures)
@@ -417,7 +422,9 @@ def encode_mtc_proof_tls(
     return bytes(out)
 
 
-def write_fidont_ext_cnf(cnf_path: str, aaguid_hex: str, serial_str: str, fw_version: int = 256) -> None:
+def write_fidont_ext_cnf(
+    cnf_path: str, aaguid_hex: str, serial_str: str, fw_version: int = 256
+) -> None:
     content = f"""# Default FIDO Enterprise Serial Number (settable via gen_enterprise_key.py --serial)
 FIDO_SERIAL_NUMBER = {serial_str}
 
@@ -581,7 +588,6 @@ def main():
     key_path = os.path.join(ent_dir, "fidont.key")
     csr_path = os.path.join(ent_dir, "fidont.csr")
     cert_path = os.path.join(ent_dir, "fidont_cert.pem")
-    ecparams_path = os.path.join(ent_dir, "ecparams.pem")
 
     with open(aaguid_path, "r", encoding="utf-8") as f:
         aaguid_obj = uuid.UUID(f.read().strip())
@@ -600,7 +606,9 @@ def main():
     ]:
         b_dir = os.path.join(repo_root, b_dir_name)
         if os.path.isdir(b_dir):
-            write_batch_ext_cnf(os.path.join(b_dir, "fidont_ext.cnf"), aaguid_hex, args.fw_version)
+            write_batch_ext_cnf(
+                os.path.join(b_dir, "fidont_ext.cnf"), aaguid_hex, args.fw_version
+            )
 
     serial_bytes = args.serial.encode("utf-8")
     fido_serial_ext_der = bytes([0x04, len(serial_bytes)]) + serial_bytes
@@ -609,7 +617,11 @@ def main():
     fido_fwversion_oid_der = bytes.fromhex("060b2b0601040182e51c010103")
 
     # 2a. Generate (or reuse) the ML-DSA-87 Enterprise Root CA key & self-signed certificate
-    if not (args.reuse_key and os.path.exists(root_key_path) and os.path.exists(root_cert_path)):
+    if not (
+        args.reuse_key
+        and os.path.exists(root_key_path)
+        and os.path.exists(root_cert_path)
+    ):
         root_cmd = [
             "openssl",
             "req",
@@ -641,6 +653,7 @@ def main():
         )
         verify_res = subprocess.run(
             ["openssl", "verify", "-CAfile", root_cert_path, cert_path],
+            check=False,
             capture_output=True,
         )
         if (
@@ -707,7 +720,11 @@ def main():
 
     # 2c. Ensure all 3 non-enterprise ML-DSA batch X.509 certificates (mldsa44, mldsa65, mldsa87)
     # are also signed by the ML-DSA-87 Root CA (enterprise_root_ca.pem)
-    for batch_dir_name in ["crypto_data_mldsa44", "crypto_data_mldsa65", "crypto_data_mldsa87"]:
+    for batch_dir_name in [
+        "crypto_data_mldsa44",
+        "crypto_data_mldsa65",
+        "crypto_data_mldsa87",
+    ]:
         b_dir = os.path.join(repo_root, batch_dir_name)
         b_key = os.path.join(b_dir, "fidont.key")
         b_cnf = os.path.join(b_dir, "fidont_ext.cnf")
@@ -726,6 +743,7 @@ def main():
             ).splitlines()
             v_res = subprocess.run(
                 ["openssl", "verify", "-CAfile", root_cert_path, b_cert],
+                check=False,
                 capture_output=True,
             )
             if (
@@ -840,6 +858,7 @@ def main():
             ).splitlines()
             v_res = subprocess.run(
                 ["openssl", "verify", "-CAfile", es384_root_cert_path, es256_cert],
+                check=False,
                 capture_output=True,
             )
             if (
@@ -993,6 +1012,7 @@ def main():
         ).splitlines()
         v_res = subprocess.run(
             ["openssl", "verify", "-CAfile", rsa4096_root_cert_path, p521_cert],
+            check=False,
             capture_output=True,
         )
         if (
@@ -1060,7 +1080,7 @@ def main():
     rsa4096_root_cert_der = subprocess.check_output(
         ["openssl", "x509", "-in", rsa4096_root_cert_path, "-outform", "DER"]
     )
-    root_cose_alg, root_cose_pk = extract_cose_public_key_from_der(root_cert_der)
+    root_cose_alg, _root_cose_pk = extract_cose_public_key_from_der(root_cert_der)
     cert_der = subprocess.check_output(
         ["openssl", "x509", "-in", cert_path, "-outform", "DER"]
     )
@@ -1078,7 +1098,12 @@ def main():
     elif args.serial.isdigit():
         leaf_index = int(args.serial) % batch_size
     else:
-        leaf_index = int.from_bytes(hashlib.sha256(args.serial.encode("utf-8")).digest()[:4], "big") % batch_size
+        leaf_index = (
+            int.from_bytes(
+                hashlib.sha256(args.serial.encode("utf-8")).digest()[:4], "big"
+            )
+            % batch_size
+        )
 
     mtc_serial = (args.log_number << 48) | leaf_index
 
@@ -1160,7 +1185,9 @@ def main():
         json.dump(trust_anchor, f, indent=2)
 
     # Also sign the Non-Enterprise MTC & X.509 batch keys subtree checkpoint in metadata/mtc_batch_trust_anchor.json if present
-    batch_ta_path = os.path.join(os.path.dirname(ent_dir), "metadata", "mtc_batch_trust_anchor.json")
+    batch_ta_path = os.path.join(
+        os.path.dirname(ent_dir), "metadata", "mtc_batch_trust_anchor.json"
+    )
     if os.path.exists(batch_ta_path):
         with open(batch_ta_path, "r", encoding="utf-8") as btf:
             batch_ta = json.load(btf)
@@ -1299,12 +1326,16 @@ def main():
         f"[OK] Generated/Verified Enterprise CA ({active_root_alg_label} + RSA-4096), "
         f"RSA-4096 leaf cert over P-521 classical batch key ({len(p521_batch_cert_der)} B), & Enterprise X.509 cert ({args.alg}) in {ent_dir}"
     )
-    print(f"     FIDO Serial Number ({FIDO_SERIAL_OID}): \"{args.serial}\" (DER OCTET STRING: {fido_serial_ext_der.hex()})")
+    print(
+        f'     FIDO Serial Number ({FIDO_SERIAL_OID}): "{args.serial}" (DER OCTET STRING: {fido_serial_ext_der.hex()})'
+    )
     print(
         f"     PQ CA DER: {len(root_cert_der)} B | RSA-4096 Root CA DER: {len(rsa4096_root_cert_der)} B | "
         f"Enterprise X.509 DER: {len(cert_der)} B"
     )
-    print(f"     Subtree checkpoint signed by PQ CA ({active_root_alg_label}, alg={root_cose_alg}): {len(checkpoint_sig)} B signature")
+    print(
+        f"     Subtree checkpoint signed by PQ CA ({active_root_alg_label}, alg={root_cose_alg}): {len(checkpoint_sig)} B signature"
+    )
     print(f"     Provisioned dual (mtcCert + x5c) CBOR size: {len(provisioned_cbor)} B")
     print(f"     MTC rootHash: {b64url_encode(landmark_root)}")
 

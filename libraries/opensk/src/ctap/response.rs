@@ -83,8 +83,14 @@ impl core::fmt::Debug for AuthenticatorMakeCredentialResponse {
             .field("auth_data", &TruncatedBytes(&self.auth_data))
             .field("att_stmt", &self.att_stmt)
             .field("ep_att", &self.ep_att)
-            .field("large_blob_key", &self.large_blob_key.as_ref().map(|k| TruncatedBytes(k)))
-            .field("unsigned_extension_outputs", &self.unsigned_extension_outputs)
+            .field(
+                "large_blob_key",
+                &self.large_blob_key.as_ref().map(|k| TruncatedBytes(k)),
+            )
+            .field(
+                "unsigned_extension_outputs",
+                &self.unsigned_extension_outputs,
+            )
             .finish()
     }
 }
@@ -131,8 +137,14 @@ impl core::fmt::Debug for AuthenticatorGetAssertionResponse {
             .field("signature", &TruncatedBytes(&self.signature))
             .field("user", &self.user)
             .field("number_of_credentials", &self.number_of_credentials)
-            .field("large_blob_key", &self.large_blob_key.as_ref().map(|k| TruncatedBytes(k)))
-            .field("unsigned_extension_outputs", &self.unsigned_extension_outputs)
+            .field(
+                "large_blob_key",
+                &self.large_blob_key.as_ref().map(|k| TruncatedBytes(k)),
+            )
+            .field(
+                "unsigned_extension_outputs",
+                &self.unsigned_extension_outputs,
+            )
             .finish()
     }
 }
@@ -277,7 +289,10 @@ impl core::fmt::Debug for AuthenticatorClientPinResponse {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AuthenticatorClientPinResponse")
             .field("key_agreement", &self.key_agreement)
-            .field("pin_uv_auth_token", &self.pin_uv_auth_token.as_ref().map(|t| TruncatedBytes(t)))
+            .field(
+                "pin_uv_auth_token",
+                &self.pin_uv_auth_token.as_ref().map(|t| TruncatedBytes(t)),
+            )
             .field("retries", &self.retries)
             .field("power_cycle_state", &self.power_cycle_state)
             .field("uv_retries", &self.uv_retries)

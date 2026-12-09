@@ -1,0 +1,8 @@
+# Tracked Cargo audit exceptions for OpenSK CI (`cargo audit`).
+[advisories]
+ignore = [
+    # `elliptic-curve 0.13` (`p256`, `p384`, `p521`, `k256` 0.13.x) transitively
+    # requires `crypto-bigint 0.5.x`; no stable RustCrypto `0.14` curve release
+    # targeting `crypto-bigint >= 0.7.9` is published yet.
+    "RUSTSEC-2026-0387",
+]

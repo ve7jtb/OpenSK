@@ -1,9 +1,10 @@
 import hashlib
 import sys
 import time
+
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448
-from fido2 import cbor, hid, ctap2
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519
+from fido2 import cbor, ctap2, hid
 from fido2.cose import CoseKey
 
 ALGS = [
@@ -37,6 +38,7 @@ COMPOSITE_SPECS = {
     -58: (b"COMPSIG-MLDSA65-Ed25519-SHA512", "sha512", 1952, 3309, "ed25519"),
     -59: (b"COMPSIG-MLDSA87-Ed448-SHAKE256", "shake256", 2592, 4627, "ed448"),
 }
+
 
 def verify_composite(alg, cose_map, msg, sig):
     label, ph_name, mldsa_pk_len, mldsa_sig_len, trad_type = COMPOSITE_SPECS[alg]
@@ -74,7 +76,11 @@ def verify_composite(alg, cose_map, msg, sig):
 
 
 def main():
-    devs = [ctap2.Ctap2(d) for d in hid.CtapHidDevice.list_devices() if (d.descriptor.vid, d.descriptor.pid) == (0x18D1, 0x0239)]
+    devs = [
+        ctap2.Ctap2(d)
+        for d in hid.CtapHidDevice.list_devices()
+        if (d.descriptor.vid, d.descriptor.pid) == (0x18D1, 0x0239)
+    ]
     if not devs:
         print("No OpenSK device found!")
         sys.exit(1)
@@ -92,7 +98,9 @@ def main():
     client_data_hash = b"\x11" * 32
 
     all_passed = True
-    print(f"{'Algorithm':<18} | {'COSE ID':<8} | {'MakeCred':<10} | {'GetAssert':<10} | {'Verify':<10} | {'Notes'}")
+    print(
+        f"{'Algorithm':<18} | {'COSE ID':<8} | {'MakeCred':<10} | {'GetAssert':<10} | {'Verify':<10} | {'Notes'}"
+    )
     print("-" * 86)
 
     for name, alg in ALGS:
@@ -134,7 +142,9 @@ def main():
                     assert raw_cose[1] == 7 and raw_cose[3] == alg
                     verify_status = "PASS (AKP)"
                 elif alg == -267:
-                    assert raw_cose[1] == 2 and raw_cose[3] == -267 and raw_cose[-1] == 258
+                    assert (
+                        raw_cose[1] == 2 and raw_cose[3] == -267 and raw_cose[-1] == 258
+                    )
                     assert len(raw_cose[-2]) == 48 and len(raw_cose[-3]) == 48
                     vk = ec.EllipticCurvePublicKey.from_encoded_point(
                         ec.BrainpoolP384R1(), b"\x04" + raw_cose[-2] + raw_cose[-3]
@@ -142,7 +152,9 @@ def main():
                     vk.verify(assertion.signature, sig_data, ec.ECDSA(hashes.SHA384()))
                     verify_status = "PASS"
                 elif alg == -268:
-                    assert raw_cose[1] == 2 and raw_cose[3] == -268 and raw_cose[-1] == 259
+                    assert (
+                        raw_cose[1] == 2 and raw_cose[3] == -268 and raw_cose[-1] == 259
+                    )
                     assert len(raw_cose[-2]) == 64 and len(raw_cose[-3]) == 64
                     vk = ec.EllipticCurvePublicKey.from_encoded_point(
                         ec.BrainpoolP512R1(), b"\x04" + raw_cose[-2] + raw_cose[-3]
@@ -157,13 +169,15 @@ def main():
                     cose_key = CoseKey.parse(raw_cose)
                     cose_key.verify(sig_data, assertion.signature)
                     verify_status = "PASS"
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 all_passed = False
                 verify_status = f"ERR: {e}"
 
-            print(f"{name:<18} | {alg:<8} | {t_mc:6.1f} ms | {t_ga:6.1f} ms | {verify_status:<11} | {notes}")
+            print(
+                f"{name:<18} | {alg:<8} | {t_mc:6.1f} ms | {t_ga:6.1f} ms | {verify_status:<11} | {notes}"
+            )
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             all_passed = False
             print(f"{name:<18} | {alg:<8} | FAILED: {e}")
 
@@ -172,6 +186,7 @@ def main():
         print(f"ALL {len(ALGS)} ALGORITHMS TESTED SUCCESSFULLY!")
     else:
         print("SOME ALGORITHMS FAILED.")
+
 
 if __name__ == "__main__":
     main()

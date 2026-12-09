@@ -12,25 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "brainpool")]
+use crate::api::crypto::brainpool::{Esb384SecretKey, Esb512SecretKey};
+#[cfg(feature = "pq_composite")]
+use crate::api::crypto::composite::{CompositeSecretKey, CompositeVariant};
 use crate::api::crypto::ec_signing::{EcSecretKey, EcSignature};
 #[cfg(feature = "ed25519")]
 use crate::api::crypto::ec_signing::{EdSecretKey, EdSignature};
 #[cfg(feature = "ed448")]
 use crate::api::crypto::ed448::Ed448SecretKey;
+#[cfg(feature = "es256k")]
+use crate::api::crypto::es256k::Es256kSecretKey;
 #[cfg(feature = "es384")]
 use crate::api::crypto::es384::Es384SecretKey;
 #[cfg(feature = "es512")]
 use crate::api::crypto::es512::Es512SecretKey;
-#[cfg(feature = "es256k")]
-use crate::api::crypto::es256k::Es256kSecretKey;
-#[cfg(feature = "brainpool")]
-use crate::api::crypto::brainpool::{Esb384SecretKey, Esb512SecretKey};
-#[cfg(feature = "mldsa")]
-use crate::api::crypto::mldsa::{MlDsaSecretKey, MlDsaVariant};
 #[cfg(feature = "fndsa")]
 use crate::api::crypto::fndsa::{FnDsaSecretKey, FnDsaVariant};
-#[cfg(feature = "pq_composite")]
-use crate::api::crypto::composite::{CompositeSecretKey, CompositeVariant};
+#[cfg(feature = "mldsa")]
+use crate::api::crypto::mldsa::{MlDsaSecretKey, MlDsaVariant};
 #[cfg(feature = "rs256")]
 use crate::api::crypto::rs256::Rs256SecretKey;
 use crate::ctap::data_formats::{CoseKey, SignatureAlgorithm, extract_array, extract_byte_string};
@@ -485,10 +485,10 @@ impl<E: Env> PrivateKey<E> {
     /// Supports both CBOR-encoded `[alg, key_bytes]` (for ML-DSA, EdDSA, ES384, ES512, or ES256)
     /// and legacy raw 32-byte ECDSA P-256 keys.
     pub fn from_attestation_bytes(bytes: &[u8]) -> Option<Self> {
-        if let Ok(cbor_value) = crate::ctap::cbor_read(bytes) {
-            if let Ok(key) = Self::from_cbor(cbor_value) {
-                return Some(key);
-            }
+        if let Ok(cbor_value) = crate::ctap::cbor_read(bytes)
+            && let Ok(key) = Self::from_cbor(cbor_value)
+        {
+            return Some(key);
         }
         EcdsaSk::<E>::import(bytes).map(PrivateKey::Ecdsa)
     }
@@ -539,7 +539,10 @@ mod test {
         let ecdsa_key = EcdsaSk::<TestEnv>::random(env.rng());
         let signature = ecdsa_key.sign(&message).to_der();
         let private_key = PrivateKey::<TestEnv>::Ecdsa(ecdsa_key);
-        assert_eq!(private_key.sign_and_encode(env.rng(), &message), Ok(signature));
+        assert_eq!(
+            private_key.sign_and_encode(env.rng(), &message),
+            Ok(signature)
+        );
     }
 
     fn test_private_key_signature_algorithm(signature_algorithm: SignatureAlgorithm) {
@@ -686,7 +689,9 @@ mod test {
         let cose44 = cbor::Value::from(sk44.get_pub_key().unwrap());
         assert_eq!(CoseKey::try_from(cose44), sk44.get_pub_key());
         if let PrivateKey::MlDsa(inner) = &sk44 {
-            let pk_enc = EncodedVerifyingKey::<MlDsa44>::try_from(inner.public_key_bytes().as_slice()).unwrap();
+            let pk_enc =
+                EncodedVerifyingKey::<MlDsa44>::try_from(inner.public_key_bytes().as_slice())
+                    .unwrap();
             let vk = VerifyingKey::<MlDsa44>::decode(&pk_enc);
             let sig = Signature::<MlDsa44>::try_from(sig44.as_slice()).unwrap();
             assert!(vk.verify(&message, &sig).is_ok());

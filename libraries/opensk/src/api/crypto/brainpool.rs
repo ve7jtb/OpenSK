@@ -287,7 +287,7 @@ macro_rules! define_brainpool_curve {
                     let t1_sum = t1_3t0 + a_t2;
                     let t4_comb = FE_B3 * t4 + FE_A * (t0 - a_t2);
 
-                    y3 = y3 + t1_sum * t4_comb;
+                    y3 += t1_sum * t4_comb;
                     let x3 = t3 * x3_init - t5 * t4_comb;
                     let z3 = t5 * z3_mid + t3 * t1_sum;
 
@@ -320,11 +320,11 @@ macro_rules! define_brainpool_curve {
                     let a_t2 = FE_A * t2;
                     let t3_mid = FE_A * (t0 - a_t2) + b3_z3;
                     let three_t0 = t0 + t0 + t0;
-                    y3 = y3 + (three_t0 + a_t2) * t3_mid;
+                    y3 += (three_t0 + a_t2) * t3_mid;
 
                     let two_yz = self.y * self.z;
                     let two_yz = two_yz + two_yz;
-                    x3 = x3 - two_yz * t3_mid;
+                    x3 -= two_yz * t3_mid;
 
                     let z3_out = two_yz * t1;
                     let z3_out = z3_out + z3_out;
@@ -371,7 +371,7 @@ macro_rules! define_brainpool_curve {
                 }
 
                 /// Converts to affine coordinates `(x, y)` in `[0, p - 1]`, or `None` if identity.
-                fn to_affine(&self) -> Option<($Uint, $Uint)> {
+                fn to_affine(self) -> Option<($Uint, $Uint)> {
                     let (z_inv, is_some) = self.z.invert();
                     if !bool::from(is_some) {
                         return None;
@@ -443,9 +443,10 @@ macro_rules! define_brainpool_curve {
             fn derive_deterministic_z_blind(secret_d_be: &[u8; $FIELD_SIZE]) -> Fe {
                 let mut counter = 0u32;
                 loop {
-                    let mut mac =
-                        <Hmac<$Hash> as Mac>::new_from_slice(b"OpenSK-Brainpool-Projective-Z-Blind")
-                            .unwrap();
+                    let mut mac = <Hmac<$Hash> as Mac>::new_from_slice(
+                        b"OpenSK-Brainpool-Projective-Z-Blind",
+                    )
+                    .unwrap();
                     mac.update(secret_d_be);
                     mac.update(&counter.to_be_bytes());
                     let tag = mac.finalize().into_bytes();
@@ -592,9 +593,7 @@ macro_rules! define_brainpool_curve {
 
                 /// Returns the big-endian `(x, y)` affine coordinates of the public key.
                 #[inline(never)]
-                pub fn public_key_coordinates(
-                    &self,
-                ) -> ([u8; $FIELD_SIZE], [u8; $FIELD_SIZE]) {
+                pub fn public_key_coordinates(&self) -> ([u8; $FIELD_SIZE], [u8; $FIELD_SIZE]) {
                     let z_blind = derive_deterministic_z_blind(&self.scalar_bytes);
                     let pk_point = ProjectivePoint::GENERATOR
                         .blind_with_z(z_blind)

@@ -62,9 +62,6 @@ suppress-crypto-bytes = ["opensk/suppress_crypto_bytes"]
 led-1 = []
 test = ["ed25519", "opensk/std", "wasefire/test"]
 
-[patch.crates-io]
-ml-dsa = { path = "libraries/ml-dsa" }
-
 [profile.release.package.ml-dsa]
 opt-level = 3
 

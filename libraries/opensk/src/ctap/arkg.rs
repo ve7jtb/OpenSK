@@ -402,10 +402,7 @@ mod tests {
     use crate::env::test::TestEnv;
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
-        let clean: Vec<u8> = hex
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
+        let clean: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
         assert_eq!(clean.len() % 2, 0);
         clean
             .chunks(2)
@@ -419,11 +416,15 @@ mod tests {
     #[test]
     fn test_arkg_p256_rfc_vector_1() {
         let ctx = b"ARKG-P256.test vectors";
-        let ikm_bl = hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let ikm_kem = hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+        let ikm_bl =
+            hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let ikm_kem =
+            hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
 
-        let expected_sk_bl = hex_to_bytes("d959500a78ccf850ce46c80a8c5043c9a2e33844232b3829df37d05b3069f455");
-        let expected_sk_kem = hex_to_bytes("74e0a4cd81ca2d24246ff75bfd6d4fb7f9dfc938372627feb2c2348f8b1493b5");
+        let expected_sk_bl =
+            hex_to_bytes("d959500a78ccf850ce46c80a8c5043c9a2e33844232b3829df37d05b3069f455");
+        let expected_sk_kem =
+            hex_to_bytes("74e0a4cd81ca2d24246ff75bfd6d4fb7f9dfc938372627feb2c2348f8b1493b5");
         let expected_pk_bl = hex_to_bytes(
             "046d3bdf31d0db48988f16d47048fdd24123cd286e42d0512daa9f726b4ecf18df\
                65ed42169c69675f936ff7de5f9bd93adbc8ea73036b16e8d90adbfabdaddba7",
@@ -452,8 +453,7 @@ mod tests {
         assert_eq!(&seed.pk_kem_x[..], &expected_pk_kem[1..33]);
         assert_eq!(&seed.pk_kem_y[..], &expected_pk_kem[33..65]);
 
-        let sk_prime =
-            derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, ctx).unwrap();
+        let sk_prime = derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, ctx).unwrap();
         assert_eq!(&sk_prime[..], &expected_sk_prime[..]);
 
         // Verify sk_prime * G == pk_prime
@@ -469,8 +469,10 @@ mod tests {
     #[test]
     fn test_arkg_p256_rfc_vector_2() {
         let ctx = b"ARKG-P256.test vectors";
-        let ikm_bl = hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let ikm_kem = hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+        let ikm_bl =
+            hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let ikm_kem =
+            hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
         let kh = hex_to_bytes(
             "b7507a82771776fbac41a18d94e19a7e0457fd1e438280c127dd55a6138d1baf\
              0a35e3e9671f7e42d8345f47374afa83247a078fa2196cd69497aed59ef92c05\
@@ -484,8 +486,7 @@ mod tests {
             hex_to_bytes("6228e470290e9d7cc0feff32a74caafa14c608c956337eba23997f5904cff226");
 
         let seed = ArkgSeed::derive::<TestEnv>(&ikm_bl, &ikm_kem).unwrap();
-        let sk_prime =
-            derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, ctx).unwrap();
+        let sk_prime = derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, ctx).unwrap();
         assert_eq!(&sk_prime[..], &expected_sk_prime[..]);
 
         let derived_sk = EcdsaSk::<TestEnv>::import(&sk_prime).unwrap();
@@ -500,8 +501,10 @@ mod tests {
     #[test]
     fn test_arkg_p256_rfc_vector_3() {
         let ctx = b"ARKG-P256.test vectors.0";
-        let ikm_bl = hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let ikm_kem = hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+        let ikm_bl =
+            hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let ikm_kem =
+            hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
         let kh = hex_to_bytes(
             "81c4e65b552e52350b49864b98b87d510487fc739dbcdabc293ac5469221da91\
              b220e04c681074ec4692a76ffacb9043dec2847ea9060fd42da267f66852e635\
@@ -515,8 +518,7 @@ mod tests {
             hex_to_bytes("2a97f4232f9abba32fbfc28c6686f8afd2d851c2a95a3ed2f0a384b9ad55068d");
 
         let seed = ArkgSeed::derive::<TestEnv>(&ikm_bl, &ikm_kem).unwrap();
-        let sk_prime =
-            derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, ctx).unwrap();
+        let sk_prime = derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, ctx).unwrap();
         assert_eq!(&sk_prime[..], &expected_sk_prime[..]);
 
         let derived_sk = EcdsaSk::<TestEnv>::import(&sk_prime).unwrap();
@@ -531,8 +533,10 @@ mod tests {
     #[test]
     fn test_arkg_p256_invalid_inputs_rejected() {
         let ctx = b"ARKG-P256.test vectors";
-        let ikm_bl = hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-        let ikm_kem = hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+        let ikm_bl =
+            hex_to_bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let ikm_kem =
+            hex_to_bytes("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
         let kh = hex_to_bytes(
             "27987995f184a44cfa548d104b0a461d0487fc739dbcdabc293ac5469221da91\
              b220e04c681074ec4692a76ffacb9043dec2847ea9060fd42da267f66852e635\
@@ -543,12 +547,18 @@ mod tests {
         // Corrupted MAC tag
         let mut bad_mac_kh = kh.clone();
         bad_mac_kh[0] ^= 0x01;
-        assert!(derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &bad_mac_kh, ctx).is_none());
+        assert!(
+            derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &bad_mac_kh, ctx).is_none()
+        );
 
         // Wrong context
-        assert!(derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, b"wrong ctx").is_none());
+        assert!(
+            derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, b"wrong ctx").is_none()
+        );
 
         // Context > 64 bytes
-        assert!(derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, &[b'a'; 65]).is_none());
+        assert!(
+            derive_private_key::<TestEnv>(&seed.sk_bl, &seed.sk_kem, &kh, &[b'a'; 65]).is_none()
+        );
     }
 }

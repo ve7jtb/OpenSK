@@ -61,6 +61,7 @@ impl MtcAttestationFormat {
         MTC_FORMAT_STR
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             MTC_FORMAT_STR | MTC_KEYREF_FORMAT_STR | MTC_MDS_FORMAT_STR => Some(Self::Mtc),
@@ -394,8 +395,14 @@ impl MtcProof {
             return None;
         }
 
-        let total_len =
-            2 + self.extensions.len() + 6 + 6 + 2 + (self.inclusion_proof.len() * HASH_SIZE) + 3 + self.signatures.len();
+        let total_len = 2
+            + self.extensions.len()
+            + 6
+            + 6
+            + 2
+            + (self.inclusion_proof.len() * HASH_SIZE)
+            + 3
+            + self.signatures.len();
         let mut out = Vec::with_capacity(total_len);
 
         // extensions<0..2^16-1>
@@ -451,7 +458,7 @@ impl MtcProof {
 
         let proof_bytes_len = BigEndian::read_u16(&bytes[pos..pos + 2]) as usize;
         pos += 2;
-        if proof_bytes_len % HASH_SIZE != 0 || bytes.len() < pos + proof_bytes_len + 3 {
+        if !proof_bytes_len.is_multiple_of(HASH_SIZE) || bytes.len() < pos + proof_bytes_len + 3 {
             return None;
         }
         let num_nodes = proof_bytes_len / HASH_SIZE;
@@ -463,8 +470,9 @@ impl MtcProof {
         }
         pos += proof_bytes_len;
 
-        let sig_len =
-            ((bytes[pos] as usize) << 16) | ((bytes[pos + 1] as usize) << 8) | (bytes[pos + 2] as usize);
+        let sig_len = ((bytes[pos] as usize) << 16)
+            | ((bytes[pos + 1] as usize) << 8)
+            | (bytes[pos + 2] as usize);
         pos += 3;
         if bytes.len() != pos + sig_len {
             return None;
@@ -500,7 +508,9 @@ pub struct FidoMtcLogEntry {
 impl FidoMtcLogEntry {
     /// Serializes the log entry for Merkle leaf hashing.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(2 + self.ca_id.len() + 8 + 8 + 8 + 16 + 9 + 32 + 2 + self.extensions.len());
+        let mut out = Vec::with_capacity(
+            2 + self.ca_id.len() + 8 + 8 + 8 + 16 + 9 + 32 + 2 + self.extensions.len(),
+        );
         let ca_len = self.ca_id.len() as u16;
         out.extend_from_slice(&ca_len.to_be_bytes());
         out.extend_from_slice(&self.ca_id);
@@ -533,7 +543,10 @@ impl FidoMtcLogEntry {
 }
 
 /// Computes RFC 9162 §2.1.1 Merkle Tree Interior Node Hash: `SHA-256(0x01 || left || right)`.
-pub fn merkle_node_hash<S: Sha256>(left: &[u8; HASH_SIZE], right: &[u8; HASH_SIZE]) -> [u8; HASH_SIZE] {
+pub fn merkle_node_hash<S: Sha256>(
+    left: &[u8; HASH_SIZE],
+    right: &[u8; HASH_SIZE],
+) -> [u8; HASH_SIZE] {
     let mut buf = [0u8; 1 + 2 * HASH_SIZE];
     buf[0] = 0x01;
     buf[1..1 + HASH_SIZE].copy_from_slice(left);
@@ -780,7 +793,8 @@ pub fn verify_mtc_cert_and_resolve_pubkey<S: Sha256>(
         .ok_or(MtcVerificationError::BatchPublicKeyNotFoundInMds)?;
 
     // 4. Resolve metadata and inclusion proof from `mtcEntryDesc` or `mtc-debug` (for `mtcKeyRef`).
-    let (eff_not_before, eff_not_after, eff_fw_version, eff_proof_bytes) = if mtc_cert.is_key_ref() {
+    let (eff_not_before, eff_not_after, eff_fw_version, eff_proof_bytes) = if mtc_cert.is_key_ref()
+    {
         if let Some(ref d) = debug_out
             && let (Some(nb), Some(na)) = (d.not_before, d.not_after)
         {

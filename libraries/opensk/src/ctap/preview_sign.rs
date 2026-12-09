@@ -97,10 +97,7 @@ fn is_valid_sign_flags_v4(flags: u64) -> bool {
 }
 
 fn is_valid_sign_flags(flags: u64) -> bool {
-    matches!(
-        flags,
-        0b000 | 0b001 | 0b100 | 0b101
-    )
+    matches!(flags, 0b000 | 0b001 | 0b100 | 0b101)
 }
 
 /// Attestation statement format selected for the ceremony.
@@ -337,7 +334,12 @@ fn derive_credential_secrets<E: Env>(
         .cred_random(false)
         .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
     let mut cred_secret = [0u8; HASH_SIZE];
-    Hkdf::<E>::hkdf_256(&*base_key, &salt, b"previewSign5-credSecret", &mut cred_secret);
+    Hkdf::<E>::hkdf_256(
+        &*base_key,
+        &salt,
+        b"previewSign5-credSecret",
+        &mut cred_secret,
+    );
     let mut mac_key = [0u8; HASH_SIZE];
     Hkdf::<E>::hkdf_empty_salt_256(&cred_secret, b"previewSign5-macKey", &mut mac_key);
     Ok((cred_secret, mac_key))
@@ -413,7 +415,12 @@ fn decode_key_handle<E: Env>(
     }
     let mut aux_ikm = [0u8; 32];
     aux_ikm.copy_from_slice(&aux_ikm_vec);
-    Some((chosen_alg, sign_flags_u64 as u8, aux_ikm, kh_params.to_vec()))
+    Some((
+        chosen_alg,
+        sign_flags_u64 as u8,
+        aux_ikm,
+        kh_params.to_vec(),
+    ))
 }
 
 /// Derives an ECDSA P-256 signing key from `(cred_secret, aux_ikm, kh_params)`.
@@ -714,34 +721,34 @@ pub fn process_preview_sign_5<E: Env>(
             PREVIEW_SIGN_5_EXT_ID,
         )?;
 
-        let (public_cose_key_cbor, child_signing_key) =
-            if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG {
-                let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-                (seed.to_cose_key_cbor(), None)
+        let (public_cose_key_cbor, child_signing_key) = if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG
+        {
+            let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+            (seed.to_cose_key_cbor(), None)
+        } else {
+            let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+            let pk = sk.public_key();
+            let mut x = [0u8; EC_FIELD_SIZE];
+            let mut y = [0u8; EC_FIELD_SIZE];
+            pk.to_coordinates(&mut x, &mut y);
+            // Per § 10.2.1: for split algorithms (`-300`, `-70009`), the `alg` (3) attribute of
+            // `publicKey` identifies the corresponding verification procedure (`-9` `ESP256`).
+            let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
+                COSE_ALG_ES256
             } else {
-                let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-                let pk = sk.public_key();
-                let mut x = [0u8; EC_FIELD_SIZE];
-                let mut y = [0u8; EC_FIELD_SIZE];
-                pk.to_coordinates(&mut x, &mut y);
-                // Per § 10.2.1: for split algorithms (`-300`, `-70009`), the `alg` (3) attribute of
-                // `publicKey` identifies the corresponding verification procedure (`-9` `ESP256`).
-                let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
-                    COSE_ALG_ES256
-                } else {
-                    COSE_ALG_ESP256
-                };
-                let cose_key = cbor_map! {
-                    1 => 2,
-                    3 => cose_key_alg,
-                    -1 => 1,
-                    -2 => x.to_vec(),
-                    -3 => y.to_vec(),
-                };
-                (cose_key, Some((sk, cose_key_alg)))
+                COSE_ALG_ESP256
             };
+            let cose_key = cbor_map! {
+                1 => 2,
+                3 => cose_key_alg,
+                -1 => 1,
+                -2 => x.to_vec(),
+                -3 => y.to_vec(),
+            };
+            (cose_key, Some((sk, cose_key_alg)))
+        };
 
         cred_secret.zeroize();
         mac_key.zeroize();
@@ -1054,32 +1061,32 @@ pub fn process_preview_sign_4<E: Env>(
             PREVIEW_SIGN_4_EXT_ID,
         )?;
 
-        let (public_cose_key_cbor, child_signing_key) =
-            if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG {
-                let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-                (seed.to_cose_key_cbor(), None)
+        let (public_cose_key_cbor, child_signing_key) = if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG
+        {
+            let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+            (seed.to_cose_key_cbor(), None)
+        } else {
+            let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+            let pk = sk.public_key();
+            let mut x = [0u8; EC_FIELD_SIZE];
+            let mut y = [0u8; EC_FIELD_SIZE];
+            pk.to_coordinates(&mut x, &mut y);
+            let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
+                COSE_ALG_ES256
             } else {
-                let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-                let pk = sk.public_key();
-                let mut x = [0u8; EC_FIELD_SIZE];
-                let mut y = [0u8; EC_FIELD_SIZE];
-                pk.to_coordinates(&mut x, &mut y);
-                let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
-                    COSE_ALG_ES256
-                } else {
-                    COSE_ALG_ESP256
-                };
-                let cose_key = cbor_map! {
-                    1 => 2,
-                    3 => cose_key_alg,
-                    -1 => 1,
-                    -2 => x.to_vec(),
-                    -3 => y.to_vec(),
-                };
-                (cose_key, Some((sk, cose_key_alg)))
+                COSE_ALG_ESP256
             };
+            let cose_key = cbor_map! {
+                1 => 2,
+                3 => cose_key_alg,
+                -1 => 1,
+                -2 => x.to_vec(),
+                -3 => y.to_vec(),
+            };
+            (cose_key, Some((sk, cose_key_alg)))
+        };
 
         cred_secret.zeroize();
         mac_key.zeroize();
@@ -1282,7 +1289,8 @@ mod tests {
         let mut offset = 37;
         if (flags & AT_FLAG) != 0 {
             offset += 16; // aaguid
-            let cred_id_len = u16::from_be_bytes([auth_data[offset], auth_data[offset + 1]]) as usize;
+            let cred_id_len =
+                u16::from_be_bytes([auth_data[offset], auth_data[offset + 1]]) as usize;
             offset += 2;
             let cred_id = Some(auth_data[offset..offset + cred_id_len].to_vec());
             offset += cred_id_len;
@@ -1303,7 +1311,9 @@ mod tests {
     }
 
     /// Helper to parse `att-obj` CBOR bytes (`{ 1: fmt, 2: authData, 3: attStmt }`) and extract `(kh, public_cose_key_map, inner_flags)`.
-    fn parse_signing_key_att_obj(att_obj_bytes: &[u8]) -> (Vec<u8>, Vec<(cbor::Value, cbor::Value)>, u8) {
+    fn parse_signing_key_att_obj(
+        att_obj_bytes: &[u8],
+    ) -> (Vec<u8>, Vec<(cbor::Value, cbor::Value)>, u8) {
         let att_obj_map = extract_map(cbor_read(att_obj_bytes).unwrap()).unwrap();
         let mut auth_data = Vec::new();
         for (k, v) in att_obj_map {
@@ -1645,10 +1655,8 @@ mod tests {
         ctx_prime.push(ctx.len() as u8);
         ctx_prime.extend_from_slice(ctx);
 
-        let sk_eph_bytes = arkg::hash_to_field::<Sha<TestEnv>>(
-            &ikm_eph,
-            b"ARKG-KEM-ECDH-KG.ARKG-ECDH.ARKG-P256",
-        );
+        let sk_eph_bytes =
+            arkg::hash_to_field::<Sha<TestEnv>>(&ikm_eph, b"ARKG-KEM-ECDH-KG.ARKG-ECDH.ARKG-P256");
         let sk_eph = EcdhSk::<TestEnv>::from_bytes(&sk_eph_bytes).unwrap();
         let pk_eph = sk_eph.public_key();
         let mut x_eph = [0u8; 32];
@@ -1660,7 +1668,9 @@ mod tests {
 
         let pk_kem = EcdhPk::<TestEnv>::from_coordinates(&x_kem, &y_kem).unwrap();
         let mut k_prime = [0u8; 32];
-        sk_eph.diffie_hellman(&pk_kem).raw_secret_bytes(&mut k_prime);
+        sk_eph
+            .diffie_hellman(&pk_kem)
+            .raw_secret_bytes(&mut k_prime);
 
         // mk = HKDF-Expand(HKDF-Extract(None, k'), "ARKG-KEM-HMAC-mac.ARKG-ECDH.ARKG-P256ARKG-Derive-Key-KEM." || ctx', 32)
         let mut mac_info =
@@ -1695,7 +1705,7 @@ mod tests {
         // Compute derived child public key `pk_derived = pk_bl + [tau]*G` using p256
         use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
         let bl_point = p256::ProjectivePoint::from_encoded_point(
-            &p256::EncodedPoint::from_bytes(&pk_bl_sec1).unwrap(),
+            &p256::EncodedPoint::from_bytes(pk_bl_sec1).unwrap(),
         )
         .unwrap();
         let tau_sk = p256::SecretKey::from_slice(&tau).unwrap();
@@ -1788,7 +1798,10 @@ mod tests {
                 },
                 true,
             );
-            if matches!(flags as u8, FLAG_UNATTENDED | FLAG_REQUIRE_UP | FLAG_REQUIRE_UV | FLAG_REQUIRE_UP_UV) {
+            if matches!(
+                flags as u8,
+                FLAG_UNATTENDED | FLAG_REQUIRE_UP | FLAG_REQUIRE_UV | FLAG_REQUIRE_UP_UV
+            ) {
                 assert!(res.is_ok());
             } else {
                 assert_eq!(res, Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE));
@@ -1797,10 +1810,17 @@ mod tests {
 
         // 3. support: false -> CBOR_UNEXPECTED_TYPE; support: true -> ok
         assert_eq!(
-            make_cred_with_ps5(&mut ctap_state, &mut env, cbor_map! { KEY_SUPPORT => false }),
+            make_cred_with_ps5(
+                &mut ctap_state,
+                &mut env,
+                cbor_map! { KEY_SUPPORT => false }
+            ),
             Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
         );
-        assert!(make_cred_with_ps5(&mut ctap_state, &mut env, cbor_map! { KEY_SUPPORT => true }).is_ok());
+        assert!(
+            make_cred_with_ps5(&mut ctap_state, &mut env, cbor_map! { KEY_SUPPORT => true })
+                .is_ok()
+        );
 
         // 4. Sign inputs in MakeCredential -> INVALID_OPTION
         assert_eq!(
@@ -1926,7 +1946,10 @@ mod tests {
         };
         let (_, ext_bad_kh) = parse_auth_data_extensions(&ga_bad_kh.auth_data);
         let ps5_bad_kh = extract_map(extract_map(ext_bad_kh).unwrap()[0].1.clone()).unwrap();
-        assert_eq!(ps5_bad_kh, vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_INVALID_KEY_HANDLE))]);
+        assert_eq!(
+            ps5_bad_kh,
+            vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_INVALID_KEY_HANDLE))]
+        );
 
         // 6d. Missing args for ARKG -> ERR_COSE_SIGN_ARGS_MISSING_PARAM (7)
         let ResponseData::AuthenticatorGetAssertion(ga_no_args) = get_assertion_with_ps5(
@@ -1948,7 +1971,10 @@ mod tests {
         let ps5_no_args = extract_map(extract_map(ext_no_args).unwrap()[0].1.clone()).unwrap();
         assert_eq!(
             ps5_no_args,
-            vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_COSE_SIGN_ARGS_MISSING_PARAM))]
+            vec![(
+                cbor_int!(KEY_ERR),
+                cbor_int!(ERR_COSE_SIGN_ARGS_MISSING_PARAM)
+            )]
         );
 
         // 6e. Invalid args CBOR type (array instead of map) -> ERR_COSE_SIGN_ARGS_INVALID (5)
@@ -2008,7 +2034,10 @@ mod tests {
         let ps5_wrong_alg = extract_map(extract_map(ext_wrong_alg).unwrap()[0].1.clone()).unwrap();
         assert_eq!(
             ps5_wrong_alg,
-            vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_COSE_SIGN_ARGS_ALG_MISMATCH))]
+            vec![(
+                cbor_int!(KEY_ERR),
+                cbor_int!(ERR_COSE_SIGN_ARGS_ALG_MISMATCH)
+            )]
         );
 
         // 6g. Unknown param in args -> ERR_COSE_SIGN_ARGS_UNKNOWN_PARAM (8)
@@ -2043,7 +2072,10 @@ mod tests {
         let ps5_unk = extract_map(extract_map(ext_unk).unwrap()[0].1.clone()).unwrap();
         assert_eq!(
             ps5_unk,
-            vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_COSE_SIGN_ARGS_UNKNOWN_PARAM))]
+            vec![(
+                cbor_int!(KEY_ERR),
+                cbor_int!(ERR_COSE_SIGN_ARGS_UNKNOWN_PARAM)
+            )]
         );
 
         // 6h. Missing required ARKG arguments AND unknown argument coexisting ({3: -65539, 42: 1})
@@ -2078,7 +2110,10 @@ mod tests {
             extract_map(extract_map(ext_missing_unk).unwrap()[0].1.clone()).unwrap();
         assert_eq!(
             ps5_missing_unk,
-            vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_COSE_SIGN_ARGS_MISSING_PARAM))]
+            vec![(
+                cbor_int!(KEY_ERR),
+                cbor_int!(ERR_COSE_SIGN_ARGS_MISSING_PARAM)
+            )]
         );
     }
 

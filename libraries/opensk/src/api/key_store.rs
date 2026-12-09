@@ -150,7 +150,8 @@ impl<T: Helper> KeyStore for T {
     /// stored server-side, this information is already available (unencrypted).
     fn wrap_credential(&mut self, credential: CredentialSource) -> Result<Vec<u8>, Error> {
         if credential.cred_blob.is_none()
-            && let Some((alg_i8, seed_32)) = extract_compact_pq_seed(&credential.wrapped_private_key)
+            && let Some((alg_i8, seed_32)) =
+                extract_compact_pq_seed(&credential.wrapped_private_key)
         {
             let master_keys = get_master_keys(self)?;
             let policy_bits = credential.cred_protect_policy.map_or(0u8, |p| p as u8);
@@ -163,7 +164,11 @@ impl<T: Helper> KeyStore for T {
             #[cfg(feature = "pq_composite")]
             if matches!(alg_i8, -56 | -59) {
                 let nonce = [seed_32[0], seed_32[1], seed_32[2]];
-                if seed_32 == crate::api::crypto::composite::CompositeSecretKey::<T>::expand_short_nonce(nonce) {
+                if seed_32
+                    == crate::api::crypto::composite::CompositeSecretKey::<T>::expand_short_nonce(
+                        nonce,
+                    )
+                {
                     let alg_bit = if alg_i8 == -59 { 0x10 } else { 0x00 };
                     let flags = policy_bits | tpp_bit | alg_bit;
                     let mut pad_input = Vec::with_capacity(2 + 32);
@@ -191,8 +196,8 @@ impl<T: Helper> KeyStore for T {
             }
 
             let aes_key = AesKey::<T>::new(&master_keys.encryption);
-            let encrypted_seed =
-                aes256_cbc_encrypt::<T>(self.rng(), &aes_key, &seed_32, false).map_err(|_| Error)?;
+            let encrypted_seed = aes256_cbc_encrypt::<T>(self.rng(), &aes_key, &seed_32, false)
+                .map_err(|_| Error)?;
             let flags = policy_bits | tpp_bit;
 
             let mut credential_id = Vec::with_capacity(COMPACT_CREDENTIAL_ID_SIZE);
@@ -295,10 +300,8 @@ impl<T: Helper> KeyStore for T {
             ];
             let seed_32 =
                 crate::api::crypto::composite::CompositeSecretKey::<T>::expand_short_nonce(nonce);
-            let wrapped_private_key = cbor_array![
-                cbor_int!(alg_i8 as i64),
-                cbor_bytes!(seed_32.to_vec()),
-            ];
+            let wrapped_private_key =
+                cbor_array![cbor_int!(alg_i8 as i64), cbor_bytes!(seed_32.to_vec()),];
             return Ok(Some(CredentialSource {
                 wrapped_private_key,
                 rp_id_hash: rp_id_hash.try_into().unwrap(),
@@ -347,10 +350,8 @@ impl<T: Helper> KeyStore for T {
             if seed_32.len() != 32 {
                 return Err(Error);
             }
-            let wrapped_private_key = cbor_array![
-                cbor_int!(alg_i8 as i64),
-                cbor_bytes!(seed_32.to_vec()),
-            ];
+            let wrapped_private_key =
+                cbor_array![cbor_int!(alg_i8 as i64), cbor_bytes!(seed_32.to_vec()),];
             return Ok(Some(CredentialSource {
                 wrapped_private_key,
                 rp_id_hash: rp_id_hash.try_into().unwrap(),

@@ -14,13 +14,12 @@
 # Lint as: python3
 """Tool that sends a config command to OpenSK."""
 
-from __future__ import absolute_import, division, print_function
-
 import argparse
+import uuid
+
 import colorama
 from fido2 import hid
 from fido2.ctap2 import Config
-import uuid
 
 from tools.configure import fatal, get_opensk_devices, info
 

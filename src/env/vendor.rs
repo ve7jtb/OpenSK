@@ -155,6 +155,7 @@ fn process_vendor_configure(
             env.persist().set_attestation(attestation_id, None)?;
         }
         env.persist().set_attestation(attestation_id, Some(&data))?;
+        #[cfg(feature = "config-command")]
         if attestation_id == AttestationId::Enterprise {
             env.persist()
                 .insert(opensk::api::persist::keys::ENTERPRISE_ATTESTATION, &[])?;
