@@ -184,41 +184,15 @@ pub const ML_DSA_87_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredenti
 };
 
 #[cfg(feature = "pq_composite")]
-pub const ML_DSA_44_ES256_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+pub const ML_DSA_65_ES384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
     cred_type: PublicKeyCredentialType::PublicKey,
-    alg: SignatureAlgorithm::MlDsa44Es256,
-};
-
-#[cfg(feature = "pq_composite")]
-pub const ML_DSA_65_ES256_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
-    cred_type: PublicKeyCredentialType::PublicKey,
-    alg: SignatureAlgorithm::MlDsa65Es256,
+    alg: SignatureAlgorithm::MlDsa65Es384,
 };
 
 #[cfg(feature = "pq_composite")]
 pub const ML_DSA_87_ES384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
     cred_type: PublicKeyCredentialType::PublicKey,
     alg: SignatureAlgorithm::MlDsa87Es384,
-};
-
-#[cfg(feature = "pq_composite")]
-pub const ML_DSA_44_ED25519_CRED_PARAM: PublicKeyCredentialParameter =
-    PublicKeyCredentialParameter {
-        cred_type: PublicKeyCredentialType::PublicKey,
-        alg: SignatureAlgorithm::MlDsa44Ed25519,
-    };
-
-#[cfg(feature = "pq_composite")]
-pub const ML_DSA_65_ED25519_CRED_PARAM: PublicKeyCredentialParameter =
-    PublicKeyCredentialParameter {
-        cred_type: PublicKeyCredentialType::PublicKey,
-        alg: SignatureAlgorithm::MlDsa65Ed25519,
-    };
-
-#[cfg(feature = "pq_composite")]
-pub const ML_DSA_87_ED448_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
-    cred_type: PublicKeyCredentialType::PublicKey,
-    alg: SignatureAlgorithm::MlDsa87Ed448,
 };
 
 #[cfg(feature = "rs256")]
@@ -262,17 +236,9 @@ const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     #[cfg(feature = "mldsa")]
     ML_DSA_87_CRED_PARAM,
     #[cfg(feature = "pq_composite")]
-    ML_DSA_44_ES256_CRED_PARAM,
-    #[cfg(feature = "pq_composite")]
-    ML_DSA_65_ES256_CRED_PARAM,
+    ML_DSA_65_ES384_CRED_PARAM,
     #[cfg(feature = "pq_composite")]
     ML_DSA_87_ES384_CRED_PARAM,
-    #[cfg(feature = "pq_composite")]
-    ML_DSA_44_ED25519_CRED_PARAM,
-    #[cfg(feature = "pq_composite")]
-    ML_DSA_65_ED25519_CRED_PARAM,
-    #[cfg(feature = "pq_composite")]
-    ML_DSA_87_ED448_CRED_PARAM,
     #[cfg(feature = "fndsa")]
     FN_DSA_512_CRED_PARAM,
     #[cfg(feature = "fndsa")]
@@ -6009,7 +5975,7 @@ mod test {
                         if matches!(att_alg, SignatureAlgorithm::MlDsa87) {
                             for nr_alg in [
                                 SignatureAlgorithm::MlDsa87,
-                                SignatureAlgorithm::MlDsa87Ed448,
+                                SignatureAlgorithm::MlDsa65Es384,
                                 SignatureAlgorithm::MlDsa87Es384,
                             ] {
                                 let nr_params = AuthenticatorMakeCredentialParameters {

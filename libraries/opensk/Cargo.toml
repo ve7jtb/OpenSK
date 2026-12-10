@@ -78,7 +78,7 @@ es256k = ["dep:k256", "sha2"]
 # or omit `brainpool` for non-experimental deployments.
 brainpool = ["dep:crypto-bigint", "sha2", "hmac"]
 mldsa = ["dep:ml-dsa"]
-pq_composite = ["mldsa", "es384", "ed25519", "ed448", "sha2"]
+pq_composite = ["mldsa", "es384", "sha2", "dep:shake"]
 rs256 = ["dep:crypto-bigint", "sha2"]
 fndsa = ["dep:fn-dsa"]
 fingerprint = []

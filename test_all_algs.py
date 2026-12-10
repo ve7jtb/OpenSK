@@ -3,7 +3,7 @@ import sys
 import time
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed448
 from fido2 import cbor, ctap2, hid
 from fido2.cose import CoseKey
 
@@ -19,24 +19,16 @@ ALGS = [
     ("ML-DSA-44", -48),
     ("ML-DSA-65", -49),
     ("ML-DSA-87", -50),
-    ("ML-DSA-44-ES256", -54),
-    ("ML-DSA-65-ES256", -55),
-    ("ML-DSA-87-ES384", -56),
-    ("ML-DSA-44-Ed25519", -57),
-    ("ML-DSA-65-Ed25519", -58),
-    ("ML-DSA-87-Ed448", -59),
+    ("ML-DSA-65-ES384", -56),
+    ("ML-DSA-87-ES384", -57),
     ("FN-DSA-512", -60),
     ("FN-DSA-1024", -61),
     ("RS256", -257),
 ]
 
 COMPOSITE_SPECS = {
-    -54: (b"COMPSIG-MLDSA44-ECDSA-P256-SHA256", "sha256", 1312, 2420, "es256"),
-    -55: (b"COMPSIG-MLDSA65-ECDSA-P256-SHA512", "sha512", 1952, 3309, "es256"),
-    -56: (b"COMPSIG-MLDSA87-ECDSA-P384-SHA512", "sha512", 2592, 4627, "es384"),
-    -57: (b"COMPSIG-MLDSA44-Ed25519-SHA512", "sha512", 1312, 2420, "ed25519"),
-    -58: (b"COMPSIG-MLDSA65-Ed25519-SHA512", "sha512", 1952, 3309, "ed25519"),
-    -59: (b"COMPSIG-MLDSA87-Ed448-SHAKE256", "shake256", 2592, 4627, "ed448"),
+    -56: (b"COMPSIG-MLDSA65-ECDSA-P384-SHA512", "sha512", 1952, 3309, "es384"),
+    -57: (b"COMPSIG-MLDSA87-ECDSA-P384-SHA512", "sha512", 2592, 4627, "es384"),
 }
 
 
@@ -49,30 +41,19 @@ def verify_composite(alg, cose_map, msg, sig):
     trad_pk = pub[mldsa_pk_len:]
     assert len(mldsa_pk) == mldsa_pk_len
 
-    if ph_name == "sha256":
-        ph = hashlib.sha256(msg).digest()
-    elif ph_name == "sha512":
+    if ph_name == "sha512":
         ph = hashlib.sha512(msg).digest()
-    elif ph_name == "shake256":
-        ph = hashlib.shake_256(msg).digest(64)
     else:
         raise ValueError(ph_name)
 
     m_prime = b"CompositeAlgorithmSignatures2025" + label + b"\x00" + ph
     trad_sig = sig[mldsa_sig_len:]
 
-    if trad_type == "es256":
-        vk = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), trad_pk)
-        vk.verify(trad_sig, m_prime, ec.ECDSA(hashes.SHA256()))
-    elif trad_type == "es384":
+    if trad_type == "es384":
         vk = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), trad_pk)
         vk.verify(trad_sig, m_prime, ec.ECDSA(hashes.SHA384()))
-    elif trad_type == "ed25519":
-        vk = ed25519.Ed25519PublicKey.from_public_bytes(trad_pk)
-        vk.verify(trad_sig, m_prime)
-    elif trad_type == "ed448":
-        vk = ed448.Ed448PublicKey.from_public_bytes(trad_pk)
-        vk.verify(trad_sig, m_prime)
+    else:
+        raise ValueError(trad_type)
 
 
 def main():

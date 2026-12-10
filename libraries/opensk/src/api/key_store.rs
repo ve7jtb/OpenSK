@@ -51,7 +51,7 @@ fn extract_compact_pq_seed(wrapped_private_key: &cbor::Value) -> Option<(i8, [u8
     }
     let seed_bytes = items.pop()?.extract_byte_string()?;
     let alg = items.pop()?.extract_integer()?;
-    if matches!(alg, -50 | -56 | -59) && seed_bytes.len() == 32 {
+    if matches!(alg, -50 | -57) && seed_bytes.len() == 32 {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&seed_bytes);
         Some((alg as i8, seed))
@@ -162,15 +162,12 @@ impl<T: Helper> KeyStore for T {
             };
 
             #[cfg(feature = "pq_composite")]
-            if matches!(alg_i8, -56 | -59) {
+            if alg_i8 == -57 {
                 let nonce = [seed_32[0], seed_32[1], seed_32[2]];
                 if seed_32
-                    == crate::api::crypto::composite::CompositeSecretKey::<T>::expand_short_nonce(
-                        nonce,
-                    )
+                    == crate::api::crypto::composite::CompositeSecretKey::expand_short_nonce(nonce)
                 {
-                    let alg_bit = if alg_i8 == -59 { 0x10 } else { 0x00 };
-                    let flags = policy_bits | tpp_bit | alg_bit;
+                    let flags = policy_bits | tpp_bit;
                     let mut pad_input = Vec::with_capacity(2 + 32);
                     pad_input.push(ULTRA_COMPACT_CREDENTIAL_ID_VERSION);
                     pad_input.push(flags);
@@ -274,10 +271,10 @@ impl<T: Helper> KeyStore for T {
                 return Ok(None);
             }
             let flags = bytes[1];
-            if (flags & !0x1F) != 0 {
+            if (flags & !0x0F) != 0 {
                 return Ok(None);
             }
-            let alg_i8: i8 = if (flags & 0x10) != 0 { -59 } else { -56 };
+            let alg_i8: i8 = -57;
             let cred_protect_policy = match flags & 0x07 {
                 0 => None,
                 p => Some(
@@ -299,7 +296,7 @@ impl<T: Helper> KeyStore for T {
                 bytes[4] ^ pad_hmac[2],
             ];
             let seed_32 =
-                crate::api::crypto::composite::CompositeSecretKey::<T>::expand_short_nonce(nonce);
+                crate::api::crypto::composite::CompositeSecretKey::expand_short_nonce(nonce);
             let wrapped_private_key =
                 cbor_array![cbor_int!(alg_i8 as i64), cbor_bytes!(seed_32.to_vec()),];
             return Ok(Some(CredentialSource {
@@ -329,7 +326,7 @@ impl<T: Helper> KeyStore for T {
                 return Ok(None);
             }
             let alg_i8 = bytes[1] as i8;
-            if !matches!(alg_i8, -50 | -56 | -59) {
+            if !matches!(alg_i8, -50 | -57) {
                 return Ok(None);
             }
             let flags = bytes[2];

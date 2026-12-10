@@ -77,17 +77,9 @@ pub const ML_DSA_87_ALGORITHM: i64 = -50;
 #[cfg(any(test, feature = "ed448"))]
 pub const ED448_ALGORITHM: i64 = -53;
 #[cfg(any(test, feature = "pq_composite"))]
-pub const ML_DSA_44_ES256_ALGORITHM: i64 = -54;
+pub const ML_DSA_65_ES384_ALGORITHM: i64 = -56;
 #[cfg(any(test, feature = "pq_composite"))]
-pub const ML_DSA_65_ES256_ALGORITHM: i64 = -55;
-#[cfg(any(test, feature = "pq_composite"))]
-pub const ML_DSA_87_ES384_ALGORITHM: i64 = -56;
-#[cfg(any(test, feature = "pq_composite"))]
-pub const ML_DSA_44_ED25519_ALGORITHM: i64 = -57;
-#[cfg(any(test, feature = "pq_composite"))]
-pub const ML_DSA_65_ED25519_ALGORITHM: i64 = -58;
-#[cfg(any(test, feature = "pq_composite"))]
-pub const ML_DSA_87_ED448_ALGORITHM: i64 = -59;
+pub const ML_DSA_87_ES384_ALGORITHM: i64 = -57;
 #[cfg(any(test, feature = "fndsa"))]
 pub const FN_DSA_512_ALGORITHM: i64 = -60;
 #[cfg(any(test, feature = "fndsa"))]
@@ -698,17 +690,9 @@ pub enum SignatureAlgorithm {
     #[cfg(feature = "ed448")]
     Ed448 = ED448_ALGORITHM as isize,
     #[cfg(feature = "pq_composite")]
-    MlDsa44Es256 = ML_DSA_44_ES256_ALGORITHM as isize,
-    #[cfg(feature = "pq_composite")]
-    MlDsa65Es256 = ML_DSA_65_ES256_ALGORITHM as isize,
+    MlDsa65Es384 = ML_DSA_65_ES384_ALGORITHM as isize,
     #[cfg(feature = "pq_composite")]
     MlDsa87Es384 = ML_DSA_87_ES384_ALGORITHM as isize,
-    #[cfg(feature = "pq_composite")]
-    MlDsa44Ed25519 = ML_DSA_44_ED25519_ALGORITHM as isize,
-    #[cfg(feature = "pq_composite")]
-    MlDsa65Ed25519 = ML_DSA_65_ED25519_ALGORITHM as isize,
-    #[cfg(feature = "pq_composite")]
-    MlDsa87Ed448 = ML_DSA_87_ED448_ALGORITHM as isize,
     #[cfg(feature = "fndsa")]
     FnDsa512 = FN_DSA_512_ALGORITHM as isize,
     #[cfg(feature = "fndsa")]
@@ -731,12 +715,7 @@ impl SignatureAlgorithm {
             #[cfg(feature = "fndsa")]
             SignatureAlgorithm::FnDsa512 | SignatureAlgorithm::FnDsa1024 => true,
             #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa44Es256
-            | SignatureAlgorithm::MlDsa65Es256
-            | SignatureAlgorithm::MlDsa87Es384
-            | SignatureAlgorithm::MlDsa44Ed25519
-            | SignatureAlgorithm::MlDsa65Ed25519
-            | SignatureAlgorithm::MlDsa87Ed448 => true,
+            SignatureAlgorithm::MlDsa65Es384 | SignatureAlgorithm::MlDsa87Es384 => true,
             _ => false,
         }
     }
@@ -773,17 +752,9 @@ impl From<i64> for SignatureAlgorithm {
             #[cfg(feature = "ed448")]
             ED448_ALGORITHM => SignatureAlgorithm::Ed448,
             #[cfg(feature = "pq_composite")]
-            ML_DSA_44_ES256_ALGORITHM => SignatureAlgorithm::MlDsa44Es256,
-            #[cfg(feature = "pq_composite")]
-            ML_DSA_65_ES256_ALGORITHM => SignatureAlgorithm::MlDsa65Es256,
+            ML_DSA_65_ES384_ALGORITHM => SignatureAlgorithm::MlDsa65Es384,
             #[cfg(feature = "pq_composite")]
             ML_DSA_87_ES384_ALGORITHM => SignatureAlgorithm::MlDsa87Es384,
-            #[cfg(feature = "pq_composite")]
-            ML_DSA_44_ED25519_ALGORITHM => SignatureAlgorithm::MlDsa44Ed25519,
-            #[cfg(feature = "pq_composite")]
-            ML_DSA_65_ED25519_ALGORITHM => SignatureAlgorithm::MlDsa65Ed25519,
-            #[cfg(feature = "pq_composite")]
-            ML_DSA_87_ED448_ALGORITHM => SignatureAlgorithm::MlDsa87Ed448,
             #[cfg(feature = "fndsa")]
             FN_DSA_512_ALGORITHM => SignatureAlgorithm::FnDsa512,
             #[cfg(feature = "fndsa")]
@@ -1391,17 +1362,9 @@ impl TryFrom<cbor::Value> for CoseKey {
         #[cfg(feature = "pq_composite")]
         if matches!(
             algorithm.as_ref().cloned().map(extract_integer),
-            Some(Ok(ML_DSA_44_ES256_ALGORITHM
-                | ML_DSA_65_ES256_ALGORITHM
-                | ML_DSA_87_ES384_ALGORITHM
-                | ML_DSA_44_ED25519_ALGORITHM
-                | ML_DSA_65_ED25519_ALGORITHM
-                | ML_DSA_87_ED448_ALGORITHM))
+            Some(Ok(ML_DSA_65_ES384_ALGORITHM | ML_DSA_87_ES384_ALGORITHM))
         ) {
-            use crate::api::crypto::composite::{
-                ML_DSA_44_ED25519_PK_SIZE, ML_DSA_44_ES256_PK_SIZE, ML_DSA_65_ED25519_PK_SIZE,
-                ML_DSA_65_ES256_PK_SIZE, ML_DSA_87_ED448_PK_SIZE, ML_DSA_87_ES384_PK_SIZE,
-            };
+            use crate::api::crypto::composite::{ML_DSA_65_ES384_PK_SIZE, ML_DSA_87_ES384_PK_SIZE};
             let algorithm = extract_integer(ok_or_missing(algorithm)?)?;
             let key_type = extract_integer(ok_or_missing(key_type)?)?;
             if key_type != CoseKey::AKP_KEY_TYPE {
@@ -1412,12 +1375,8 @@ impl TryFrom<cbor::Value> for CoseKey {
             }
             let pub_bytes = extract_byte_string(ok_or_missing(curve)?)?;
             let expected_len = match algorithm {
-                ML_DSA_44_ES256_ALGORITHM => ML_DSA_44_ES256_PK_SIZE,
-                ML_DSA_65_ES256_ALGORITHM => ML_DSA_65_ES256_PK_SIZE,
+                ML_DSA_65_ES384_ALGORITHM => ML_DSA_65_ES384_PK_SIZE,
                 ML_DSA_87_ES384_ALGORITHM => ML_DSA_87_ES384_PK_SIZE,
-                ML_DSA_44_ED25519_ALGORITHM => ML_DSA_44_ED25519_PK_SIZE,
-                ML_DSA_65_ED25519_ALGORITHM => ML_DSA_65_ED25519_PK_SIZE,
-                ML_DSA_87_ED448_ALGORITHM => ML_DSA_87_ED448_PK_SIZE,
                 _ => unreachable!(),
             };
             if pub_bytes.len() != expected_len {

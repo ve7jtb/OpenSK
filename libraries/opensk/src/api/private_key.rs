@@ -66,7 +66,7 @@ pub enum PrivateKey<E: Env> {
     #[cfg(feature = "fndsa")]
     FnDsa(FnDsaSecretKey),
     #[cfg(feature = "pq_composite")]
-    Composite(CompositeSecretKey<E>),
+    Composite(CompositeSecretKey),
     #[cfg(feature = "rs256")]
     Rs256(Rs256SecretKey),
 }
@@ -162,34 +162,14 @@ impl<E: Env> PrivateKey<E> {
                 Self::FnDsa(FnDsaSecretKey::random(env.rng(), FnDsaVariant::FnDsa1024))
             }
             #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa44Es256 => Self::Composite(CompositeSecretKey::random(
+            SignatureAlgorithm::MlDsa65Es384 => Self::Composite(CompositeSecretKey::random(
                 env,
-                CompositeVariant::MlDsa44Es256,
-            )),
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa65Es256 => Self::Composite(CompositeSecretKey::random(
-                env,
-                CompositeVariant::MlDsa65Es256,
+                CompositeVariant::MlDsa65Es384,
             )),
             #[cfg(feature = "pq_composite")]
             SignatureAlgorithm::MlDsa87Es384 => Self::Composite(CompositeSecretKey::random(
                 env,
                 CompositeVariant::MlDsa87Es384,
-            )),
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa44Ed25519 => Self::Composite(CompositeSecretKey::random(
-                env,
-                CompositeVariant::MlDsa44Ed25519,
-            )),
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa65Ed25519 => Self::Composite(CompositeSecretKey::random(
-                env,
-                CompositeVariant::MlDsa65Ed25519,
-            )),
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa87Ed448 => Self::Composite(CompositeSecretKey::random(
-                env,
-                CompositeVariant::MlDsa87Ed448,
             )),
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs256 => Self::Rs256(Rs256SecretKey::random(env.rng())),
@@ -319,12 +299,8 @@ impl<E: Env> PrivateKey<E> {
             },
             #[cfg(feature = "pq_composite")]
             PrivateKey::Composite(key) => match key.variant() {
-                CompositeVariant::MlDsa44Es256 => SignatureAlgorithm::MlDsa44Es256,
-                CompositeVariant::MlDsa65Es256 => SignatureAlgorithm::MlDsa65Es256,
+                CompositeVariant::MlDsa65Es384 => SignatureAlgorithm::MlDsa65Es384,
                 CompositeVariant::MlDsa87Es384 => SignatureAlgorithm::MlDsa87Es384,
-                CompositeVariant::MlDsa44Ed25519 => SignatureAlgorithm::MlDsa44Ed25519,
-                CompositeVariant::MlDsa65Ed25519 => SignatureAlgorithm::MlDsa65Ed25519,
-                CompositeVariant::MlDsa87Ed448 => SignatureAlgorithm::MlDsa87Ed448,
             },
             #[cfg(feature = "rs256")]
             PrivateKey::Rs256(_) => SignatureAlgorithm::Rs256,
@@ -437,38 +413,14 @@ impl<E: Env> PrivateKey<E> {
                     .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
             }
             #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa44Es256 => {
-                CompositeSecretKey::import(CompositeVariant::MlDsa44Es256, &wrapped_bytes)
-                    .map(PrivateKey::Composite)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
-            }
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa65Es256 => {
-                CompositeSecretKey::import(CompositeVariant::MlDsa65Es256, &wrapped_bytes)
+            SignatureAlgorithm::MlDsa65Es384 => {
+                CompositeSecretKey::import(CompositeVariant::MlDsa65Es384, &wrapped_bytes)
                     .map(PrivateKey::Composite)
                     .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
             }
             #[cfg(feature = "pq_composite")]
             SignatureAlgorithm::MlDsa87Es384 => {
                 CompositeSecretKey::import(CompositeVariant::MlDsa87Es384, &wrapped_bytes)
-                    .map(PrivateKey::Composite)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
-            }
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa44Ed25519 => {
-                CompositeSecretKey::import(CompositeVariant::MlDsa44Ed25519, &wrapped_bytes)
-                    .map(PrivateKey::Composite)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
-            }
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa65Ed25519 => {
-                CompositeSecretKey::import(CompositeVariant::MlDsa65Ed25519, &wrapped_bytes)
-                    .map(PrivateKey::Composite)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
-            }
-            #[cfg(feature = "pq_composite")]
-            SignatureAlgorithm::MlDsa87Ed448 => {
-                CompositeSecretKey::import(CompositeVariant::MlDsa87Ed448, &wrapped_bytes)
                     .map(PrivateKey::Composite)
                     .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
             }
@@ -659,12 +611,8 @@ mod test {
     #[cfg(feature = "pq_composite")]
     fn test_composite_private_key_from_to_cbor() {
         let algs = [
-            SignatureAlgorithm::MlDsa44Es256,
-            SignatureAlgorithm::MlDsa65Es256,
+            SignatureAlgorithm::MlDsa65Es384,
             SignatureAlgorithm::MlDsa87Es384,
-            SignatureAlgorithm::MlDsa44Ed25519,
-            SignatureAlgorithm::MlDsa65Ed25519,
-            SignatureAlgorithm::MlDsa87Ed448,
         ];
         for alg in algs {
             test_private_key_from_to_cbor(alg);
