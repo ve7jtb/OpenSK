@@ -44,6 +44,14 @@ protocol are compatible with the other.
 
 ### :warning: Disclaimer
 
+**USE AT YOUR OWN RISK — NEVER USE FOR REAL CREDENTIALS!**
+
+These experimental CTAP 2.3 post-quantum, composite, and classical firmware
+builds have **only been tested on the Nordic nRF52840-DK**. They are definitely
+**use at your own risk**, the product of a deranged mind, and **for God's sake,
+never use them for real credentials**. Use exclusively for standards research,
+interoperability, and conformance testing.
+
 This is not an officially supported Google product.
 
 This project is **proof-of-concept and a research platform**. It is **NOT**
