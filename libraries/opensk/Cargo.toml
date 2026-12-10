@@ -46,7 +46,7 @@ features = ["alloc", "ecdsa"]
 optional = true
 
 [dependencies.p521]
-version = "0.13.0"
+version = "0.14.1"
 default-features = false
 features = ["alloc", "ecdsa"]
 optional = true
@@ -71,7 +71,7 @@ ed25519 = []
 software_crypto_ed25519 = ["software_crypto", "ed25519", "ed25519-compact"]
 ed448 = ["dep:shake"]
 es384 = ["dep:p384"]
-es512 = ["dep:p521", "sha2"]
+es512 = ["dep:p521"]
 es256k = ["dep:k256", "sha2"]
 # EXPERIMENTAL: Brainpool P-384r1 (ESB384, -267) & P-512r1 (ESB512, -268) signing has not
 # undergone formal physical/microarchitectural side-channel audit; disable `--no-default-features`

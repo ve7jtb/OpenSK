@@ -16,148 +16,37 @@
 
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
-use core::fmt;
-use p521::ecdsa::signature::RandomizedSigner as _;
-use rand_core::{CryptoRng, RngCore};
-use sha2::{Digest, Sha512};
+use p521::ecdsa::signature::Signer as _;
+use zeroize::Zeroizing;
 
 /// Field coordinate and secret scalar size in bytes for NIST P-521 (521 bits = 66 bytes).
 pub const ES512_FIELD_SIZE: usize = 66;
 
-/// Computes `HMAC-SHA-512(key, slices)` (SHA-512 block size = 128 bytes).
-fn hmac_sha512(key: &[u8; 64], slices: &[&[u8]]) -> [u8; 64] {
-    let mut ipad = [0x36u8; 128];
-    let mut opad = [0x5cu8; 128];
-    for i in 0..64 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha512::new();
-    inner.update(ipad);
-    for s in slices {
-        inner.update(s);
-    }
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha512::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut res = [0u8; 64];
-    res.copy_from_slice(&out);
-    res
-}
-
-/// NIST SP 800-90A Rev. 1 / RFC 6979 `HMAC_DRBG` (HMAC-SHA-512) seeded from the P-521 private scalar
-/// and SHA-512 message digest for deterministic signing.
-struct HmacDrbgSha512 {
-    k: [u8; 64],
-    v: [u8; 64],
-    buf: [u8; 128],
-    pos: usize,
-}
-
-impl HmacDrbgSha512 {
-    fn new(key_bytes: [u8; ES512_FIELD_SIZE], message: &[u8]) -> Self {
-        let digest = Sha512::digest(message);
-        let mut msg_hash = [0u8; 64];
-        msg_hash.copy_from_slice(&digest);
-
-        let mut k = [0x00u8; 64];
-        let mut v = [0x01u8; 64];
-
-        // NIST SP 800-90A §10.1.2.2 / RFC 6979 §3.2(d)-(g): HMAC_DRBG_Update(key_bytes || msg_hash)
-        k = hmac_sha512(&k, &[&v, &[0x00], &key_bytes, &msg_hash]);
-        v = hmac_sha512(&k, &[&v]);
-        k = hmac_sha512(&k, &[&v, &[0x01], &key_bytes, &msg_hash]);
-        v = hmac_sha512(&k, &[&v]);
-
-        Self {
-            k,
-            v,
-            buf: [0u8; 128],
-            pos: 128,
-        }
-    }
-
-    fn refill(&mut self) {
-        // Generate 128 bytes (2 * SHA-512 output blocks) to cover a 66-byte P-521 scalar draw,
-        // then perform the SP 800-90A §10.1.2.5 / RFC 6979 §3.2(h.3) state update.
-        self.v = hmac_sha512(&self.k, &[&self.v]);
-        self.buf[..64].copy_from_slice(&self.v);
-        self.v = hmac_sha512(&self.k, &[&self.v]);
-        self.buf[64..128].copy_from_slice(&self.v);
-
-        self.k = hmac_sha512(&self.k, &[&self.v, &[0x00]]);
-        self.v = hmac_sha512(&self.k, &[&self.v]);
-        self.pos = 0;
-    }
-}
-
-impl RngCore for HmacDrbgSha512 {
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0u8; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        for b in dest.iter_mut() {
-            if self.pos >= self.buf.len() {
-                self.refill();
-            }
-            *b = self.buf[self.pos];
-            self.pos += 1;
-        }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-}
-
-impl CryptoRng for HmacDrbgSha512 {}
-
 /// NIST P-521 ECDSA signing key (`ES512`, COSE `alg: -36`).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Es512SecretKey {
     signing_key: p521::ecdsa::SigningKey,
 }
 
-impl fmt::Debug for Es512SecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Es512SecretKey").finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for Es512SecretKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.signing_key.to_bytes() == other.signing_key.to_bytes()
-    }
-}
-
-impl Eq for Es512SecretKey {}
-
 impl Es512SecretKey {
-    /// Generates a new random P-521 ECDSA signing key.
+    /// Generates a new random P-521 ECDSA signing key per FIPS 186-5 Appendix A.2.2
+    /// (Key Pair Generation by Testing Candidates: draw N = 521 random bits and test `1 <= c < n`).
     #[inline(never)]
     pub fn random(rng: &mut impl Rng) -> Self {
-        let signing_key = p521::ecdsa::SigningKey::random(rng);
-        Self { signing_key }
+        let mut candidate = Zeroizing::new([0u8; ES512_FIELD_SIZE]);
+        loop {
+            rng.fill_bytes(&mut *candidate);
+            candidate[0] &= 0x01;
+            if let Ok(signing_key) = p521::ecdsa::SigningKey::from_slice(&*candidate) {
+                return Self { signing_key };
+            }
+        }
     }
 
     /// Returns the 66-byte big-endian `(x, y)` affine coordinates of the public key.
     #[inline(never)]
     pub fn public_key_coordinates(&self) -> ([u8; ES512_FIELD_SIZE], [u8; ES512_FIELD_SIZE]) {
-        let verifying_key = p521::ecdsa::VerifyingKey::from(&self.signing_key);
-        let point = verifying_key.to_encoded_point(false);
+        let point = self.signing_key.verifying_key().to_sec1_point(false);
         let mut x = [0u8; ES512_FIELD_SIZE];
         let mut y = [0u8; ES512_FIELD_SIZE];
         x.copy_from_slice(point.x().unwrap());
@@ -165,14 +54,11 @@ impl Es512SecretKey {
         (x, y)
     }
 
-    /// Signs the message using deterministic ECDSA with SHA-512 and encodes as ASN.1 DER.
+    /// Signs the message using deterministic ECDSA with SHA-512 (FIPS 186-5 §6.3.1 / RFC 6979)
+    /// and encodes as ASN.1 DER.
     #[inline(never)]
     pub fn sign_der(&self, message: &[u8]) -> Vec<u8> {
-        let mut key_bytes = [0u8; ES512_FIELD_SIZE];
-        key_bytes.copy_from_slice(&self.signing_key.to_bytes());
-        let mut det_rng = HmacDrbgSha512::new(key_bytes, message);
-        let signature: p521::ecdsa::Signature =
-            self.signing_key.sign_with_rng(&mut det_rng, message);
+        let signature: p521::ecdsa::Signature = self.signing_key.sign(message);
         signature.to_der().to_bytes().into_vec()
     }
 
@@ -196,6 +82,14 @@ mod tests {
     use alloc::vec;
     use p521::ecdsa::signature::Verifier as _;
 
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        assert_eq!(hex.len() % 2, 0);
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
     #[test]
     fn test_es512_sign_and_verify() {
         let mut env = TestEnv::default();
@@ -211,9 +105,48 @@ mod tests {
         sec1.extend_from_slice(&y);
         let vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
 
-        let msg = b"CTAP2 ES512 test message";
+        let msg = b"CTAP2 ES512 test message with payload exceeding 66 bytes to cover SHA-512 path end-to-end";
         let der = sk.sign_der(msg);
+        assert_eq!(der, sk.sign_der(msg));
         let sig = p521::ecdsa::Signature::from_der(&der).unwrap();
         assert!(vk.verify(msg, &sig).is_ok());
+    }
+
+    /// Official RFC 6979 Appendix A.2.7 (ECDSA, 521 Bits, NIST P-521, SHA-512) Known-Answer Test.
+    #[test]
+    fn test_es512_rfc6979_appendix_a27_kat() {
+        let d = decode_hex(
+            "00FAD06DAA62BA3B25D2FB40133DA757205DE67F5BB0018FEE8C86E1B68C7E75\
+             CAA896EB32F1F47C70855836A6D16FCC1466F6D8FBEC67DB89EC0C08B0E996B83538",
+        );
+        let expected_ux = decode_hex(
+            "01894550D0785932E00EAA23B694F213F8C3121F86DC97A04E5A7167DB4E5BCD\
+             371123D46E45DB6B5D5370A7F20FB633155D38FFA16D2BD761DCAC474B9A2F5023A4",
+        );
+        let expected_uy = decode_hex(
+            "00493101C962CD4D2FDDF782285E64584139C2F91B47F87FF82354D6630F746A\
+             28A0DB25741B5B34A828008B22ACC23F924FAAFBD4D33F81EA66956DFEAA2BFDFCF5",
+        );
+        let expected_r_s = decode_hex(
+            "00C328FAFCBD79DD77850370C46325D987CB525569FB63C5D3BC53950E6D4C5F\
+             174E25A1EE9017B5D450606ADD152B534931D7D4E8455CC91F9B15BF05EC36E377FA\
+             00617CCE7CF5064806C467F678D3B4080D6F1CC50AF26CA209417308281B68AF\
+             282623EAA63E5B5C0723D8B8C37FF0777B1A20F8CCB1DCCC43997F1EE0E44DA4A67A",
+        );
+
+        let sk = Es512SecretKey::import(&d).unwrap();
+        let (ux, uy) = sk.public_key_coordinates();
+        assert_eq!(ux.as_slice(), expected_ux.as_slice());
+        assert_eq!(uy.as_slice(), expected_uy.as_slice());
+
+        let der = sk.sign_der(b"sample");
+        let sig = p521::ecdsa::Signature::from_der(&der).unwrap();
+        assert_eq!(sig.to_bytes().as_slice(), expected_r_s.as_slice());
+
+        let mut sec1 = vec![0x04];
+        sec1.extend_from_slice(&ux);
+        sec1.extend_from_slice(&uy);
+        let vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+        assert!(vk.verify(b"sample", &sig).is_ok());
     }
 }
