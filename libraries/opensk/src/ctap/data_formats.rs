@@ -376,7 +376,7 @@ pub struct MakeCredentialExtensions {
     pub third_party_payment: bool,
     pub mtc_debug: bool,
     pub preview_sign: Option<super::preview_sign::PreviewSign4Input>,
-    pub preview_sign_5: Option<super::preview_sign::PreviewSign5Input>,
+    pub preview_sign_7: Option<super::preview_sign::PreviewSign7Input>,
 }
 
 impl TryFrom<cbor::Value> for MakeCredentialExtensions {
@@ -392,7 +392,7 @@ impl TryFrom<cbor::Value> for MakeCredentialExtensions {
                 "previewSign" => preview_sign,
                 "largeBlobKey" => large_blob_key,
                 "minPinLength" => min_pin_length,
-                "previewSign5" => preview_sign_5,
+                "previewSign7" => preview_sign_7,
                 "hmac-secret-mc" => hmac_secret_mc,
                 "thirdPartyPayment" => third_party_payment,
             } = extract_map(cbor_value)?;
@@ -416,8 +416,8 @@ impl TryFrom<cbor::Value> for MakeCredentialExtensions {
         let preview_sign = preview_sign
             .map(|v| super::preview_sign::PreviewSign4Input::try_from_cbor(v, true))
             .transpose()?;
-        let preview_sign_5 = preview_sign_5
-            .map(|v| super::preview_sign::PreviewSign5Input::try_from_cbor(v, true))
+        let preview_sign_7 = preview_sign_7
+            .map(|v| super::preview_sign::PreviewSign7Input::try_from_cbor(v, true))
             .transpose()?;
         if let Some(large_blob_key) = large_blob_key
             && !large_blob_key
@@ -434,7 +434,7 @@ impl TryFrom<cbor::Value> for MakeCredentialExtensions {
             third_party_payment,
             mtc_debug,
             preview_sign,
-            preview_sign_5,
+            preview_sign_7,
         })
     }
 }
@@ -447,7 +447,7 @@ pub struct GetAssertionExtensions {
     pub large_blob_key: Option<bool>,
     pub third_party_payment: bool,
     pub preview_sign: Option<super::preview_sign::PreviewSign4Input>,
-    pub preview_sign_5: Option<super::preview_sign::PreviewSign5Input>,
+    pub preview_sign_7: Option<super::preview_sign::PreviewSign7Input>,
 }
 
 impl TryFrom<cbor::Value> for GetAssertionExtensions {
@@ -460,7 +460,7 @@ impl TryFrom<cbor::Value> for GetAssertionExtensions {
                 "hmac-secret" => hmac_secret,
                 "previewSign" => preview_sign,
                 "largeBlobKey" => large_blob_key,
-                "previewSign5" => preview_sign_5,
+                "previewSign7" => preview_sign_7,
                 "thirdPartyPayment" => third_party_payment,
             } = extract_map(cbor_value)?;
         }
@@ -474,8 +474,8 @@ impl TryFrom<cbor::Value> for GetAssertionExtensions {
         let preview_sign = preview_sign
             .map(|v| super::preview_sign::PreviewSign4Input::try_from_cbor(v, false))
             .transpose()?;
-        let preview_sign_5 = preview_sign_5
-            .map(|v| super::preview_sign::PreviewSign5Input::try_from_cbor(v, false))
+        let preview_sign_7 = preview_sign_7
+            .map(|v| super::preview_sign::PreviewSign7Input::try_from_cbor(v, false))
             .transpose()?;
         if let Some(large_blob_key) = large_blob_key
             && !large_blob_key
@@ -488,7 +488,7 @@ impl TryFrom<cbor::Value> for GetAssertionExtensions {
             large_blob_key,
             third_party_payment,
             preview_sign,
-            preview_sign_5,
+            preview_sign_7,
         })
     }
 }
@@ -2466,7 +2466,7 @@ mod test {
             third_party_payment: false,
             mtc_debug: true,
             preview_sign: None,
-            preview_sign_5: None,
+            preview_sign_7: None,
         };
         assert_eq!(extensions, Ok(expected_extensions));
     }
@@ -2541,7 +2541,7 @@ mod test {
             large_blob_key: Some(true),
             third_party_payment: false,
             preview_sign: None,
-            preview_sign_5: None,
+            preview_sign_7: None,
         };
         assert_eq!(extensions, Ok(expected_extensions));
     }
@@ -2572,7 +2572,7 @@ mod test {
             large_blob_key: Some(true),
             third_party_payment: false,
             preview_sign: None,
-            preview_sign_5: None,
+            preview_sign_7: None,
         };
         assert_eq!(extensions, Ok(expected_extensions));
         // TODO more tests, check default

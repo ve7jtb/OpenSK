@@ -17,10 +17,14 @@
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use p521::ecdsa::signature::Signer as _;
+use p521::ecdsa::signature::hazmat::PrehashSigner as _;
 use zeroize::Zeroizing;
 
 /// Field coordinate and secret scalar size in bytes for NIST P-521 (521 bits = 66 bytes).
 pub const ES512_FIELD_SIZE: usize = 66;
+
+/// SHA-512 digest size in bytes used by `ES512` / `ESP512` / `ESP512-split` / `ESP512-split-ARKG`.
+pub const ES512_HASH_SIZE: usize = 64;
 
 /// NIST P-521 ECDSA signing key (`ES512`, COSE `alg: -36`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +64,14 @@ impl Es512SecretKey {
     pub fn sign_der(&self, message: &[u8]) -> Vec<u8> {
         let signature: p521::ecdsa::Signature = self.signing_key.sign(message);
         signature.to_der().to_bytes().into_vec()
+    }
+
+    /// Signs a pre-hashed 64-byte SHA-512 digest (`ESP512-split` / `ESP512-split-ARKG`)
+    /// using deterministic ECDSA (FIPS 186-5 §6.3.1 / RFC 6979) and encodes as ASN.1 DER.
+    #[inline(never)]
+    pub fn sign_prehash_der(&self, prehash: &[u8; ES512_HASH_SIZE]) -> Option<Vec<u8>> {
+        let signature: p521::ecdsa::Signature = self.signing_key.sign_prehash(prehash).ok()?;
+        Some(signature.to_der().to_bytes().into_vec())
     }
 
     /// Exports the 66-byte big-endian secret scalar.

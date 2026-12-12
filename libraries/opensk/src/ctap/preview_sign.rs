@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! WebAuthn `previewSign5` Signing Extension (`Version 5-SNAPSHOT-2026-10-06T12:44`).
+//! WebAuthn `previewSign7` Signing Extension (`Version 7-SNAPSHOT-2026-12-09T13:12`) and `previewSign` (`Version 4`).
 
 use crate::api::crypto::ec_signing::{EcPublicKey as _, EcSecretKey as _, EcSignature as _};
+#[cfg(feature = "es384")]
+use crate::api::crypto::es384::{ES384_FIELD_SIZE, Es384SecretKey};
+#[cfg(feature = "es512")]
+use crate::api::crypto::es512::{ES512_FIELD_SIZE, ES512_HASH_SIZE, Es512SecretKey};
 use crate::api::crypto::hkdf256::Hkdf256 as _;
 use crate::api::crypto::hmac256::Hmac256 as _;
 use crate::api::crypto::sha256::Sha256 as _;
@@ -26,10 +30,16 @@ use crate::api::private_key::PrivateKey;
 use crate::api::rng::Rng as _;
 use crate::ctap::arkg::{
     self, ArkgSeed, COSE_ALG_ES256, COSE_ALG_ESP256, COSE_ALG_ESP256_SPLIT_ARKG,
+    COSE_ALG_ESP384_SPLIT_ARKG, COSE_ALG_ESP512_SPLIT_ARKG,
 };
+#[cfg(feature = "es384")]
+use crate::ctap::arkg::{ArkgP384Seed, COSE_ALG_ES384, COSE_ALG_ESP384};
+#[cfg(feature = "es512")]
+use crate::ctap::arkg::{ArkgP521Seed, COSE_ALG_ES512, COSE_ALG_ESP512};
 use crate::ctap::data_formats::{
-    PackedAttestationStatement, extract_array, extract_bool, extract_byte_string, extract_integer,
-    extract_map, extract_unsigned,
+    PackedAttestationStatement, PublicKeyCredentialParameter, PublicKeyCredentialType,
+    extract_array, extract_bool, extract_byte_string, extract_integer, extract_map,
+    extract_unsigned,
 };
 use crate::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use crate::ctap::{
@@ -47,25 +57,56 @@ use zeroize::Zeroize;
 /// Extension identifier for `previewSign` (v4, YubiKey 5.8).
 pub const PREVIEW_SIGN_4_EXT_ID: &str = "previewSign";
 
-/// Extension identifier for `previewSign5` (v5).
-pub const PREVIEW_SIGN_5_EXT_ID: &str = "previewSign5";
+/// Extension identifier for `previewSign7` (v7).
+pub const PREVIEW_SIGN_7_EXT_ID: &str = "previewSign7";
 
-/// COSE algorithm identifier for `ESP256-split` (`draft-ietf-cose-split-signing-algs`).
+/// COSE algorithm identifier for `ESP256-split` (`draft-ietf-cose-split-signing-algs-02` § 6.1).
 pub const COSE_ALG_ESP256_SPLIT: i64 = -300;
+
+/// COSE algorithm identifier for `ESP384-split` (`draft-ietf-cose-split-signing-algs-02` § 6.1).
+pub const COSE_ALG_ESP384_SPLIT: i64 = -301;
+
+/// COSE algorithm identifier for `ESP512-split` (`draft-ietf-cose-split-signing-algs-02` § 6.1).
+pub const COSE_ALG_ESP512_SPLIT: i64 = -302;
 
 /// Prototype placeholder COSE algorithm identifier for `ESP256-split`.
 pub const COSE_ALG_ESP256_SPLIT_PLACEHOLDER: i64 = -70009;
 
-/// Supported `previewSign5` signing algorithms in order of preference.
+/// Supported `previewSign` / `previewSign7` signing algorithms in order of preference.
 pub const SUPPORTED_PREVIEW_SIGN_ALGS: &[i64] = &[
     COSE_ALG_ESP256,
     COSE_ALG_ES256,
     COSE_ALG_ESP256_SPLIT,
     COSE_ALG_ESP256_SPLIT_PLACEHOLDER,
     COSE_ALG_ESP256_SPLIT_ARKG,
+    #[cfg(feature = "es384")]
+    COSE_ALG_ESP384,
+    #[cfg(feature = "es384")]
+    COSE_ALG_ES384,
+    #[cfg(feature = "es384")]
+    COSE_ALG_ESP384_SPLIT,
+    #[cfg(feature = "es384")]
+    COSE_ALG_ESP384_SPLIT_ARKG,
+    #[cfg(feature = "es512")]
+    COSE_ALG_ESP512,
+    #[cfg(feature = "es512")]
+    COSE_ALG_ES512,
+    #[cfg(feature = "es512")]
+    COSE_ALG_ESP512_SPLIT,
+    #[cfg(feature = "es512")]
+    COSE_ALG_ESP512_SPLIT_ARKG,
 ];
 
-// CBOR integer keys for `previewSign5` authenticator inputs and outputs.
+/// Returns `true` if `alg` is an ARKG-derived signing algorithm requiring `COSE_Sign_Args` (`kh`, `ctx`).
+#[inline]
+pub fn is_arkg_alg(alg: i64) -> bool {
+    matches!(
+        alg,
+        COSE_ALG_ESP256_SPLIT_ARKG | COSE_ALG_ESP384_SPLIT_ARKG | COSE_ALG_ESP512_SPLIT_ARKG
+    )
+}
+
+// CBOR integer keys for `previewSign` (v4) and `previewSign7` (v7) authenticator inputs and outputs.
 const KEY_ERR: i64 = -1;
 const KEY_KH: i64 = 2;
 const KEY_ALG: i64 = 3;
@@ -75,6 +116,7 @@ const KEY_SIG: i64 = 6;
 const KEY_ARGS: i64 = 7;
 const KEY_ATT_OBJ: i64 = 7;
 const KEY_SUPPORT: i64 = 8;
+const KEY_PRIORITIZE_OVER_PARENT: i64 = 9;
 
 // `previewSignError` error codes.
 pub const ERR_UNSUPPORTED_ASSERTION_OPERATION: i64 = 1;
@@ -185,20 +227,21 @@ impl PreviewSign4Input {
     }
 }
 
-/// Parsed and validated `extensions["previewSign5"]` input map.
+/// Parsed and validated `extensions["previewSign7"]` input map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "fuzz", derive(arbitrary::Arbitrary))]
-pub struct PreviewSign5Input {
+pub struct PreviewSign7Input {
     pub kh: Option<Vec<u8>>,
     pub alg: Option<Vec<i64>>,
     pub flags: Option<u8>,
     pub tbs: Option<Vec<u8>>,
     pub args: Option<Vec<u8>>,
     pub support: bool,
+    pub prioritize_over_parent: bool,
 }
 
-impl PreviewSign5Input {
-    /// Parses and validates `extensions["previewSign5"]` according to the CDDL and processing steps.
+impl PreviewSign7Input {
+    /// Parses and validates `extensions["previewSign7"]` according to the v7 CDDL and processing steps.
     pub fn try_from_cbor(cbor_value: cbor::Value, is_make_credential: bool) -> CtapResult<Self> {
         let map = extract_map(cbor_value)?;
         if map.is_empty() {
@@ -211,6 +254,7 @@ impl PreviewSign5Input {
         let mut tbs: Option<Vec<u8>> = None;
         let mut args: Option<Vec<u8>> = None;
         let mut support = false;
+        let mut prioritize_over_parent: Option<bool> = None;
 
         for (k, v) in map {
             let key_int =
@@ -261,13 +305,18 @@ impl PreviewSign5Input {
                     }
                     support = true;
                 }
+                KEY_PRIORITIZE_OVER_PARENT => {
+                    let b = extract_bool(v)
+                        .map_err(|_| Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)?;
+                    prioritize_over_parent = Some(b);
+                }
                 _ => return Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE),
             }
         }
 
         // Validate input field combinations per § 10.2.1:
-        // - extInput[flags] is present and extInput[alg] is not present -> CBOR_UNEXPECTED_TYPE
-        if flags.is_some() && alg.is_none() {
+        // - extInput[flags] or extInput[prioritize-over-parent] is present and extInput[alg] is not present -> CBOR_UNEXPECTED_TYPE
+        if (flags.is_some() || prioritize_over_parent.is_some()) && alg.is_none() {
             return Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE);
         }
         // - At least one of kh, tbs, args is present and at least one of kh or tbs is not present -> CBOR_UNEXPECTED_TYPE
@@ -294,38 +343,71 @@ impl PreviewSign5Input {
             tbs,
             args,
             support,
+            prioritize_over_parent: prioritize_over_parent.unwrap_or(false),
         })
+    }
+
+    /// Returns whether this `previewSign7` input produces a non-empty signed `authData.extensions["previewSign7"]` map.
+    ///
+    /// Standalone `{ 8: true }` (`support: true` without `alg` or `kh`/`tbs`) emits only an unsigned
+    /// `unsignedExtensionOutputs["previewSign7"]` entry and omits `authData.extensions["previewSign7"]`.
+    pub fn has_signed_output(&self) -> bool {
+        self.alg.is_some() || self.kh.is_some()
     }
 }
 
-/// Output of `previewSign5` processing to be included in `authData.extensions` and `unsignedExtensionOutputs`.
-pub struct PreviewSign5ProcessedOutput {
-    /// Value for `authData.extensions["previewSign5"]`.
-    pub signed_output: cbor::Value,
-    /// Optional value for `unsignedExtensionOutputs["previewSign5"]` (map `{ 7: att_obj_bytes }`).
+/// Output of `previewSign` / `previewSign7` processing to be included in `authData.extensions` and `unsignedExtensionOutputs`.
+pub struct PreviewSignProcessedOutput {
+    /// Optional value for `authData.extensions[ext_id]` (omitted when `|extOutput|` is empty, e.g. standalone `{ 8: true }`).
+    pub signed_output: Option<cbor::Value>,
+    /// Optional value for `unsignedExtensionOutputs[ext_id]` (map `{ ?7: att_obj_bytes, ?8: support_val }`).
     pub unsigned_output: Option<cbor::Value>,
 }
 
-/// Builds the `previewSignSupport` CBOR array (`[parent-algorithms, algorithms]`).
+/// Builds the v7 `previewSignSupport` CBOR array (`[available, ?unavailable]`).
+///
+/// Because all `SUPPORTED_PREVIEW_SIGN_ALGS` are supported with every parent credential algorithm,
+/// `unavailable` is empty and omitted per v7 CDDL (`? unavailable: [+ COSEAlgorithmIdentifier]`).
 pub fn build_support_value() -> cbor::Value {
-    let parent_algs: Vec<cbor::Value> = SUPPORTED_CRED_PARAMS
-        .iter()
-        .map(|p| cbor::Value::from(p.alg as i64))
-        .collect();
-    let child_algs: Vec<cbor::Value> = SUPPORTED_PREVIEW_SIGN_ALGS
+    let available_algs: Vec<cbor::Value> = SUPPORTED_PREVIEW_SIGN_ALGS
         .iter()
         .map(|&a| cbor::Value::from(a))
         .collect();
-    cbor_array![
-        cbor::Value::array(parent_algs),
-        cbor::Value::array(child_algs),
-    ]
+    cbor_array![cbor::Value::array(available_algs)]
 }
 
-/// Derives the 32-byte per-credential secret and 32-byte MAC key for `previewSign5` from the parent credential's private key.
+/// Pre-selects the parent credential algorithm in `authenticatorMakeCredential` when
+/// `extensions["previewSign7"]` specifies `prioritize-over-parent: true`.
+pub fn select_parent_cred_param<'a>(
+    cred_params: &'a [PublicKeyCredentialParameter],
+    ps7_input: Option<&PreviewSign7Input>,
+) -> Option<&'a PublicKeyCredentialParameter> {
+    if let Some(ps7) = ps7_input
+        && ps7.prioritize_over_parent
+        && let Some(ref sign_algs) = ps7.alg
+    {
+        for &candidate_sign_alg in sign_algs {
+            if SUPPORTED_PREVIEW_SIGN_ALGS.contains(&candidate_sign_alg) {
+                for cred_param in cred_params {
+                    if cred_param.cred_type == PublicKeyCredentialType::PublicKey
+                        && SUPPORTED_CRED_PARAMS.contains(cred_param)
+                    {
+                        return Some(cred_param);
+                    }
+                }
+            }
+        }
+    }
+    cred_params.iter().find(|p| {
+        p.cred_type == PublicKeyCredentialType::PublicKey && SUPPORTED_CRED_PARAMS.contains(p)
+    })
+}
+
+/// Derives the 32-byte per-credential secret and 32-byte MAC key for `previewSign` / `previewSign7` from the parent credential's private key.
 fn derive_credential_secrets<E: Env>(
     env: &mut E,
     parent_private_key: &PrivateKey<E>,
+    ext_id: &str,
 ) -> CtapResult<([u8; HASH_SIZE], [u8; HASH_SIZE])> {
     let key_bytes = parent_private_key.export();
     let salt = Sha::<E>::digest(&key_bytes);
@@ -333,15 +415,16 @@ fn derive_credential_secrets<E: Env>(
         .key_store()
         .cred_random(false)
         .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+    let mut cred_info = Vec::with_capacity(ext_id.len() + 11);
+    cred_info.extend_from_slice(ext_id.as_bytes());
+    cred_info.extend_from_slice(b"-credSecret");
     let mut cred_secret = [0u8; HASH_SIZE];
-    Hkdf::<E>::hkdf_256(
-        &*base_key,
-        &salt,
-        b"previewSign5-credSecret",
-        &mut cred_secret,
-    );
+    Hkdf::<E>::hkdf_256(&*base_key, &salt, &cred_info, &mut cred_secret);
+    let mut mac_info = Vec::with_capacity(ext_id.len() + 7);
+    mac_info.extend_from_slice(ext_id.as_bytes());
+    mac_info.extend_from_slice(b"-macKey");
     let mut mac_key = [0u8; HASH_SIZE];
-    Hkdf::<E>::hkdf_empty_salt_256(&cred_secret, b"previewSign5-macKey", &mut mac_key);
+    Hkdf::<E>::hkdf_empty_salt_256(&cred_secret, &mac_info, &mut mac_key);
     Ok((cred_secret, mac_key))
 }
 
@@ -431,7 +514,7 @@ fn derive_p256_signing_key<E: Env>(
 ) -> Option<EcdsaSk<E>> {
     let mut ikm = [0u8; HASH_SIZE];
     Hkdf::<E>::hkdf_256(cred_secret, aux_ikm, kh_params, &mut ikm);
-    let mut scalar = arkg::hash_to_field::<Sha<E>>(&ikm, b"previewSign5-ECDSA-P256");
+    let mut scalar = arkg::hash_to_field::<Sha<E>>(&ikm, b"previewSign7-ECDSA-P256");
     ikm.zeroize();
     let sk = EcdsaSk::<E>::import(&scalar);
     scalar.zeroize();
@@ -445,11 +528,11 @@ fn derive_arkg_seed<E: Env>(
     kh_params: &[u8],
 ) -> Option<ArkgSeed> {
     let mut info_bl = Vec::with_capacity(24 + kh_params.len());
-    info_bl.extend_from_slice(b"previewSign5-arkg-bl:");
+    info_bl.extend_from_slice(b"previewSign7-arkg-bl:");
     info_bl.extend_from_slice(kh_params);
 
     let mut info_kem = Vec::with_capacity(25 + kh_params.len());
-    info_kem.extend_from_slice(b"previewSign5-arkg-kem:");
+    info_kem.extend_from_slice(b"previewSign7-arkg-kem:");
     info_kem.extend_from_slice(kh_params);
 
     let mut ikm_bl = [0u8; HASH_SIZE];
@@ -463,6 +546,134 @@ fn derive_arkg_seed<E: Env>(
     seed
 }
 
+/// Derives an ECDSA P-384 signing key from `(cred_secret, aux_ikm, kh_params)`.
+#[cfg(feature = "es384")]
+fn derive_p384_signing_key(
+    cred_secret: &[u8; HASH_SIZE],
+    aux_ikm: &[u8; 32],
+    kh_params: &[u8],
+) -> Option<Es384SecretKey> {
+    use hkdf::Hkdf as RustCryptoHkdf;
+    use sha2::Sha384;
+
+    let hk = RustCryptoHkdf::<Sha384>::new(Some(aux_ikm), cred_secret);
+    let mut ikm = [0u8; ES384_FIELD_SIZE];
+    hk.expand(kh_params, &mut ikm).ok()?;
+    let mut scalar = arkg::hash_to_field_p384(&ikm, b"previewSign7-ECDSA-P384");
+    ikm.zeroize();
+    let sk = Es384SecretKey::import(&scalar);
+    scalar.zeroize();
+    sk
+}
+
+/// Derives an `ARKG-P384` seed from `(cred_secret, aux_ikm, kh_params)`.
+#[cfg(feature = "es384")]
+fn derive_arkg_p384_seed(
+    cred_secret: &[u8; HASH_SIZE],
+    aux_ikm: &[u8; 32],
+    kh_params: &[u8],
+) -> Option<ArkgP384Seed> {
+    use hkdf::Hkdf as RustCryptoHkdf;
+    use sha2::Sha384;
+
+    let hk = RustCryptoHkdf::<Sha384>::new(Some(aux_ikm), cred_secret);
+
+    let mut info_bl = Vec::with_capacity(29 + kh_params.len());
+    info_bl.extend_from_slice(b"previewSign7-arkg-p384-bl:");
+    info_bl.extend_from_slice(kh_params);
+
+    let mut info_kem = Vec::with_capacity(30 + kh_params.len());
+    info_kem.extend_from_slice(b"previewSign7-arkg-p384-kem:");
+    info_kem.extend_from_slice(kh_params);
+
+    let mut ikm_bl = [0u8; ES384_FIELD_SIZE];
+    let mut ikm_kem = [0u8; ES384_FIELD_SIZE];
+    hk.expand(&info_bl, &mut ikm_bl).ok()?;
+    if hk.expand(&info_kem, &mut ikm_kem).is_err() {
+        ikm_bl.zeroize();
+        return None;
+    }
+
+    let seed = ArkgP384Seed::derive(&ikm_bl, &ikm_kem);
+    ikm_bl.zeroize();
+    ikm_kem.zeroize();
+    seed
+}
+
+/// Derives an ECDSA P-521 signing key from `(cred_secret, aux_ikm, kh_params)`.
+#[cfg(feature = "es512")]
+fn derive_p521_signing_key(
+    cred_secret: &[u8; HASH_SIZE],
+    aux_ikm: &[u8; 32],
+    kh_params: &[u8],
+) -> Option<Es512SecretKey> {
+    use hkdf::Hkdf as RustCryptoHkdf;
+    use sha2::Sha512;
+
+    let hk = RustCryptoHkdf::<Sha512>::new(Some(aux_ikm), cred_secret);
+    let mut ikm = [0u8; ES512_HASH_SIZE];
+    hk.expand(kh_params, &mut ikm).ok()?;
+    let mut scalar = arkg::hash_to_field_p521(&ikm, b"previewSign7-ECDSA-P521");
+    ikm.zeroize();
+    let sk = Es512SecretKey::import(&scalar);
+    scalar.zeroize();
+    sk
+}
+
+/// Derives an `ARKG-P521` seed from `(cred_secret, aux_ikm, kh_params)`.
+#[cfg(feature = "es512")]
+fn derive_arkg_p521_seed(
+    cred_secret: &[u8; HASH_SIZE],
+    aux_ikm: &[u8; 32],
+    kh_params: &[u8],
+) -> Option<ArkgP521Seed> {
+    use hkdf::Hkdf as RustCryptoHkdf;
+    use sha2::Sha512;
+
+    let hk = RustCryptoHkdf::<Sha512>::new(Some(aux_ikm), cred_secret);
+
+    let mut info_bl = Vec::with_capacity(29 + kh_params.len());
+    info_bl.extend_from_slice(b"previewSign7-arkg-p521-bl:");
+    info_bl.extend_from_slice(kh_params);
+
+    let mut info_kem = Vec::with_capacity(30 + kh_params.len());
+    info_kem.extend_from_slice(b"previewSign7-arkg-p521-kem:");
+    info_kem.extend_from_slice(kh_params);
+
+    let mut ikm_bl = [0u8; ES512_FIELD_SIZE];
+    let mut ikm_kem = [0u8; ES512_FIELD_SIZE];
+    hk.expand(&info_bl, &mut ikm_bl).ok()?;
+    if hk.expand(&info_kem, &mut ikm_kem).is_err() {
+        ikm_bl.zeroize();
+        return None;
+    }
+
+    let seed = ArkgP521Seed::derive(&ikm_bl, &ikm_kem);
+    ikm_bl.zeroize();
+    ikm_kem.zeroize();
+    seed
+}
+
+enum V4SelfAttestationKey<E: Env> {
+    P256(EcdsaSk<E>, i64),
+    #[cfg(feature = "es384")]
+    P384(Es384SecretKey, i64),
+    #[cfg(feature = "es512")]
+    P521(Es512SecretKey, i64),
+}
+
+impl<E: Env> V4SelfAttestationKey<E> {
+    fn sign(&self, sig_data: &[u8]) -> (i64, Vec<u8>) {
+        match self {
+            Self::P256(sk, alg) => (*alg, sk.sign(sig_data).to_der()),
+            #[cfg(feature = "es384")]
+            Self::P384(sk, alg) => (*alg, sk.sign_der(sig_data)),
+            #[cfg(feature = "es512")]
+            Self::P521(sk, alg) => (*alg, sk.sign_der(sig_data)),
+        }
+    }
+}
+
 /// Generates the inner `att-obj` CBOR bytes (`{ 1: fmt, 2: authData, 3: attStmt }`) for a generated signing key.
 #[allow(clippy::too_many_arguments)]
 fn build_signing_key_att_obj<E: Env>(
@@ -473,7 +684,7 @@ fn build_signing_key_att_obj<E: Env>(
     public_cose_key_cbor: cbor::Value,
     sign_flags: u8,
     client_data_hash: &[u8],
-    self_attestation_key: Option<(&EcdsaSk<E>, i64)>,
+    self_attestation_key: Option<&V4SelfAttestationKey<E>>,
     selected_format: Option<SelectedAttestationFormat>,
     ep_att: bool,
     ext_id: &str,
@@ -641,17 +852,20 @@ fn build_signing_key_att_obj<E: Env>(
                     },
                 )
             }
-            (_, _, Some((child_sk, cose_key_alg))) => (
-                String::from("packed"),
-                PackedAttestationStatement {
-                    alg: cose_key_alg,
-                    sig: child_sk.sign(&sig_data).to_der(),
-                    x5c: None,
-                    ecdaa_key_id: None,
-                    pub_key: None,
-                    mtc_cert: None,
-                },
-            ),
+            (_, _, Some(self_att)) => {
+                let (cose_key_alg, sig) = self_att.sign(&sig_data);
+                (
+                    String::from("packed"),
+                    PackedAttestationStatement {
+                        alg: cose_key_alg,
+                        sig,
+                        x5c: None,
+                        ecdaa_key_id: None,
+                        pub_key: None,
+                        mtc_cert: None,
+                    },
+                )
+            }
             (_, _, None) => (
                 String::from("none"),
                 PackedAttestationStatement {
@@ -676,19 +890,20 @@ fn build_signing_key_att_obj<E: Env>(
     Ok(att_obj_bytes)
 }
 
-/// Processes `previewSign5` extension input for `authenticatorMakeCredential` or `authenticatorGetAssertion`.
+/// Processes `previewSign7` (v7) extension input for `authenticatorMakeCredential` or `authenticatorGetAssertion`.
 #[allow(clippy::too_many_arguments)]
-pub fn process_preview_sign_5<E: Env>(
+pub fn process_preview_sign_7<E: Env>(
     env: &mut E,
-    input: &PreviewSign5Input,
+    input: &PreviewSign7Input,
     rp_id_hash: &[u8; 32],
     outer_flags: u8,
     client_data_hash: &[u8],
     parent_private_key: &PrivateKey<E>,
     selected_format: Option<SelectedAttestationFormat>,
     ep_att: bool,
-) -> CtapResult<PreviewSign5ProcessedOutput> {
-    let (mut cred_secret, mut mac_key) = derive_credential_secrets(env, parent_private_key)?;
+) -> CtapResult<PreviewSignProcessedOutput> {
+    let (mut cred_secret, mut mac_key) =
+        derive_credential_secrets(env, parent_private_key, PREVIEW_SIGN_7_EXT_ID)?;
 
     // 1. Key Generation (`alg` is present)
     if let Some(ref candidate_algs) = input.alg {
@@ -700,13 +915,13 @@ pub fn process_preview_sign_5<E: Env>(
         let Some(chosen_alg) = chosen_alg else {
             cred_secret.zeroize();
             mac_key.zeroize();
-            let support_val = build_support_value();
-            return Ok(PreviewSign5ProcessedOutput {
-                signed_output: cbor_map! {
+            return Ok(PreviewSignProcessedOutput {
+                signed_output: Some(cbor_map! {
                     KEY_ERR => ERR_UNSUPPORTED_ALGORITHM,
-                    KEY_SUPPORT => support_val,
-                },
-                unsigned_output: None,
+                }),
+                unsigned_output: Some(cbor_map! {
+                    KEY_SUPPORT => build_support_value(),
+                }),
             });
         };
 
@@ -718,42 +933,90 @@ pub fn process_preview_sign_5<E: Env>(
             sign_flags,
             &aux_ikm,
             rp_id_hash,
-            PREVIEW_SIGN_5_EXT_ID,
+            PREVIEW_SIGN_7_EXT_ID,
         )?;
 
-        let (public_cose_key_cbor, child_signing_key) = if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG
-        {
-            let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
-                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-            (seed.to_cose_key_cbor(), None)
-        } else {
-            let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
-                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-            let pk = sk.public_key();
-            let mut x = [0u8; EC_FIELD_SIZE];
-            let mut y = [0u8; EC_FIELD_SIZE];
-            pk.to_coordinates(&mut x, &mut y);
-            // Per § 10.2.1: for split algorithms (`-300`, `-70009`), the `alg` (3) attribute of
-            // `publicKey` identifies the corresponding verification procedure (`-9` `ESP256`).
-            let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
-                COSE_ALG_ES256
-            } else {
-                COSE_ALG_ESP256
-            };
-            let cose_key = cbor_map! {
-                1 => 2,
-                3 => cose_key_alg,
-                -1 => 1,
-                -2 => x.to_vec(),
-                -3 => y.to_vec(),
-            };
-            (cose_key, Some((sk, cose_key_alg)))
+        let public_cose_key_cbor = match chosen_alg {
+            COSE_ALG_ESP256_SPLIT_ARKG => {
+                let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                seed.to_cose_key_cbor()
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384_SPLIT_ARKG => {
+                let seed = derive_arkg_p384_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                seed.to_cose_key_cbor()
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512_SPLIT_ARKG => {
+                let seed = derive_arkg_p521_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                seed.to_cose_key_cbor()
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384 | COSE_ALG_ES384 | COSE_ALG_ESP384_SPLIT => {
+                let sk = derive_p384_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let (x, y) = sk.public_key_coordinates();
+                let cose_key_alg = if chosen_alg == COSE_ALG_ES384 {
+                    COSE_ALG_ES384
+                } else {
+                    COSE_ALG_ESP384
+                };
+                cbor_map! {
+                    1 => 2,
+                    3 => cose_key_alg,
+                    -1 => 2,
+                    -2 => x.to_vec(),
+                    -3 => y.to_vec(),
+                }
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512 | COSE_ALG_ES512 | COSE_ALG_ESP512_SPLIT => {
+                let sk = derive_p521_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let (x, y) = sk.public_key_coordinates();
+                let cose_key_alg = if chosen_alg == COSE_ALG_ES512 {
+                    COSE_ALG_ES512
+                } else {
+                    COSE_ALG_ESP512
+                };
+                cbor_map! {
+                    1 => 2,
+                    3 => cose_key_alg,
+                    -1 => 3,
+                    -2 => x.to_vec(),
+                    -3 => y.to_vec(),
+                }
+            }
+            _ => {
+                let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let pk = sk.public_key();
+                let mut x = [0u8; EC_FIELD_SIZE];
+                let mut y = [0u8; EC_FIELD_SIZE];
+                pk.to_coordinates(&mut x, &mut y);
+                let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
+                    COSE_ALG_ES256
+                } else {
+                    COSE_ALG_ESP256
+                };
+                cbor_map! {
+                    1 => 2,
+                    3 => cose_key_alg,
+                    -1 => 1,
+                    -2 => x.to_vec(),
+                    -3 => y.to_vec(),
+                }
+            }
         };
 
         cred_secret.zeroize();
         mac_key.zeroize();
 
-        let self_att_key = child_signing_key.as_ref().map(|(sk, alg)| (sk, *alg));
+        // Version 6+ / Version 7: Self-attestation is forbidden for generated signing keys;
+        // passing `None` for `self_attestation_key` ensures unprovisioned authenticators fall back to `fmt: "none"`.
         let att_obj_bytes = build_signing_key_att_obj(
             env,
             rp_id_hash,
@@ -762,25 +1025,21 @@ pub fn process_preview_sign_5<E: Env>(
             public_cose_key_cbor,
             sign_flags,
             client_data_hash,
-            self_att_key,
+            None,
             selected_format,
             ep_att,
-            PREVIEW_SIGN_5_EXT_ID,
+            PREVIEW_SIGN_7_EXT_ID,
         )?;
 
-        let support_opt = if input.support {
-            Some(build_support_value())
-        } else {
-            None
-        };
-        let signed_output = cbor_map_options! {
+        let support_opt = input.support.then(build_support_value);
+        let signed_output = Some(cbor_map! {
             KEY_ALG => chosen_alg,
-            KEY_SUPPORT => support_opt,
-        };
-        let unsigned_output = Some(cbor_map! {
-            KEY_ATT_OBJ => att_obj_bytes,
         });
-        return Ok(PreviewSign5ProcessedOutput {
+        let unsigned_output = Some(cbor_map_options! {
+            KEY_ATT_OBJ => att_obj_bytes,
+            KEY_SUPPORT => support_opt,
+        });
+        return Ok(PreviewSignProcessedOutput {
             signed_output,
             unsigned_output,
         });
@@ -788,22 +1047,15 @@ pub fn process_preview_sign_5<E: Env>(
 
     // 2. Signing (`kh` and `tbs` are present)
     if let (Some(kh), Some(tbs)) = (&input.kh, &input.tbs) {
-        let support_opt = if input.support {
-            Some(build_support_value())
-        } else {
-            None
-        };
-
         let Some((chosen_alg, sign_flags, aux_ikm, kh_params)) =
-            decode_key_handle::<E>(&mac_key, kh, rp_id_hash, PREVIEW_SIGN_5_EXT_ID)
+            decode_key_handle::<E>(&mac_key, kh, rp_id_hash, PREVIEW_SIGN_7_EXT_ID)
         else {
             cred_secret.zeroize();
             mac_key.zeroize();
-            return Ok(PreviewSign5ProcessedOutput {
-                signed_output: cbor_map_options! {
+            return Ok(PreviewSignProcessedOutput {
+                signed_output: Some(cbor_map! {
                     KEY_ERR => ERR_INVALID_KEY_HANDLE,
-                    KEY_SUPPORT => support_opt,
-                },
+                }),
                 unsigned_output: None,
             });
         };
@@ -814,22 +1066,20 @@ pub fn process_preview_sign_5<E: Env>(
             let Ok(args_cbor) = cbor_read(args_bytes) else {
                 cred_secret.zeroize();
                 mac_key.zeroize();
-                return Ok(PreviewSign5ProcessedOutput {
-                    signed_output: cbor_map_options! {
+                return Ok(PreviewSignProcessedOutput {
+                    signed_output: Some(cbor_map! {
                         KEY_ERR => ERR_COSE_SIGN_ARGS_INVALID,
-                        KEY_SUPPORT => support_opt,
-                    },
+                    }),
                     unsigned_output: None,
                 });
             };
             let Ok(args_map) = extract_map(args_cbor) else {
                 cred_secret.zeroize();
                 mac_key.zeroize();
-                return Ok(PreviewSign5ProcessedOutput {
-                    signed_output: cbor_map_options! {
+                return Ok(PreviewSignProcessedOutput {
+                    signed_output: Some(cbor_map! {
                         KEY_ERR => ERR_COSE_SIGN_ARGS_INVALID,
-                        KEY_SUPPORT => support_opt,
-                    },
+                    }),
                     unsigned_output: None,
                 });
             };
@@ -853,14 +1103,14 @@ pub fn process_preview_sign_5<E: Env>(
                             has_invalid_type = true;
                         }
                     }
-                    -1 if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG => {
+                    -1 if is_arkg_alg(chosen_alg) => {
                         if let Ok(b) = extract_byte_string(v) {
                             kh_arkg = Some(b);
                         } else {
                             has_invalid_type = true;
                         }
                     }
-                    -2 if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG => {
+                    -2 if is_arkg_alg(chosen_alg) => {
                         if let Ok(b) = extract_byte_string(v) {
                             ctx_arkg = Some(b);
                         } else {
@@ -877,11 +1127,10 @@ pub fn process_preview_sign_5<E: Env>(
             if has_invalid_type {
                 cred_secret.zeroize();
                 mac_key.zeroize();
-                return Ok(PreviewSign5ProcessedOutput {
-                    signed_output: cbor_map_options! {
+                return Ok(PreviewSignProcessedOutput {
+                    signed_output: Some(cbor_map! {
                         KEY_ERR => ERR_COSE_SIGN_ARGS_INVALID,
-                        KEY_SUPPORT => support_opt,
-                    },
+                    }),
                     unsigned_output: None,
                 });
             }
@@ -889,24 +1138,22 @@ pub fn process_preview_sign_5<E: Env>(
             if args_alg != Some(chosen_alg) {
                 cred_secret.zeroize();
                 mac_key.zeroize();
-                return Ok(PreviewSign5ProcessedOutput {
-                    signed_output: cbor_map_options! {
+                return Ok(PreviewSignProcessedOutput {
+                    signed_output: Some(cbor_map! {
                         KEY_ERR => ERR_COSE_SIGN_ARGS_ALG_MISMATCH,
-                        KEY_SUPPORT => support_opt,
-                    },
+                    }),
                     unsigned_output: None,
                 });
             }
             // 3. Check that all required algorithm arguments are present.
-            if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG {
+            if is_arkg_alg(chosen_alg) {
                 let (Some(kh_b), Some(ctx_b)) = (kh_arkg, ctx_arkg) else {
                     cred_secret.zeroize();
                     mac_key.zeroize();
-                    return Ok(PreviewSign5ProcessedOutput {
-                        signed_output: cbor_map_options! {
+                    return Ok(PreviewSignProcessedOutput {
+                        signed_output: Some(cbor_map! {
                             KEY_ERR => ERR_COSE_SIGN_ARGS_MISSING_PARAM,
-                            KEY_SUPPORT => support_opt,
-                        },
+                        }),
                         unsigned_output: None,
                     });
                 };
@@ -916,22 +1163,20 @@ pub fn process_preview_sign_5<E: Env>(
             if has_unknown_param {
                 cred_secret.zeroize();
                 mac_key.zeroize();
-                return Ok(PreviewSign5ProcessedOutput {
-                    signed_output: cbor_map_options! {
+                return Ok(PreviewSignProcessedOutput {
+                    signed_output: Some(cbor_map! {
                         KEY_ERR => ERR_COSE_SIGN_ARGS_UNKNOWN_PARAM,
-                        KEY_SUPPORT => support_opt,
-                    },
+                    }),
                     unsigned_output: None,
                 });
             }
-        } else if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG {
+        } else if is_arkg_alg(chosen_alg) {
             cred_secret.zeroize();
             mac_key.zeroize();
-            return Ok(PreviewSign5ProcessedOutput {
-                signed_output: cbor_map_options! {
+            return Ok(PreviewSignProcessedOutput {
+                signed_output: Some(cbor_map! {
                     KEY_ERR => ERR_COSE_SIGN_ARGS_MISSING_PARAM,
-                    KEY_SUPPORT => support_opt,
-                },
+                }),
                 unsigned_output: None,
             });
         }
@@ -957,7 +1202,7 @@ pub fn process_preview_sign_5<E: Env>(
                 sk.sign(tbs).to_der()
             }
             COSE_ALG_ESP256_SPLIT | COSE_ALG_ESP256_SPLIT_PLACEHOLDER => {
-                // Per draft-ietf-cose-split-signing-algs-01 § 2.1, the digester performs Step 1
+                // Per draft-ietf-cose-split-signing-algs-02 § 2.1, the digester performs Step 1
                 // (SHA-256 hashing) and passes the 32-octet digest H as `tbs`; the signer resumes
                 // from Step 2 and MUST NOT re-hash non-32-octet inputs.
                 let Ok(prehash) = <&[u8; HASH_SIZE]>::try_from(tbs.as_slice()) else {
@@ -987,11 +1232,102 @@ pub fn process_preview_sign_5<E: Env>(
                 ) else {
                     cred_secret.zeroize();
                     mac_key.zeroize();
-                    return Ok(PreviewSign5ProcessedOutput {
-                        signed_output: cbor_map_options! {
+                    return Ok(PreviewSignProcessedOutput {
+                        signed_output: Some(cbor_map! {
                             KEY_ERR => ERR_COSE_SIGN_ARGS_INVALID,
-                            KEY_SUPPORT => support_opt,
-                        },
+                        }),
+                        unsigned_output: None,
+                    });
+                };
+                sig
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384 | COSE_ALG_ES384 => {
+                let sk = derive_p384_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_der(tbs)
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384_SPLIT => {
+                let Ok(prehash) = <&[u8; ES384_FIELD_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let sk = derive_p384_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_prehash_der(prehash)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384_SPLIT_ARKG => {
+                let Ok(prehash) = <&[u8; ES384_FIELD_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let (kh_arkg, ctx_arkg) = arkg_params.unwrap();
+                let seed = derive_arkg_p384_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let Some(sig) = arkg::derive_and_sign_prehash_p384(
+                    &seed.sk_bl,
+                    &seed.sk_kem,
+                    &kh_arkg,
+                    &ctx_arkg,
+                    prehash,
+                ) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Ok(PreviewSignProcessedOutput {
+                        signed_output: Some(cbor_map! {
+                            KEY_ERR => ERR_COSE_SIGN_ARGS_INVALID,
+                        }),
+                        unsigned_output: None,
+                    });
+                };
+                sig
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512 | COSE_ALG_ES512 => {
+                let sk = derive_p521_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_der(tbs)
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512_SPLIT => {
+                let Ok(prehash) = <&[u8; ES512_HASH_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let sk = derive_p521_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_prehash_der(prehash)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512_SPLIT_ARKG => {
+                let Ok(prehash) = <&[u8; ES512_HASH_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let (kh_arkg, ctx_arkg) = arkg_params.unwrap();
+                let seed = derive_arkg_p521_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let Some(sig) = arkg::derive_and_sign_prehash_p521(
+                    &seed.sk_bl,
+                    &seed.sk_kem,
+                    &kh_arkg,
+                    &ctx_arkg,
+                    prehash,
+                ) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Ok(PreviewSignProcessedOutput {
+                        signed_output: Some(cbor_map! {
+                            KEY_ERR => ERR_COSE_SIGN_ARGS_INVALID,
+                        }),
                         unsigned_output: None,
                     });
                 };
@@ -1003,23 +1339,29 @@ pub fn process_preview_sign_5<E: Env>(
         cred_secret.zeroize();
         mac_key.zeroize();
 
-        return Ok(PreviewSign5ProcessedOutput {
-            signed_output: cbor_map_options! {
+        let unsigned_output = input.support.then(|| {
+            cbor_map! {
+                KEY_SUPPORT => build_support_value(),
+            }
+        });
+        return Ok(PreviewSignProcessedOutput {
+            signed_output: Some(cbor_map! {
                 KEY_SIG => sig,
-                KEY_SUPPORT => support_opt,
-            },
-            unsigned_output: None,
+            }),
+            unsigned_output,
         });
     }
 
-    // 3. Support-only inquiry (`support: true` without `alg` or `kh`/`tbs`)
+    // 3. Support-only inquiry (`support: true` without `alg` or `kh`/`tbs`):
+    // `|extOutput|` is empty, so `signed_output` is `None` (`authData.extensions["previewSign7"]` omitted)
+    // while `unsignedExtensionOutputs["previewSign7"]` carries `{ 8: previewSignSupport }`.
     cred_secret.zeroize();
     mac_key.zeroize();
-    Ok(PreviewSign5ProcessedOutput {
-        signed_output: cbor_map! {
+    Ok(PreviewSignProcessedOutput {
+        signed_output: None,
+        unsigned_output: Some(cbor_map! {
             KEY_SUPPORT => build_support_value(),
-        },
-        unsigned_output: None,
+        }),
     })
 }
 
@@ -1034,8 +1376,9 @@ pub fn process_preview_sign_4<E: Env>(
     parent_private_key: &PrivateKey<E>,
     selected_format: Option<SelectedAttestationFormat>,
     ep_att: bool,
-) -> CtapResult<PreviewSign5ProcessedOutput> {
-    let (mut cred_secret, mut mac_key) = derive_credential_secrets(env, parent_private_key)?;
+) -> CtapResult<PreviewSignProcessedOutput> {
+    let (mut cred_secret, mut mac_key) =
+        derive_credential_secrets(env, parent_private_key, PREVIEW_SIGN_4_EXT_ID)?;
 
     // 1. Key Generation (`alg` is present in `makeCredential`)
     if let Some(ref candidate_algs) = input.alg {
@@ -1061,37 +1404,88 @@ pub fn process_preview_sign_4<E: Env>(
             PREVIEW_SIGN_4_EXT_ID,
         )?;
 
-        let (public_cose_key_cbor, child_signing_key) = if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG
-        {
-            let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
-                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-            (seed.to_cose_key_cbor(), None)
-        } else {
-            let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
-                .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
-            let pk = sk.public_key();
-            let mut x = [0u8; EC_FIELD_SIZE];
-            let mut y = [0u8; EC_FIELD_SIZE];
-            pk.to_coordinates(&mut x, &mut y);
-            let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
-                COSE_ALG_ES256
-            } else {
-                COSE_ALG_ESP256
-            };
-            let cose_key = cbor_map! {
-                1 => 2,
-                3 => cose_key_alg,
-                -1 => 1,
-                -2 => x.to_vec(),
-                -3 => y.to_vec(),
-            };
-            (cose_key, Some((sk, cose_key_alg)))
+        let (public_cose_key_cbor, child_signing_key) = match chosen_alg {
+            COSE_ALG_ESP256_SPLIT_ARKG => {
+                let seed = derive_arkg_seed::<E>(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                (seed.to_cose_key_cbor(), None)
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384_SPLIT_ARKG => {
+                let seed = derive_arkg_p384_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                (seed.to_cose_key_cbor(), None)
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512_SPLIT_ARKG => {
+                let seed = derive_arkg_p521_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                (seed.to_cose_key_cbor(), None)
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384 | COSE_ALG_ES384 | COSE_ALG_ESP384_SPLIT => {
+                let sk = derive_p384_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let (x, y) = sk.public_key_coordinates();
+                let cose_key_alg = if chosen_alg == COSE_ALG_ES384 {
+                    COSE_ALG_ES384
+                } else {
+                    COSE_ALG_ESP384
+                };
+                let cose_key = cbor_map! {
+                    1 => 2,
+                    3 => cose_key_alg,
+                    -1 => 2,
+                    -2 => x.to_vec(),
+                    -3 => y.to_vec(),
+                };
+                (cose_key, Some(V4SelfAttestationKey::P384(sk, cose_key_alg)))
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512 | COSE_ALG_ES512 | COSE_ALG_ESP512_SPLIT => {
+                let sk = derive_p521_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let (x, y) = sk.public_key_coordinates();
+                let cose_key_alg = if chosen_alg == COSE_ALG_ES512 {
+                    COSE_ALG_ES512
+                } else {
+                    COSE_ALG_ESP512
+                };
+                let cose_key = cbor_map! {
+                    1 => 2,
+                    3 => cose_key_alg,
+                    -1 => 3,
+                    -2 => x.to_vec(),
+                    -3 => y.to_vec(),
+                };
+                (cose_key, Some(V4SelfAttestationKey::P521(sk, cose_key_alg)))
+            }
+            _ => {
+                let sk = derive_p256_signing_key::<E>(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let pk = sk.public_key();
+                let mut x = [0u8; EC_FIELD_SIZE];
+                let mut y = [0u8; EC_FIELD_SIZE];
+                pk.to_coordinates(&mut x, &mut y);
+                let cose_key_alg = if chosen_alg == COSE_ALG_ES256 {
+                    COSE_ALG_ES256
+                } else {
+                    COSE_ALG_ESP256
+                };
+                let cose_key = cbor_map! {
+                    1 => 2,
+                    3 => cose_key_alg,
+                    -1 => 1,
+                    -2 => x.to_vec(),
+                    -3 => y.to_vec(),
+                };
+                (cose_key, Some(V4SelfAttestationKey::P256(sk, cose_key_alg)))
+            }
         };
 
         cred_secret.zeroize();
         mac_key.zeroize();
 
-        let self_att_key = child_signing_key.as_ref().map(|(sk, alg)| (sk, *alg));
         let att_obj_bytes = build_signing_key_att_obj(
             env,
             rp_id_hash,
@@ -1100,16 +1494,16 @@ pub fn process_preview_sign_4<E: Env>(
             public_cose_key_cbor,
             sign_flags,
             client_data_hash,
-            self_att_key,
+            child_signing_key.as_ref(),
             selected_format,
             ep_att,
             PREVIEW_SIGN_4_EXT_ID,
         )?;
 
-        return Ok(PreviewSign5ProcessedOutput {
-            signed_output: cbor_map! {
+        return Ok(PreviewSignProcessedOutput {
+            signed_output: Some(cbor_map! {
                 KEY_ALG => chosen_alg,
-            },
+            }),
             unsigned_output: Some(cbor_map! {
                 KEY_ATT_OBJ => att_obj_bytes,
             }),
@@ -1156,7 +1550,7 @@ pub fn process_preview_sign_4<E: Env>(
                         };
                         args_alg = Some(a);
                     }
-                    -1 if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG => {
+                    -1 if is_arkg_alg(chosen_alg) => {
                         let Ok(b) = extract_byte_string(v) else {
                             cred_secret.zeroize();
                             mac_key.zeroize();
@@ -1164,7 +1558,7 @@ pub fn process_preview_sign_4<E: Env>(
                         };
                         kh_arkg = Some(b);
                     }
-                    -2 if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG => {
+                    -2 if is_arkg_alg(chosen_alg) => {
                         let Ok(b) = extract_byte_string(v) else {
                             cred_secret.zeroize();
                             mac_key.zeroize();
@@ -1182,7 +1576,7 @@ pub fn process_preview_sign_4<E: Env>(
                 return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CREDENTIAL);
             }
 
-            if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG {
+            if is_arkg_alg(chosen_alg) {
                 let (Some(kh_b), Some(ctx_b)) = (kh_arkg, ctx_arkg) else {
                     cred_secret.zeroize();
                     mac_key.zeroize();
@@ -1190,7 +1584,7 @@ pub fn process_preview_sign_4<E: Env>(
                 };
                 arkg_params = Some((kh_b, ctx_b));
             }
-        } else if chosen_alg == COSE_ALG_ESP256_SPLIT_ARKG {
+        } else if is_arkg_alg(chosen_alg) {
             cred_secret.zeroize();
             mac_key.zeroize();
             return Err(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER);
@@ -1245,16 +1639,98 @@ pub fn process_preview_sign_4<E: Env>(
                 };
                 sig
             }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384 | COSE_ALG_ES384 => {
+                let sk = derive_p384_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_der(tbs)
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384_SPLIT => {
+                let Ok(prehash) = <&[u8; ES384_FIELD_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let sk = derive_p384_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_prehash_der(prehash)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+            }
+            #[cfg(feature = "es384")]
+            COSE_ALG_ESP384_SPLIT_ARKG => {
+                let Ok(prehash) = <&[u8; ES384_FIELD_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let (kh_arkg, ctx_arkg) = arkg_params.unwrap();
+                let seed = derive_arkg_p384_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let Some(sig) = arkg::derive_and_sign_prehash_p384(
+                    &seed.sk_bl,
+                    &seed.sk_kem,
+                    &kh_arkg,
+                    &ctx_arkg,
+                    prehash,
+                ) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CREDENTIAL);
+                };
+                sig
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512 | COSE_ALG_ES512 => {
+                let sk = derive_p521_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_der(tbs)
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512_SPLIT => {
+                let Ok(prehash) = <&[u8; ES512_HASH_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let sk = derive_p521_signing_key(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                sk.sign_prehash_der(prehash)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?
+            }
+            #[cfg(feature = "es512")]
+            COSE_ALG_ESP512_SPLIT_ARKG => {
+                let Ok(prehash) = <&[u8; ES512_HASH_SIZE]>::try_from(tbs.as_slice()) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_LENGTH);
+                };
+                let (kh_arkg, ctx_arkg) = arkg_params.unwrap();
+                let seed = derive_arkg_p521_seed(&cred_secret, &aux_ikm, &kh_params)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let Some(sig) = arkg::derive_and_sign_prehash_p521(
+                    &seed.sk_bl,
+                    &seed.sk_kem,
+                    &kh_arkg,
+                    &ctx_arkg,
+                    prehash,
+                ) else {
+                    cred_secret.zeroize();
+                    mac_key.zeroize();
+                    return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CREDENTIAL);
+                };
+                sig
+            }
             _ => unreachable!(),
         };
 
         cred_secret.zeroize();
         mac_key.zeroize();
 
-        return Ok(PreviewSign5ProcessedOutput {
-            signed_output: cbor_map! {
+        return Ok(PreviewSignProcessedOutput {
+            signed_output: Some(cbor_map! {
                 KEY_SIG => sig,
-            },
+            }),
             unsigned_output: None,
         });
     }
@@ -1339,12 +1815,12 @@ mod tests {
         panic!("Failed to parse signing key att-obj authData");
     }
 
-    fn make_cred_with_ps5(
+    fn make_cred_with_ps7(
         ctap_state: &mut CtapState<TestEnv>,
         env: &mut TestEnv,
-        ps5_cbor: cbor::Value,
+        ps7_cbor: cbor::Value,
     ) -> CtapResult<ResponseData> {
-        let ps5_input = PreviewSign5Input::try_from_cbor(ps5_cbor, true)?;
+        let ps7_input = PreviewSign7Input::try_from_cbor(ps7_cbor, true)?;
         let params = AuthenticatorMakeCredentialParameters {
             client_data_hash: vec![0xCD; 32],
             rp: PublicKeyCredentialRpEntity {
@@ -1361,7 +1837,7 @@ mod tests {
             pub_key_cred_params: vec![ES256_CRED_PARAM],
             exclude_list: None,
             extensions: MakeCredentialExtensions {
-                preview_sign_5: Some(ps5_input),
+                preview_sign_7: Some(ps7_input),
                 ..Default::default()
             },
             options: MakeCredentialOptions {
@@ -1376,16 +1852,16 @@ mod tests {
         ctap_state.process_make_credential(env, params, DUMMY_CHANNEL)
     }
 
-    fn get_assertion_with_ps5(
+    fn get_assertion_with_ps7(
         ctap_state: &mut CtapState<TestEnv>,
         env: &mut TestEnv,
         cred_id: Vec<u8>,
-        ps5_cbor: cbor::Value,
+        ps7_cbor: cbor::Value,
         up: bool,
         pin_uv_auth_param: Option<Vec<u8>>,
         pin_uv_auth_protocol: Option<PinUvAuthProtocol>,
     ) -> CtapResult<ResponseData> {
-        let ps5_input = PreviewSign5Input::try_from_cbor(ps5_cbor, false)?;
+        let ps7_input = PreviewSign7Input::try_from_cbor(ps7_cbor, false)?;
         let params = AuthenticatorGetAssertionParameters {
             rp_id: String::from("example.com"),
             client_data_hash: vec![0xCD; 32],
@@ -1395,7 +1871,7 @@ mod tests {
                 transports: None,
             }]),
             extensions: GetAssertionExtensions {
-                preview_sign_5: Some(ps5_input),
+                preview_sign_7: Some(ps7_input),
                 ..Default::default()
             },
             options: GetAssertionOptions { up, uv: false },
@@ -1406,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn test_preview_sign_5_all_algorithms_keygen_and_sign() {
+    fn test_preview_sign_7_all_algorithms_keygen_and_sign() {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
 
@@ -1416,7 +1892,7 @@ mod tests {
             COSE_ALG_ESP256_SPLIT,
             COSE_ALG_ESP256_SPLIT_PLACEHOLDER,
         ] {
-            let mc_resp = make_cred_with_ps5(
+            let mc_resp = make_cred_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cbor_map! {
@@ -1432,12 +1908,17 @@ mod tests {
                 panic!("Missing cred_id");
             };
             let ext_map = extract_map(ext_val).unwrap();
-            let ps5_out = extract_map(ext_map[0].1.clone()).unwrap();
-            assert_eq!(ps5_out[0], (cbor_int!(KEY_ALG), cbor_int!(alg)));
+            assert_eq!(ext_map[0].0, sk_cbor::cbor_text!(PREVIEW_SIGN_7_EXT_ID));
+            let ps7_out = extract_map(ext_map[0].1.clone()).unwrap();
+            assert_eq!(ps7_out[0], (cbor_int!(KEY_ALG), cbor_int!(alg)));
 
             let unsigned_map = extract_map(mc.unsigned_extension_outputs.unwrap()).unwrap();
-            let ps5_unsigned = extract_map(unsigned_map[0].1.clone()).unwrap();
-            let att_obj_bytes = extract_byte_string(ps5_unsigned[0].1.clone()).unwrap();
+            assert_eq!(
+                unsigned_map[0].0,
+                sk_cbor::cbor_text!(PREVIEW_SIGN_7_EXT_ID)
+            );
+            let ps7_unsigned = extract_map(unsigned_map[0].1.clone()).unwrap();
+            let att_obj_bytes = extract_byte_string(ps7_unsigned[0].1.clone()).unwrap();
             let (kh, pk_map, sign_flags) = parse_signing_key_att_obj(&att_obj_bytes);
             assert_eq!(sign_flags, FLAG_UNATTENDED);
 
@@ -1465,35 +1946,14 @@ mod tests {
             sec1[33..65].copy_from_slice(&y_vec);
             let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
 
-            // Verify inner self-attestation (`fmt == "packed"`, `attStmt.alg == expected_pk_alg`,
-            // and `attStmt.sig` verifies against the generated public key `vk`).
+            // Version 6+ / Version 7: Self-attestation is forbidden for generated signing keys;
+            // on unprovisioned TestEnv (no batch/enterprise cert), inner `att-obj` MUST emit `fmt == "none"`.
             let att_obj_map = extract_map(cbor_read(&att_obj_bytes).unwrap()).unwrap();
-            assert_eq!(att_obj_map[0].1, sk_cbor::cbor_text!("packed"));
-            let inner_auth_data = extract_byte_string(att_obj_map[1].1.clone()).unwrap();
-            let att_stmt_map = extract_map(att_obj_map[2].1.clone()).unwrap();
-            let mut att_alg = 0i64;
-            let mut att_sig = Vec::new();
-            for (k, v) in att_stmt_map {
-                if k == sk_cbor::cbor_text!("alg") {
-                    att_alg = extract_integer(v).unwrap();
-                } else if k == sk_cbor::cbor_text!("sig") {
-                    att_sig = extract_byte_string(v).unwrap();
-                }
-            }
-            assert_eq!(att_alg, expected_pk_alg);
-            let mut att_sig_data = inner_auth_data;
-            att_sig_data.extend_from_slice(&[0xCD; 32]);
-            let att_p256_sig = p256::ecdsa::Signature::from_der(&att_sig).unwrap();
-            {
-                use p256::ecdsa::signature::Verifier;
-                assert!(
-                    vk.verify(&att_sig_data, &att_p256_sig).is_ok(),
-                    "inner self-attestation signature must verify under the generated public key"
-                );
-            }
+            assert_eq!(att_obj_map[0].1, sk_cbor::cbor_text!("none"));
+            assert_eq!(att_obj_map[2].1, cbor_map! {});
 
             let tbs = vec![0x42; 32];
-            let ga_resp = get_assertion_with_ps5(
+            let ga_resp = get_assertion_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cred_id.clone(),
@@ -1528,7 +1988,7 @@ mod tests {
                 // Full-signing algorithms (-9, -7) must also accept arbitrary non-32-byte message lengths.
                 for &msg_len in &[0usize, 1, 15, 31, 33, 64, 128] {
                     let msg = vec![0x5A; msg_len];
-                    let ResponseData::AuthenticatorGetAssertion(ga_msg) = get_assertion_with_ps5(
+                    let ResponseData::AuthenticatorGetAssertion(ga_msg) = get_assertion_with_ps7(
                         &mut ctap_state,
                         &mut env,
                         cred_id.clone(),
@@ -1563,7 +2023,7 @@ mod tests {
                 for &bad_len in &[0usize, 1, 15, 31, 33, 64] {
                     let bad_tbs = vec![0x42; bad_len];
                     assert_eq!(
-                        get_assertion_with_ps5(
+                        get_assertion_with_ps7(
                             &mut ctap_state,
                             &mut env,
                             cred_id.clone(),
@@ -1584,11 +2044,11 @@ mod tests {
     }
 
     #[test]
-    fn test_preview_sign_5_arkg_keygen_and_sign() {
+    fn test_preview_sign_7_arkg_keygen_and_sign() {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
 
-        let mc_resp = make_cred_with_ps5(
+        let mc_resp = make_cred_with_ps7(
             &mut ctap_state,
             &mut env,
             cbor_map! {
@@ -1727,7 +2187,7 @@ mod tests {
         )
         .unwrap();
         let tbs = vec![0x99; 32];
-        let ga_resp = get_assertion_with_ps5(
+        let ga_resp = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id.clone(),
@@ -1759,7 +2219,7 @@ mod tests {
         for &bad_len in &[0usize, 1, 15, 31, 33, 64] {
             let bad_tbs = vec![0x99; bad_len];
             assert_eq!(
-                get_assertion_with_ps5(
+                get_assertion_with_ps7(
                     &mut ctap_state,
                     &mut env,
                     cred_id.clone(),
@@ -1779,19 +2239,19 @@ mod tests {
     }
 
     #[test]
-    fn test_preview_sign_5_validation_and_error_codes() {
+    fn test_preview_sign_7_validation_and_error_codes() {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
 
         // 1. Empty input -> CBOR_UNEXPECTED_TYPE
         assert_eq!(
-            make_cred_with_ps5(&mut ctap_state, &mut env, cbor_map! {}),
+            make_cred_with_ps7(&mut ctap_state, &mut env, cbor_map! {}),
             Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
         );
 
         // 2. Flags validation (0..256): only 0b000, 0b001, 0b100, 0b101 are valid
         for flags in 0u64..256 {
-            let res = PreviewSign5Input::try_from_cbor(
+            let res = PreviewSign7Input::try_from_cbor(
                 cbor_map! {
                     KEY_ALG => cbor_array![COSE_ALG_ESP256],
                     KEY_FLAGS => flags,
@@ -1808,23 +2268,128 @@ mod tests {
             }
         }
 
-        // 3. support: false -> CBOR_UNEXPECTED_TYPE; support: true -> ok
+        // 2b. prioritize-over-parent (9): bool allowed only when alg (3) is present
+        assert!(
+            PreviewSign7Input::try_from_cbor(
+                cbor_map! {
+                    KEY_ALG => cbor_array![COSE_ALG_ESP256],
+                    KEY_PRIORITIZE_OVER_PARENT => true,
+                },
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            PreviewSign7Input::try_from_cbor(
+                cbor_map! {
+                    KEY_ALG => cbor_array![COSE_ALG_ESP256],
+                    KEY_PRIORITIZE_OVER_PARENT => false,
+                },
+                true,
+            )
+            .is_ok()
+        );
         assert_eq!(
-            make_cred_with_ps5(
+            PreviewSign7Input::try_from_cbor(
+                cbor_map! {
+                    KEY_PRIORITIZE_OVER_PARENT => true,
+                },
+                true,
+            ),
+            Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
+        assert_eq!(
+            PreviewSign7Input::try_from_cbor(
+                cbor_map! {
+                    KEY_SUPPORT => true,
+                    KEY_PRIORITIZE_OVER_PARENT => true,
+                },
+                true,
+            ),
+            Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
+        assert_eq!(
+            PreviewSign7Input::try_from_cbor(
+                cbor_map! {
+                    KEY_ALG => cbor_array![COSE_ALG_ESP256],
+                    KEY_PRIORITIZE_OVER_PARENT => 1,
+                },
+                true,
+            ),
+            Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
+        );
+
+        // 3. support: false -> CBOR_UNEXPECTED_TYPE; standalone support: true -> omits signed
+        //    `authData.extensions["previewSign7"]` (ED_FLAG == 0) and emits `unsignedExtensionOutputs["previewSign7"][8]`!
+        assert_eq!(
+            make_cred_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cbor_map! { KEY_SUPPORT => false }
             ),
             Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
         );
-        assert!(
-            make_cred_with_ps5(&mut ctap_state, &mut env, cbor_map! { KEY_SUPPORT => true })
-                .is_ok()
+        let ResponseData::AuthenticatorMakeCredential(sup_mc) =
+            make_cred_with_ps7(&mut ctap_state, &mut env, cbor_map! { KEY_SUPPORT => true })
+                .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(
+            sup_mc.auth_data[32] & ED_FLAG,
+            0,
+            "standalone support:true in MakeCredential must omit empty signed authData.extensions map"
+        );
+        let sup_unsigned_map = extract_map(sup_mc.unsigned_extension_outputs.unwrap()).unwrap();
+        let sup_ps7_unsigned = extract_map(sup_unsigned_map[0].1.clone()).unwrap();
+        assert_eq!(
+            sup_ps7_unsigned,
+            vec![(cbor_int!(KEY_SUPPORT), build_support_value())]
+        );
+
+        // Also verify standalone support: true in GetAssertion omits ED_FLAG and returns unsigned support (8)!
+        let sup_cred_id_len =
+            u16::from_be_bytes([sup_mc.auth_data[53], sup_mc.auth_data[54]]) as usize;
+        let sup_cred_id = sup_mc.auth_data[55..55 + sup_cred_id_len].to_vec();
+        let ResponseData::AuthenticatorGetAssertion(sup_ga) = get_assertion_with_ps7(
+            &mut ctap_state,
+            &mut env,
+            sup_cred_id,
+            cbor_map! { KEY_SUPPORT => true },
+            false,
+            None,
+            None,
+        )
+        .unwrap() else {
+            panic!();
+        };
+        assert_eq!(
+            sup_ga.auth_data[32] & ED_FLAG,
+            0,
+            "standalone support:true in GetAssertion must omit empty signed authData.extensions map"
+        );
+        assert_eq!(
+            sup_ga.auth_data.len(),
+            37,
+            "GetAssertion authData with ED_FLAG == 0 must be exactly 37 bytes"
+        );
+        let sup_ga_unsigned_raw = sup_ga.unsigned_extension_outputs.clone().unwrap();
+        let mut sup_ga_wire = Vec::new();
+        cbor_write(
+            Option::<cbor::Value>::from(ResponseData::AuthenticatorGetAssertion(sup_ga)).unwrap(),
+            &mut sup_ga_wire,
+        )
+        .expect("full GetAssertion response with unsignedExtensionOutputs[\"previewSign7\"][8] must serialize");
+        let sup_ga_unsigned_map = extract_map(sup_ga_unsigned_raw).unwrap();
+        let sup_ga_ps7_unsigned = extract_map(sup_ga_unsigned_map[0].1.clone()).unwrap();
+        assert_eq!(
+            sup_ga_ps7_unsigned,
+            vec![(cbor_int!(KEY_SUPPORT), build_support_value())]
         );
 
         // 4. Sign inputs in MakeCredential -> INVALID_OPTION
         assert_eq!(
-            make_cred_with_ps5(
+            make_cred_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cbor_map! {
@@ -1835,8 +2400,8 @@ mod tests {
             Err(Ctap2StatusCode::CTAP2_ERR_INVALID_OPTION)
         );
 
-        // 5. Unsupported algorithm [-18] -> ERR_UNSUPPORTED_ALGORITHM + support
-        let unsup_resp = make_cred_with_ps5(
+        // 5. Unsupported algorithm [-18] -> signed `{ -1: ERR_UNSUPPORTED_ALGORITHM }` + unsigned `{ 8: support }`
+        let unsup_resp = make_cred_with_ps7(
             &mut ctap_state,
             &mut env,
             cbor_map! {
@@ -1847,13 +2412,29 @@ mod tests {
         let ResponseData::AuthenticatorMakeCredential(unsup_mc) = unsup_resp else {
             panic!();
         };
-        assert!(unsup_mc.unsigned_extension_outputs.is_none());
         let (_, unsup_ext_val) = parse_auth_data_extensions(&unsup_mc.auth_data);
-        let unsup_ps5 = extract_map(extract_map(unsup_ext_val).unwrap()[0].1.clone()).unwrap();
-        assert!(unsup_ps5.contains(&(cbor_int!(KEY_ERR), cbor_int!(ERR_UNSUPPORTED_ALGORITHM))));
+        let unsup_ps7 = extract_map(extract_map(unsup_ext_val).unwrap()[0].1.clone()).unwrap();
+        assert_eq!(
+            unsup_ps7,
+            vec![(cbor_int!(KEY_ERR), cbor_int!(ERR_UNSUPPORTED_ALGORITHM))]
+        );
+        let unsup_unsigned_raw = unsup_mc.unsigned_extension_outputs.clone().unwrap();
+        let mut unsup_mc_wire = Vec::new();
+        cbor_write(
+            Option::<cbor::Value>::from(ResponseData::AuthenticatorMakeCredential(unsup_mc))
+                .unwrap(),
+            &mut unsup_mc_wire,
+        )
+        .expect("full MakeCredential response with unsignedExtensionOutputs[\"previewSign7\"][8] must serialize");
+        let unsup_unsigned = extract_map(unsup_unsigned_raw).unwrap();
+        let unsup_ps7_unsigned = extract_map(unsup_unsigned[0].1.clone()).unwrap();
+        assert_eq!(
+            unsup_ps7_unsigned,
+            vec![(cbor_int!(KEY_SUPPORT), build_support_value())]
+        );
 
         // 6. Register an ARKG key for assertion-time error code tests
-        let mc_resp = make_cred_with_ps5(
+        let mc_resp = make_cred_with_ps7(
             &mut ctap_state,
             &mut env,
             cbor_map! {
@@ -1884,7 +2465,7 @@ mod tests {
 
         // 6a. Both alg and kh/tbs in GetAssertion -> CBOR_UNEXPECTED_TYPE
         assert_eq!(
-            get_assertion_with_ps5(
+            get_assertion_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cred_id.clone(),
@@ -1902,7 +2483,7 @@ mod tests {
 
         // 6b. Missing kh or missing tbs -> CBOR_UNEXPECTED_TYPE
         assert_eq!(
-            get_assertion_with_ps5(
+            get_assertion_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cred_id.clone(),
@@ -1914,7 +2495,7 @@ mod tests {
             Err(Ctap2StatusCode::CTAP2_ERR_CBOR_UNEXPECTED_TYPE)
         );
         assert_eq!(
-            get_assertion_with_ps5(
+            get_assertion_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cred_id.clone(),
@@ -1929,7 +2510,7 @@ mod tests {
         // 6c. Corrupted key handle -> ERR_INVALID_KEY_HANDLE (4)
         let mut bad_kh = kh.clone();
         bad_kh[0] ^= 0x01;
-        let ResponseData::AuthenticatorGetAssertion(ga_bad_kh) = get_assertion_with_ps5(
+        let ResponseData::AuthenticatorGetAssertion(ga_bad_kh) = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id.clone(),
@@ -1952,7 +2533,7 @@ mod tests {
         );
 
         // 6d. Missing args for ARKG -> ERR_COSE_SIGN_ARGS_MISSING_PARAM (7)
-        let ResponseData::AuthenticatorGetAssertion(ga_no_args) = get_assertion_with_ps5(
+        let ResponseData::AuthenticatorGetAssertion(ga_no_args) = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id.clone(),
@@ -1980,7 +2561,7 @@ mod tests {
         // 6e. Invalid args CBOR type (array instead of map) -> ERR_COSE_SIGN_ARGS_INVALID (5)
         let mut bad_args = Vec::new();
         cbor_write(cbor_array![], &mut bad_args).unwrap();
-        let ResponseData::AuthenticatorGetAssertion(ga_bad_args) = get_assertion_with_ps5(
+        let ResponseData::AuthenticatorGetAssertion(ga_bad_args) = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id.clone(),
@@ -2014,7 +2595,7 @@ mod tests {
             &mut wrong_alg_args,
         )
         .unwrap();
-        let ResponseData::AuthenticatorGetAssertion(ga_wrong_alg) = get_assertion_with_ps5(
+        let ResponseData::AuthenticatorGetAssertion(ga_wrong_alg) = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id.clone(),
@@ -2052,7 +2633,7 @@ mod tests {
             &mut unk_args,
         )
         .unwrap();
-        let ResponseData::AuthenticatorGetAssertion(ga_unk) = get_assertion_with_ps5(
+        let ResponseData::AuthenticatorGetAssertion(ga_unk) = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id.clone(),
@@ -2089,7 +2670,7 @@ mod tests {
             &mut missing_and_unk_args,
         )
         .unwrap();
-        let ResponseData::AuthenticatorGetAssertion(ga_missing_unk) = get_assertion_with_ps5(
+        let ResponseData::AuthenticatorGetAssertion(ga_missing_unk) = get_assertion_with_ps7(
             &mut ctap_state,
             &mut env,
             cred_id,
@@ -2115,15 +2696,43 @@ mod tests {
                 cbor_int!(ERR_COSE_SIGN_ARGS_MISSING_PARAM)
             )]
         );
+
+        // 7. `prioritize-over-parent` (9) valid with `alg` (3) in MakeCredential & GetAssertion.
+        let ps7_prio_true = PreviewSign7Input::try_from_cbor(
+            cbor_map! {
+                KEY_ALG => cbor_array![COSE_ALG_ESP256],
+                KEY_PRIORITIZE_OVER_PARENT => true,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(ps7_prio_true.prioritize_over_parent);
+        assert_eq!(
+            select_parent_cred_param(&[ES256_CRED_PARAM], Some(&ps7_prio_true)),
+            Some(&ES256_CRED_PARAM)
+        );
+        let mc_prio = make_cred_with_ps7(
+            &mut ctap_state,
+            &mut env,
+            cbor_map! {
+                KEY_ALG => cbor_array![COSE_ALG_ESP256],
+                KEY_PRIORITIZE_OVER_PARENT => true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            mc_prio,
+            ResponseData::AuthenticatorMakeCredential(_)
+        ));
     }
 
     #[test]
-    fn test_preview_sign_5_up_and_uv_flag_enforcement() {
+    fn test_preview_sign_7_up_and_uv_flag_enforcement() {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
 
         for &flags in &[FLAG_REQUIRE_UP, FLAG_REQUIRE_UV, FLAG_REQUIRE_UP_UV] {
-            let ResponseData::AuthenticatorMakeCredential(mc) = make_cred_with_ps5(
+            let ResponseData::AuthenticatorMakeCredential(mc) = make_cred_with_ps7(
                 &mut ctap_state,
                 &mut env,
                 cbor_map! {
@@ -2154,7 +2763,7 @@ mod tests {
             match flags {
                 FLAG_REQUIRE_UP => {
                     assert_eq!(
-                        get_assertion_with_ps5(
+                        get_assertion_with_ps7(
                             &mut ctap_state,
                             &mut env,
                             cred_id.clone(),
@@ -2166,7 +2775,7 @@ mod tests {
                         Err(Ctap2StatusCode::CTAP2_ERR_UP_REQUIRED)
                     );
                     assert!(
-                        get_assertion_with_ps5(
+                        get_assertion_with_ps7(
                             &mut ctap_state,
                             &mut env,
                             cred_id,
@@ -2180,7 +2789,7 @@ mod tests {
                 }
                 FLAG_REQUIRE_UV => {
                     assert_eq!(
-                        get_assertion_with_ps5(
+                        get_assertion_with_ps7(
                             &mut ctap_state,
                             &mut env,
                             cred_id,
@@ -2194,7 +2803,7 @@ mod tests {
                 }
                 FLAG_REQUIRE_UP_UV => {
                     assert_eq!(
-                        get_assertion_with_ps5(
+                        get_assertion_with_ps7(
                             &mut ctap_state,
                             &mut env,
                             cred_id.clone(),
@@ -2206,7 +2815,7 @@ mod tests {
                         Err(Ctap2StatusCode::CTAP2_ERR_UP_REQUIRED)
                     );
                     assert_eq!(
-                        get_assertion_with_ps5(
+                        get_assertion_with_ps7(
                             &mut ctap_state,
                             &mut env,
                             cred_id,
@@ -2481,7 +3090,7 @@ mod tests {
     }
 
     #[test]
-    fn test_preview_sign_5_propagates_mtc_format_and_enterprise_attestation() {
+    fn test_preview_sign_7_propagates_mtc_format_and_enterprise_attestation() {
         use crate::ctap::mtc::{
             MtcAttestationFormat, MtcCertDescriptor, ProvisionedMtcAttestation,
         };
@@ -2537,7 +3146,7 @@ mod tests {
 
         // Case A: Outer credential selects `"mtc"` -> inner `att-obj` must also emit `fmt: "mtc"`
         // and `attStmt.mtcCert`.
-        let ps5_input = PreviewSign5Input::try_from_cbor(
+        let ps7_input = PreviewSign7Input::try_from_cbor(
             cbor_map! {
                 KEY_ALG => cbor_array![COSE_ALG_ESP256],
             },
@@ -2560,7 +3169,7 @@ mod tests {
             pub_key_cred_params: vec![ES256_CRED_PARAM],
             exclude_list: None,
             extensions: MakeCredentialExtensions {
-                preview_sign_5: Some(ps5_input.clone()),
+                preview_sign_7: Some(ps7_input.clone()),
                 ..Default::default()
             },
             options: MakeCredentialOptions {
@@ -2582,8 +3191,8 @@ mod tests {
         assert!(mc_mtc.att_stmt.mtc_cert.is_some());
 
         let mtc_unsigned = extract_map(mc_mtc.unsigned_extension_outputs.unwrap()).unwrap();
-        let ps5_mtc_unsigned = extract_map(mtc_unsigned[0].1.clone()).unwrap();
-        let inner_mtc_att_obj_bytes = extract_byte_string(ps5_mtc_unsigned[0].1.clone()).unwrap();
+        let ps7_mtc_unsigned = extract_map(mtc_unsigned[0].1.clone()).unwrap();
+        let inner_mtc_att_obj_bytes = extract_byte_string(ps7_mtc_unsigned[0].1.clone()).unwrap();
         let inner_mtc_att_obj = extract_map(cbor_read(&inner_mtc_att_obj_bytes).unwrap()).unwrap();
         assert_eq!(inner_mtc_att_obj[0].1, cbor_text!("mtc"));
         let inner_mtc_stmt = extract_map(inner_mtc_att_obj[2].1.clone()).unwrap();
@@ -2612,7 +3221,7 @@ mod tests {
             pub_key_cred_params: vec![ES256_CRED_PARAM],
             exclude_list: None,
             extensions: MakeCredentialExtensions {
-                preview_sign_5: Some(ps5_input),
+                preview_sign_7: Some(ps7_input),
                 ..Default::default()
             },
             options: MakeCredentialOptions {
@@ -2635,8 +3244,8 @@ mod tests {
         assert_eq!(mc_ep.att_stmt.x5c, Some(vec![ent_cert_der.clone()]));
 
         let ep_unsigned = extract_map(mc_ep.unsigned_extension_outputs.unwrap()).unwrap();
-        let ps5_ep_unsigned = extract_map(ep_unsigned[0].1.clone()).unwrap();
-        let inner_ep_att_obj_bytes = extract_byte_string(ps5_ep_unsigned[0].1.clone()).unwrap();
+        let ps7_ep_unsigned = extract_map(ep_unsigned[0].1.clone()).unwrap();
+        let inner_ep_att_obj_bytes = extract_byte_string(ps7_ep_unsigned[0].1.clone()).unwrap();
         let inner_ep_att_obj = extract_map(cbor_read(&inner_ep_att_obj_bytes).unwrap()).unwrap();
         assert_eq!(inner_ep_att_obj[0].1, cbor_text!("packed"));
         let inner_ep_stmt = extract_map(inner_ep_att_obj[2].1.clone()).unwrap();
@@ -2645,5 +3254,496 @@ mod tests {
             .find_map(|(k, v)| (k == cbor_text!("x5c")).then_some(v))
             .expect("inner att-obj must contain x5c from Enterprise attestation");
         assert_eq!(inner_x5c, cbor_array![cbor_bytes!(ent_cert_der)]);
+    }
+
+    #[cfg(all(feature = "es384", feature = "es512"))]
+    #[test]
+    fn test_preview_sign_7_p384_and_p521_arkg_and_split_keygen_and_sign() {
+        use hkdf::Hkdf as RustCryptoHkdf;
+        use hmac::{Hmac as RustCryptoHmac, Mac as _};
+        use p384::ecdsa::signature::Verifier as _;
+        use p384::ecdsa::signature::hazmat::PrehashVerifier as _;
+        use p384::elliptic_curve::sec1::ToEncodedPoint as _;
+        use p521::ecdsa::signature::Verifier as _;
+        use p521::ecdsa::signature::hazmat::PrehashVerifier as _;
+        use p521::elliptic_curve::sec1::ToSec1Point as _;
+        use sha2::{Digest, Sha384, Sha512};
+
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
+
+        // 1. Direct & Split P-384 (-51, -35, -301)
+        for &alg in &[COSE_ALG_ESP384, COSE_ALG_ES384, COSE_ALG_ESP384_SPLIT] {
+            let ResponseData::AuthenticatorMakeCredential(mc) = make_cred_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cbor_map! {
+                    KEY_ALG => cbor_array![alg],
+                    KEY_FLAGS => FLAG_UNATTENDED as i64,
+                },
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (Some(cred_id), _) = parse_auth_data_extensions(&mc.auth_data) else {
+                panic!();
+            };
+            let att_obj_bytes = extract_byte_string(
+                extract_map(
+                    extract_map(mc.unsigned_extension_outputs.unwrap()).unwrap()[0]
+                        .1
+                        .clone(),
+                )
+                .unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let (kh, pk_map, _) = parse_signing_key_att_obj(&att_obj_bytes);
+            let mut x = [0u8; 48];
+            let mut y = [0u8; 48];
+            let mut crv = 0;
+            let mut pk_alg = 0;
+            for (k, v) in pk_map {
+                match extract_integer(k).unwrap() {
+                    3 => pk_alg = extract_integer(v).unwrap(),
+                    -1 => crv = extract_integer(v).unwrap(),
+                    -2 => x.copy_from_slice(&extract_byte_string(v).unwrap()),
+                    -3 => y.copy_from_slice(&extract_byte_string(v).unwrap()),
+                    _ => {}
+                }
+            }
+            assert_eq!(crv, 2);
+            assert_eq!(
+                pk_alg,
+                if alg == COSE_ALG_ES384 {
+                    COSE_ALG_ES384
+                } else {
+                    COSE_ALG_ESP384
+                }
+            );
+            let mut sec1 = vec![0x04];
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+
+            let msg = b"previewSign7 P-384 full and split message verification";
+            let tbs = if alg == COSE_ALG_ESP384_SPLIT {
+                Sha384::digest(msg).to_vec()
+            } else {
+                msg.to_vec()
+            };
+            let ResponseData::AuthenticatorGetAssertion(ga) = get_assertion_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cred_id,
+                cbor_map! { KEY_KH => kh, KEY_TBS => tbs },
+                false,
+                None,
+                None,
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (_, ga_ext) = parse_auth_data_extensions(&ga.auth_data);
+            let sig_der = extract_byte_string(
+                extract_map(extract_map(ga_ext).unwrap()[0].1.clone()).unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let sig = p384::ecdsa::Signature::from_der(&sig_der).unwrap();
+            assert!(vk.verify(msg, &sig).is_ok());
+        }
+
+        // 2. Direct & Split P-521 (-52, -36, -302)
+        for &alg in &[COSE_ALG_ESP512, COSE_ALG_ES512, COSE_ALG_ESP512_SPLIT] {
+            let ResponseData::AuthenticatorMakeCredential(mc) = make_cred_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cbor_map! {
+                    KEY_ALG => cbor_array![alg],
+                    KEY_FLAGS => FLAG_UNATTENDED as i64,
+                },
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (Some(cred_id), _) = parse_auth_data_extensions(&mc.auth_data) else {
+                panic!();
+            };
+            let att_obj_bytes = extract_byte_string(
+                extract_map(
+                    extract_map(mc.unsigned_extension_outputs.unwrap()).unwrap()[0]
+                        .1
+                        .clone(),
+                )
+                .unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let (kh, pk_map, _) = parse_signing_key_att_obj(&att_obj_bytes);
+            let mut x = [0u8; 66];
+            let mut y = [0u8; 66];
+            let mut crv = 0;
+            let mut pk_alg = 0;
+            for (k, v) in pk_map {
+                match extract_integer(k).unwrap() {
+                    3 => pk_alg = extract_integer(v).unwrap(),
+                    -1 => crv = extract_integer(v).unwrap(),
+                    -2 => x.copy_from_slice(&extract_byte_string(v).unwrap()),
+                    -3 => y.copy_from_slice(&extract_byte_string(v).unwrap()),
+                    _ => {}
+                }
+            }
+            assert_eq!(crv, 3);
+            assert_eq!(
+                pk_alg,
+                if alg == COSE_ALG_ES512 {
+                    COSE_ALG_ES512
+                } else {
+                    COSE_ALG_ESP512
+                }
+            );
+            let mut sec1 = vec![0x04];
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            let vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+
+            let msg = b"previewSign7 P-521 full and split message verification";
+            let tbs = if alg == COSE_ALG_ESP512_SPLIT {
+                Sha512::digest(msg).to_vec()
+            } else {
+                msg.to_vec()
+            };
+            let ResponseData::AuthenticatorGetAssertion(ga) = get_assertion_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cred_id,
+                cbor_map! { KEY_KH => kh, KEY_TBS => tbs },
+                false,
+                None,
+                None,
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (_, ga_ext) = parse_auth_data_extensions(&ga.auth_data);
+            let sig_der = extract_byte_string(
+                extract_map(extract_map(ga_ext).unwrap()[0].1.clone()).unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let sig = p521::ecdsa::Signature::from_der(&sig_der).unwrap();
+            assert!(vk.verify(msg, &sig).is_ok());
+        }
+
+        // 3. ARKG-P384 (`ESP384-split-ARKG` = -65540, seed alg = -65701, dkalg = -51)
+        {
+            let ResponseData::AuthenticatorMakeCredential(mc) = make_cred_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cbor_map! {
+                    KEY_ALG => cbor_array![COSE_ALG_ESP384_SPLIT_ARKG],
+                    KEY_FLAGS => FLAG_UNATTENDED as i64,
+                },
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (Some(cred_id), _) = parse_auth_data_extensions(&mc.auth_data) else {
+                panic!();
+            };
+            let att_obj_bytes = extract_byte_string(
+                extract_map(
+                    extract_map(mc.unsigned_extension_outputs.unwrap()).unwrap()[0]
+                        .1
+                        .clone(),
+                )
+                .unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let (kh_outer, pk_map, _) = parse_signing_key_att_obj(&att_obj_bytes);
+            let mut x_bl = [0u8; 48];
+            let mut y_bl = [0u8; 48];
+            let mut x_kem = [0u8; 48];
+            let mut y_kem = [0u8; 48];
+            let mut seed_alg = 0;
+            let mut dkalg = 0;
+            for (k, v) in pk_map {
+                match extract_integer(k).unwrap() {
+                    3 => seed_alg = extract_integer(v).unwrap(),
+                    -1 => {
+                        for (bk, bv) in extract_map(v).unwrap() {
+                            match extract_integer(bk).unwrap() {
+                                -2 => x_bl.copy_from_slice(&extract_byte_string(bv).unwrap()),
+                                -3 => y_bl.copy_from_slice(&extract_byte_string(bv).unwrap()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    -2 => {
+                        for (kk, kv) in extract_map(v).unwrap() {
+                            match extract_integer(kk).unwrap() {
+                                -2 => x_kem.copy_from_slice(&extract_byte_string(kv).unwrap()),
+                                -3 => y_kem.copy_from_slice(&extract_byte_string(kv).unwrap()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    -3 => dkalg = extract_integer(v).unwrap(),
+                    _ => {}
+                }
+            }
+            assert_eq!(seed_alg, arkg::COSE_ALG_ARKG_P384);
+            assert_eq!(dkalg, COSE_ALG_ESP384);
+
+            let ctx = b"previewSign7.ARKG-P384";
+            let mut ctx_prime = vec![ctx.len() as u8];
+            ctx_prime.extend_from_slice(ctx);
+
+            let sk_eph = p384::SecretKey::from_slice(&arkg::hash_to_field_p384(
+                &[0x33u8; 48],
+                b"ARKG-KEM-ECDH-KG.ARKG-ECDH.ARKG-P384",
+            ))
+            .unwrap();
+            let c_prime = sk_eph.public_key().to_encoded_point(false);
+            let c_prime_bytes = c_prime.as_bytes();
+
+            let mut kem_sec1 = vec![0x04];
+            kem_sec1.extend_from_slice(&x_kem);
+            kem_sec1.extend_from_slice(&y_kem);
+            let pk_kem = p384::PublicKey::from_sec1_bytes(&kem_sec1).unwrap();
+            let shared_pt =
+                (pk_kem.to_projective() * sk_eph.to_nonzero_scalar().as_ref()).to_affine();
+            let k_prime = shared_pt.to_encoded_point(false);
+            let hk = RustCryptoHkdf::<Sha384>::new(None, k_prime.x().unwrap());
+
+            let mut mac_info =
+                b"ARKG-KEM-HMAC-mac.ARKG-ECDH.ARKG-P384ARKG-Derive-Key-KEM.".to_vec();
+            mac_info.extend_from_slice(&ctx_prime);
+            let mut mk = [0u8; 48];
+            hk.expand(&mac_info, &mut mk).unwrap();
+            let mut mac = <RustCryptoHmac<Sha384>>::new_from_slice(&mk).unwrap();
+            mac.update(c_prime_bytes);
+            let tag = mac.finalize().into_bytes();
+            let mut kh_arkg = tag[..16].to_vec();
+            kh_arkg.extend_from_slice(c_prime_bytes);
+
+            let mut shared_info =
+                b"ARKG-KEM-HMAC-shared.ARKG-ECDH.ARKG-P384ARKG-Derive-Key-KEM.".to_vec();
+            shared_info.extend_from_slice(&ctx_prime);
+            let mut ikm_tau = [0u8; 48];
+            hk.expand(&shared_info, &mut ikm_tau).unwrap();
+
+            let mut bl_dst = b"ARKG-BL-EC.ARKG-P384ARKG-Derive-Key-BL.".to_vec();
+            bl_dst.extend_from_slice(&ctx_prime);
+            let tau_bytes = arkg::hash_to_field_p384(&ikm_tau, &bl_dst);
+            let tau_sk = p384::SecretKey::from_slice(&tau_bytes).unwrap();
+            let mut bl_sec1 = vec![0x04];
+            bl_sec1.extend_from_slice(&x_bl);
+            bl_sec1.extend_from_slice(&y_bl);
+            let pk_bl = p384::PublicKey::from_sec1_bytes(&bl_sec1).unwrap();
+            let derived_pt =
+                (pk_bl.to_projective() + tau_sk.public_key().to_projective()).to_affine();
+            let derived_vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(
+                derived_pt.to_encoded_point(false).as_bytes(),
+            )
+            .unwrap();
+
+            let mut args_bytes = Vec::new();
+            cbor_write(
+                cbor_map! {
+                    3 => COSE_ALG_ESP384_SPLIT_ARKG,
+                    -1 => kh_arkg,
+                    -2 => ctx.to_vec(),
+                },
+                &mut args_bytes,
+            )
+            .unwrap();
+            let digest = [0xABu8; 48];
+            let ResponseData::AuthenticatorGetAssertion(ga) = get_assertion_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cred_id,
+                cbor_map! {
+                    KEY_KH => kh_outer,
+                    KEY_TBS => digest.to_vec(),
+                    KEY_ARGS => args_bytes,
+                },
+                false,
+                None,
+                None,
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (_, ga_ext) = parse_auth_data_extensions(&ga.auth_data);
+            let sig_der = extract_byte_string(
+                extract_map(extract_map(ga_ext).unwrap()[0].1.clone()).unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let sig = p384::ecdsa::Signature::from_der(&sig_der).unwrap();
+            assert!(derived_vk.verify_prehash(&digest, &sig).is_ok());
+        }
+
+        // 4. ARKG-P521 (`ESP512-split-ARKG` = -65541, seed alg = -65702, dkalg = -52)
+        {
+            let ResponseData::AuthenticatorMakeCredential(mc) = make_cred_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cbor_map! {
+                    KEY_ALG => cbor_array![COSE_ALG_ESP512_SPLIT_ARKG],
+                    KEY_FLAGS => FLAG_UNATTENDED as i64,
+                },
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (Some(cred_id), _) = parse_auth_data_extensions(&mc.auth_data) else {
+                panic!();
+            };
+            let att_obj_bytes = extract_byte_string(
+                extract_map(
+                    extract_map(mc.unsigned_extension_outputs.unwrap()).unwrap()[0]
+                        .1
+                        .clone(),
+                )
+                .unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let (kh_outer, pk_map, _) = parse_signing_key_att_obj(&att_obj_bytes);
+            let mut x_bl = [0u8; 66];
+            let mut y_bl = [0u8; 66];
+            let mut x_kem = [0u8; 66];
+            let mut y_kem = [0u8; 66];
+            let mut seed_alg = 0;
+            let mut dkalg = 0;
+            for (k, v) in pk_map {
+                match extract_integer(k).unwrap() {
+                    3 => seed_alg = extract_integer(v).unwrap(),
+                    -1 => {
+                        for (bk, bv) in extract_map(v).unwrap() {
+                            match extract_integer(bk).unwrap() {
+                                -2 => x_bl.copy_from_slice(&extract_byte_string(bv).unwrap()),
+                                -3 => y_bl.copy_from_slice(&extract_byte_string(bv).unwrap()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    -2 => {
+                        for (kk, kv) in extract_map(v).unwrap() {
+                            match extract_integer(kk).unwrap() {
+                                -2 => x_kem.copy_from_slice(&extract_byte_string(kv).unwrap()),
+                                -3 => y_kem.copy_from_slice(&extract_byte_string(kv).unwrap()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    -3 => dkalg = extract_integer(v).unwrap(),
+                    _ => {}
+                }
+            }
+            assert_eq!(seed_alg, arkg::COSE_ALG_ARKG_P521);
+            assert_eq!(dkalg, COSE_ALG_ESP512);
+
+            let ctx = b"previewSign7.ARKG-P521";
+            let mut ctx_prime = vec![ctx.len() as u8];
+            ctx_prime.extend_from_slice(ctx);
+
+            let sk_eph = p521::SecretKey::from_slice(&arkg::hash_to_field_p521(
+                &[0x55u8; 66],
+                b"ARKG-KEM-ECDH-KG.ARKG-ECDH.ARKG-P521",
+            ))
+            .unwrap();
+            let c_prime = sk_eph.public_key().to_sec1_point(false);
+            let c_prime_bytes = c_prime.as_bytes();
+
+            let mut kem_sec1 = vec![0x04];
+            kem_sec1.extend_from_slice(&x_kem);
+            kem_sec1.extend_from_slice(&y_kem);
+            let pk_kem = p521::PublicKey::from_sec1_bytes(&kem_sec1).unwrap();
+            let shared_pt =
+                (pk_kem.to_projective() * sk_eph.to_nonzero_scalar().as_ref()).to_affine();
+            let k_prime = shared_pt.to_sec1_point(false);
+            let hk = RustCryptoHkdf::<Sha512>::new(None, k_prime.x().unwrap());
+
+            let mut mac_info =
+                b"ARKG-KEM-HMAC-mac.ARKG-ECDH.ARKG-P521ARKG-Derive-Key-KEM.".to_vec();
+            mac_info.extend_from_slice(&ctx_prime);
+            let mut mk = [0u8; 64];
+            hk.expand(&mac_info, &mut mk).unwrap();
+            let mut mac = <RustCryptoHmac<Sha512>>::new_from_slice(&mk).unwrap();
+            mac.update(c_prime_bytes);
+            let tag = mac.finalize().into_bytes();
+            let mut kh_arkg = tag[..16].to_vec();
+            kh_arkg.extend_from_slice(c_prime_bytes);
+
+            let mut shared_info =
+                b"ARKG-KEM-HMAC-shared.ARKG-ECDH.ARKG-P521ARKG-Derive-Key-KEM.".to_vec();
+            shared_info.extend_from_slice(&ctx_prime);
+            let mut ikm_tau = [0u8; 66];
+            hk.expand(&shared_info, &mut ikm_tau).unwrap();
+
+            let mut bl_dst = b"ARKG-BL-EC.ARKG-P521ARKG-Derive-Key-BL.".to_vec();
+            bl_dst.extend_from_slice(&ctx_prime);
+            let tau_bytes = arkg::hash_to_field_p521(&ikm_tau, &bl_dst);
+            let tau_sk = p521::SecretKey::from_slice(&tau_bytes).unwrap();
+            let mut bl_sec1 = vec![0x04];
+            bl_sec1.extend_from_slice(&x_bl);
+            bl_sec1.extend_from_slice(&y_bl);
+            let pk_bl = p521::PublicKey::from_sec1_bytes(&bl_sec1).unwrap();
+            let derived_pt =
+                (pk_bl.to_projective() + tau_sk.public_key().to_projective()).to_affine();
+            let derived_vk = p521::ecdsa::VerifyingKey::from_sec1_bytes(
+                derived_pt.to_sec1_point(false).as_bytes(),
+            )
+            .unwrap();
+
+            let mut args_bytes = Vec::new();
+            cbor_write(
+                cbor_map! {
+                    3 => COSE_ALG_ESP512_SPLIT_ARKG,
+                    -1 => kh_arkg,
+                    -2 => ctx.to_vec(),
+                },
+                &mut args_bytes,
+            )
+            .unwrap();
+            let digest = [0xCDu8; 64];
+            let ResponseData::AuthenticatorGetAssertion(ga) = get_assertion_with_ps7(
+                &mut ctap_state,
+                &mut env,
+                cred_id,
+                cbor_map! {
+                    KEY_KH => kh_outer,
+                    KEY_TBS => digest.to_vec(),
+                    KEY_ARGS => args_bytes,
+                },
+                false,
+                None,
+                None,
+            )
+            .unwrap() else {
+                panic!();
+            };
+            let (_, ga_ext) = parse_auth_data_extensions(&ga.auth_data);
+            let sig_der = extract_byte_string(
+                extract_map(extract_map(ga_ext).unwrap()[0].1.clone()).unwrap()[0]
+                    .1
+                    .clone(),
+            )
+            .unwrap();
+            let sig = p521::ecdsa::Signature::from_der(&sig_der).unwrap();
+            assert!(derived_vk.verify_prehash(&digest, &sig).is_ok());
+        }
     }
 }

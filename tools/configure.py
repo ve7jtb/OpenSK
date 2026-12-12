@@ -276,7 +276,7 @@ def sync_mds_metadata_files(
         "largeBlobKey",
         "thirdPartyPayment",
         "previewSign",
-        "previewSign5",
+        "previewSign7",
         "mtc-debug",
     ]
 

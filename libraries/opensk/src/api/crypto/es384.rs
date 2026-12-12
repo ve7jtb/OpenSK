@@ -17,6 +17,7 @@
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use p384::ecdsa::signature::Signer as _;
+use p384::ecdsa::signature::hazmat::PrehashSigner as _;
 
 /// Field coordinate and secret scalar size in bytes for NIST P-384 (384 bits = 48 bytes).
 pub const ES384_FIELD_SIZE: usize = 48;
@@ -52,6 +53,14 @@ impl Es384SecretKey {
     pub fn sign_der(&self, message: &[u8]) -> Vec<u8> {
         let signature: p384::ecdsa::Signature = self.signing_key.sign(message);
         signature.to_der().to_bytes().into_vec()
+    }
+
+    /// Signs a pre-hashed 48-byte SHA-384 digest (`ESP384-split` / `ESP384-split-ARKG`)
+    /// using deterministic ECDSA (RFC 6979) and encodes as ASN.1 DER.
+    #[inline(never)]
+    pub fn sign_prehash_der(&self, prehash: &[u8; ES384_FIELD_SIZE]) -> Option<Vec<u8>> {
+        let signature: p384::ecdsa::Signature = self.signing_key.sign_prehash(prehash).ok()?;
+        Some(signature.to_der().to_bytes().into_vec())
     }
 
     /// Exports the 48-byte big-endian secret scalar.

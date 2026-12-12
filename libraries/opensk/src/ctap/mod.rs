@@ -104,6 +104,9 @@ const ED_FLAG: u8 = 0x80;
 
 // CTAP2 specification section 6 requires that the depth of nested CBOR structures be limited to at most four levels.
 const MAX_CBOR_NESTING_DEPTH: i8 = 4;
+// Outgoing `unsignedExtensionOutputs["previewSign7"][8]` (`[available, ?unavailable]`) uses 5 container levels
+// (`responseMap -> unsignedExtensionOutputs -> "previewSign7" -> [available, ?unavailable] -> [alg...]`).
+const MAX_CBOR_WRITE_NESTING_DEPTH: i8 = 5;
 
 pub const KEEPALIVE_DELAY_MS: usize = 100;
 pub const TOUCH_TIMEOUT_MS: usize = 30000;
@@ -247,14 +250,6 @@ const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     RS256_CRED_PARAM,
 ];
 
-fn get_preferred_cred_param(
-    params: &[PublicKeyCredentialParameter],
-) -> Option<&PublicKeyCredentialParameter> {
-    params
-        .iter()
-        .find(|&param| SUPPORTED_CRED_PARAMS.contains(param))
-}
-
 /// Transports supported by OpenSK.
 ///
 /// An OpenSK library user annotates incoming data with this data type.
@@ -306,7 +301,7 @@ pub fn cbor_read(encoded_cbor: &[u8]) -> CtapResult<cbor::Value> {
 }
 
 pub fn cbor_write(value: cbor::Value, encoded_cbor: &mut Vec<u8>) -> CtapResult<()> {
-    cbor::writer::write_nested(value, encoded_cbor, Some(MAX_CBOR_NESTING_DEPTH))
+    cbor::writer::write_nested(value, encoded_cbor, Some(MAX_CBOR_WRITE_NESTING_DEPTH))
         .map_err(|_e| Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
 }
 
@@ -1003,9 +998,13 @@ impl<E: Env> CtapState<E> {
 
         self.pin_uv_auth_precheck(env, &pin_uv_auth_param, pin_uv_auth_protocol, channel)?;
 
-        // When more algorithms are supported, iterate and pick the first match.
-        let cred_param = get_preferred_cred_param(&pub_key_cred_params)
-            .ok_or(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)?;
+        // When more algorithms are supported, iterate and pick the first match
+        // (honoring `previewSign7` `prioritize-over-parent` when requested).
+        let cred_param = preview_sign::select_parent_cred_param(
+            &pub_key_cred_params,
+            extensions.preview_sign_7.as_ref(),
+        )
+        .ok_or(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)?;
         let algorithm = cred_param.alg;
 
         let rp_id = rp.rp_id;
@@ -1336,15 +1335,15 @@ impl<E: Env> CtapState<E> {
                     Some(selected_format),
                     ep_att,
                 )?;
-                (Some(res.signed_output), res.unsigned_output)
+                (res.signed_output, res.unsigned_output)
             } else {
                 (None, None)
             };
-        let (preview_sign_5_output, preview_sign_5_unsigned) =
-            if let Some(ref ps5_input) = extensions.preview_sign_5 {
-                let res = preview_sign::process_preview_sign_5(
+        let (preview_sign_7_output, preview_sign_7_unsigned) =
+            if let Some(ref ps7_input) = extensions.preview_sign_7 {
+                let res = preview_sign::process_preview_sign_7(
                     env,
-                    ps5_input,
+                    ps7_input,
                     &rp_id_hash,
                     flags,
                     &client_data_hash,
@@ -1352,15 +1351,15 @@ impl<E: Env> CtapState<E> {
                     Some(selected_format),
                     ep_att,
                 )?;
-                (Some(res.signed_output), res.unsigned_output)
+                (res.signed_output, res.unsigned_output)
             } else {
                 (None, None)
             };
         let unsigned_extension_outputs =
-            if preview_sign_unsigned.is_some() || preview_sign_5_unsigned.is_some() {
+            if preview_sign_unsigned.is_some() || preview_sign_7_unsigned.is_some() {
                 Some(cbor_map_options! {
                     "previewSign" => preview_sign_unsigned,
-                    "previewSign5" => preview_sign_5_unsigned,
+                    "previewSign7" => preview_sign_7_unsigned,
                 })
             } else {
                 None
@@ -1371,7 +1370,7 @@ impl<E: Env> CtapState<E> {
             || has_cred_blob_output
             || include_mtc_debug
             || preview_sign_output.is_some()
-            || preview_sign_5_output.is_some();
+            || preview_sign_7_output.is_some();
         if has_extension_output {
             auth_data[32] |= ED_FLAG;
             let hmac_secret_output = if extensions.hmac_secret {
@@ -1465,7 +1464,7 @@ impl<E: Env> CtapState<E> {
                 "hmac-secret" => hmac_secret_output,
                 "previewSign" => preview_sign_output,
                 "minPinLength" => min_pin_length_output,
-                "previewSign5" => preview_sign_5_output,
+                "previewSign7" => preview_sign_7_output,
                 "hmac-secret-mc" => hmac_secret_mc_output,
             };
             cbor_write(extensions_output, &mut auth_data)?;
@@ -1646,18 +1645,18 @@ impl<E: Env> CtapState<E> {
                     None,
                     false,
                 )?;
-                (Some(res.signed_output), res.unsigned_output)
+                (res.signed_output, res.unsigned_output)
             } else {
                 (None, None)
             };
-        let (preview_sign_5_output, preview_sign_5_unsigned) =
-            if let Some(ref ps5_input) = extensions.preview_sign_5 {
+        let (preview_sign_7_output, preview_sign_7_unsigned) =
+            if let Some(ref ps7_input) = extensions.preview_sign_7 {
                 let mut rp_id_hash = [0u8; 32];
                 rp_id_hash.copy_from_slice(&auth_data[..32]);
                 let outer_flags = auth_data[32];
-                let res = preview_sign::process_preview_sign_5(
+                let res = preview_sign::process_preview_sign_7(
                     env,
-                    ps5_input,
+                    ps7_input,
                     &rp_id_hash,
                     outer_flags,
                     &client_data_hash,
@@ -1665,15 +1664,15 @@ impl<E: Env> CtapState<E> {
                     None,
                     false,
                 )?;
-                (Some(res.signed_output), res.unsigned_output)
+                (res.signed_output, res.unsigned_output)
             } else {
                 (None, None)
             };
         let unsigned_extension_outputs =
-            if preview_sign_unsigned.is_some() || preview_sign_5_unsigned.is_some() {
+            if preview_sign_unsigned.is_some() || preview_sign_7_unsigned.is_some() {
                 Some(cbor_map_options! {
                     "previewSign" => preview_sign_unsigned,
-                    "previewSign5" => preview_sign_5_unsigned,
+                    "previewSign7" => preview_sign_7_unsigned,
                 })
             } else {
                 None
@@ -1682,8 +1681,9 @@ impl<E: Env> CtapState<E> {
             || extensions.cred_blob
             || extensions.third_party_payment
             || preview_sign_output.is_some()
-            || preview_sign_5_output.is_some()
+            || preview_sign_7_output.is_some()
         {
+            auth_data[32] |= ED_FLAG;
             let encrypted_output = if let Some(hmac_secret_input) = extensions.hmac_secret {
                 let cred_random = self.generate_cred_random(env, &private_key, has_uv)?;
                 Some(
@@ -1708,10 +1708,12 @@ impl<E: Env> CtapState<E> {
                 "credBlob" => cred_blob,
                 "hmac-secret" => encrypted_output,
                 "previewSign" => preview_sign_output,
-                "previewSign5" => preview_sign_5_output,
+                "previewSign7" => preview_sign_7_output,
                 "thirdPartyPayment" => third_party_payment,
             };
             cbor_write(extensions_output, &mut auth_data)?;
+        } else {
+            auth_data[32] &= !ED_FLAG;
         }
         let large_blob_key = match extensions.large_blob_key {
             Some(true) => credential.large_blob_key,
@@ -1867,7 +1869,10 @@ impl<E: Env> CtapState<E> {
             || extensions.cred_blob
             || extensions.third_party_payment
             || extensions.preview_sign.is_some()
-            || extensions.preview_sign_5.is_some()
+            || extensions
+                .preview_sign_7
+                .as_ref()
+                .is_some_and(|ps7| ps7.has_signed_output())
         {
             flags |= ED_FLAG;
         }
@@ -2051,7 +2056,7 @@ impl<E: Env> CtapState<E> {
             String::from("largeBlobKey"),
             String::from("thirdPartyPayment"),
             String::from("previewSign"),
-            String::from("previewSign5"),
+            String::from("previewSign7"),
         ];
         if supports_mtc {
             extensions.push(String::from("mtc-debug"));
@@ -2372,7 +2377,7 @@ mod test {
                     String::from("largeBlobKey"),
                     String::from("thirdPartyPayment"),
                     String::from("previewSign"),
-                    String::from("previewSign5"),
+                    String::from("previewSign7"),
                 ],
             0x03 => &aaguid[..],
             0x04 => cbor_map_options! {
