@@ -17,7 +17,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use opensk::api::persist::{AAGUID_LENGTH, Attestation, AttestationId, Persist};
-use opensk::ctap::data_formats::{extract_byte_string, extract_map, extract_unsigned};
+use opensk::ctap::data_formats::{
+    extract_array, extract_byte_string, extract_integer, extract_map, extract_unsigned,
+};
 use opensk::ctap::status_code::{Ctap2StatusCode, CtapResult};
 use opensk::ctap::{Channel, cbor_read, cbor_write};
 use opensk::env::Env;
@@ -62,6 +64,8 @@ pub struct VendorConfigureParameters {
     pub attestation_material: Option<Attestation>,
     pub cert_append: Option<Vec<u8>>,
     pub attestation_id: Option<AttestationId>,
+    pub disabled_credential_algorithms: Option<Vec<i64>>,
+    pub disabled_preview_sign_algorithms: Option<Vec<i64>>,
 }
 
 impl TryFrom<Value> for VendorConfigureParameters {
@@ -74,6 +78,8 @@ impl TryFrom<Value> for VendorConfigureParameters {
                 0x02 => attestation_material,
                 0x03 => cert_append,
                 0x04 => attestation_id,
+                0x05 => disabled_credential_algorithms,
+                0x06 => disabled_preview_sign_algorithms,
             } = extract_map(cbor_value)?;
         }
         let aaguid = aaguid.map(extract_byte_string).transpose()?;
@@ -97,11 +103,35 @@ impl TryFrom<Value> for VendorConfigureParameters {
             }
             None => None,
         };
+        let disabled_credential_algorithms = match disabled_credential_algorithms {
+            Some(val) => {
+                let arr = extract_array(val)?;
+                let mut algs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    algs.push(extract_integer(item)?);
+                }
+                Some(algs)
+            }
+            None => None,
+        };
+        let disabled_preview_sign_algorithms = match disabled_preview_sign_algorithms {
+            Some(val) => {
+                let arr = extract_array(val)?;
+                let mut algs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    algs.push(extract_integer(item)?);
+                }
+                Some(algs)
+            }
+            None => None,
+        };
         Ok(VendorConfigureParameters {
             aaguid,
             attestation_material,
             cert_append,
             attestation_id,
+            disabled_credential_algorithms,
+            disabled_preview_sign_algorithms,
         })
     }
 }
@@ -178,6 +208,16 @@ fn process_vendor_configure(
     if let Some(aaguid_bytes) = params.aaguid {
         env.persist().set_aaguid(&aaguid_bytes)?;
         response.aaguid_programmed = true;
+    }
+
+    if let Some(disabled_cred) = params.disabled_credential_algorithms {
+        env.persist()
+            .set_disabled_credential_algorithms(&disabled_cred)?;
+    }
+
+    if let Some(disabled_ps) = params.disabled_preview_sign_algorithms {
+        env.persist()
+            .set_disabled_preview_sign_algorithms(&disabled_ps)?;
     }
 
     Ok(response)

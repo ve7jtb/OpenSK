@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Draft NIST FIPS 206 FN-DSA (Falcon) post-quantum signature algorithms:
-//! - `FN-DSA-512` (`logn = 9`, NIST security level I)
-//! - `FN-DSA-1024` (`logn = 10`, NIST security level V)
+//! Draft NIST FIPS 206 FN-DSA (Falcon) post-quantum signature algorithms
+//! aligned with `draft-ietf-cose-falcon-07`:
+//! - `FN-DSA-512` (`logn = 9`, COSE `-59`, 897B pk, 666B padded sig, NIST security level I)
+//! - `FN-DSA-1024` (`logn = 10`, COSE `-60`, 1793B pk, 1280B padded sig, NIST security level V)
 
 use crate::api::rng::Rng;
 use alloc::vec;

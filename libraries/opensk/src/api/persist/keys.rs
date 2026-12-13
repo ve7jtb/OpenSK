@@ -91,6 +91,12 @@ make_partition! {
     /// Additional shards for enterprise attestation certificates larger than 1023 bytes.
     ENTERPRISE_ATTESTATION_CERTIFICATE_EXTRA_SHARDS = 24..34;
 
+    /// Disabled CTAP2 credential COSE algorithm identifiers (`getInfo.algorithms`).
+    DISABLED_CREDENTIAL_ALGORITHMS = 35;
+
+    /// Disabled `previewSign` / `previewSign7` signing COSE algorithm identifiers.
+    DISABLED_PREVIEW_SIGN_ALGORITHMS = 36;
+
     // This is the persistent key limit:
     // - When adding a (persistent) key above this message, make sure its value is smaller than
     //   NUM_PERSISTENT_KEYS.

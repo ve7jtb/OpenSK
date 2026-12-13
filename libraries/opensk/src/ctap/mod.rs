@@ -216,7 +216,7 @@ pub const FN_DSA_1024_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCreden
     alg: SignatureAlgorithm::FnDsa1024,
 };
 
-const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
+pub const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     ES256_CRED_PARAM,
     #[cfg(feature = "es384")]
     ES384_CRED_PARAM,
@@ -249,6 +249,17 @@ const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     #[cfg(feature = "rs256")]
     RS256_CRED_PARAM,
 ];
+
+/// Returns the currently enabled CTAP2 credential algorithms in preference order,
+/// filtering `SUPPORTED_CRED_PARAMS` against `Persist::disabled_credential_algorithms`.
+pub fn active_cred_params<E: Env>(env: &mut E) -> CtapResult<Vec<PublicKeyCredentialParameter>> {
+    let disabled = env.persist().disabled_credential_algorithms()?;
+    Ok(SUPPORTED_CRED_PARAMS
+        .iter()
+        .filter(|p| !disabled.contains(&(p.alg as i64)))
+        .cloned()
+        .collect())
+}
 
 /// Transports supported by OpenSK.
 ///
@@ -999,9 +1010,13 @@ impl<E: Env> CtapState<E> {
         self.pin_uv_auth_precheck(env, &pin_uv_auth_param, pin_uv_auth_protocol, channel)?;
 
         // When more algorithms are supported, iterate and pick the first match
-        // (honoring `previewSign7` `prioritize-over-parent` when requested).
+        // (honoring dynamically enabled algorithms and `previewSign7` `prioritize-over-parent`).
+        let active_cred = active_cred_params(env)?;
+        let active_ps_algs = preview_sign::active_preview_sign_algs(env)?;
         let cred_param = preview_sign::select_parent_cred_param(
             &pub_key_cred_params,
+            &active_cred,
+            &active_ps_algs,
             extensions.preview_sign_7.as_ref(),
         )
         .ok_or(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)?;
@@ -2077,7 +2092,7 @@ impl<E: Env> CtapState<E> {
                     .map(|c| c as u64),
                 max_credential_id_length: Some(MAX_CREDENTIAL_ID_SIZE as u64),
                 transports: Some(vec![AuthenticatorTransport::Usb]),
-                algorithms: Some(SUPPORTED_CRED_PARAMS.to_vec()),
+                algorithms: Some(active_cred_params(env)?),
                 max_serialized_large_blob_array: Some(
                     env.customization().max_large_blob_array_size() as u64,
                 ),
@@ -7218,5 +7233,145 @@ mod test {
                 _ => panic!("Expected AuthenticatorMakeCredential"),
             }
         }
+    }
+
+    #[test]
+    fn test_dynamic_algorithm_enable_disable() {
+        use sk_cbor::cbor_int;
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::new(&mut env);
+
+        // 1. Disable ES256 (-7) and verify it disappears from getInfo.algorithms
+        //    and MakeCredential for ES256 returns CTAP2_ERR_UNSUPPORTED_ALGORITHM.
+        env.persist()
+            .set_disabled_credential_algorithms(&[SignatureAlgorithm::Es256 as i64])
+            .unwrap();
+
+        let ResponseData::AuthenticatorGetInfo(info) =
+            ctap_state.process_get_info(&mut env).unwrap()
+        else {
+            panic!("Expected AuthenticatorGetInfo");
+        };
+        let advertised = info.algorithms.unwrap();
+        assert!(!advertised.contains(&ES256_CRED_PARAM));
+
+        let make_es256 = AuthenticatorMakeCredentialParameters {
+            client_data_hash: vec![0xAA; 32],
+            rp: PublicKeyCredentialRpEntity {
+                rp_id: String::from("example.com"),
+                rp_name: None,
+                rp_icon: None,
+            },
+            user: PublicKeyCredentialUserEntity {
+                user_id: vec![1, 2, 3, 4],
+                user_name: None,
+                user_display_name: None,
+                user_icon: None,
+            },
+            pub_key_cred_params: vec![ES256_CRED_PARAM],
+            exclude_list: None,
+            extensions: Default::default(),
+            options: MakeCredentialOptions {
+                rk: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+            enterprise_attestation: None,
+            attestation_formats_preference: None,
+        };
+        assert_eq!(
+            ctap_state.process_make_credential(&mut env, make_es256.clone(), DUMMY_CHANNEL),
+            Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM)
+        );
+
+        // 2. Verify disabled credential algorithms survive authenticatorReset.
+        Persist::reset(env.persist()).unwrap();
+        assert_eq!(
+            env.persist().disabled_credential_algorithms().unwrap(),
+            vec![SignatureAlgorithm::Es256 as i64]
+        );
+
+        // 3. Re-enable ES256 and verify it returns in getInfo and MakeCredential succeeds.
+        env.persist()
+            .set_disabled_credential_algorithms(&[])
+            .unwrap();
+        let ResponseData::AuthenticatorGetInfo(info2) =
+            ctap_state.process_get_info(&mut env).unwrap()
+        else {
+            panic!("Expected AuthenticatorGetInfo");
+        };
+        assert!(info2.algorithms.unwrap().contains(&ES256_CRED_PARAM));
+        assert!(
+            ctap_state
+                .process_make_credential(&mut env, make_es256, DUMMY_CHANNEL)
+                .is_ok()
+        );
+
+        // 4. Independently disable ARKG (-65539) while keeping non-ARKG (-9) enabled in previewSign7.
+        env.persist()
+            .set_disabled_preview_sign_algorithms(&[arkg::COSE_ALG_ESP256_SPLIT_ARKG])
+            .unwrap();
+        let active_ps = preview_sign::active_preview_sign_algs(&mut env).unwrap();
+        assert!(!active_ps.contains(&arkg::COSE_ALG_ESP256_SPLIT_ARKG));
+        assert!(active_ps.contains(&arkg::COSE_ALG_ESP256));
+
+        // 5. Verify previewSign7 keygen rejects disabled ARKG (-65539) with errorCode 2
+        //    and omits -65539 from returned support list, while -9 succeeds.
+        let ps7_arkg_input = preview_sign::PreviewSign7Input {
+            kh: None,
+            alg: Some(vec![arkg::COSE_ALG_ESP256_SPLIT_ARKG]),
+            flags: Some(0),
+            tbs: None,
+            args: None,
+            support: false,
+            prioritize_over_parent: false,
+        };
+        let parent_key = PrivateKey::new_ecdsa(&mut env);
+        let arkg_out = preview_sign::process_preview_sign_7(
+            &mut env,
+            &ps7_arkg_input,
+            &[0x11; 32],
+            UP_FLAG,
+            &[0x22; 32],
+            &parent_key,
+            None,
+            false,
+        )
+        .unwrap();
+        let signed_map = arkg_out.signed_output.unwrap().extract_map().unwrap();
+        assert_eq!(
+            signed_map,
+            vec![(
+                cbor_int!(-1),
+                cbor_int!(preview_sign::ERR_UNSUPPORTED_ALGORITHM)
+            )]
+        );
+
+        let ps7_non_arkg_input = preview_sign::PreviewSign7Input {
+            kh: None,
+            alg: Some(vec![arkg::COSE_ALG_ESP256]),
+            flags: Some(0),
+            tbs: None,
+            args: None,
+            support: true,
+            prioritize_over_parent: false,
+        };
+        let non_arkg_out = preview_sign::process_preview_sign_7(
+            &mut env,
+            &ps7_non_arkg_input,
+            &[0x11; 32],
+            UP_FLAG,
+            &[0x22; 32],
+            &parent_key,
+            None,
+            false,
+        )
+        .unwrap();
+        let non_arkg_signed = non_arkg_out.signed_output.unwrap().extract_map().unwrap();
+        assert_eq!(
+            non_arkg_signed,
+            vec![(cbor_int!(3), cbor_int!(arkg::COSE_ALG_ESP256))]
+        );
     }
 }

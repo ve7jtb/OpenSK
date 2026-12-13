@@ -80,10 +80,11 @@ pub const ED448_ALGORITHM: i64 = -53;
 pub const ML_DSA_65_ES384_ALGORITHM: i64 = -56;
 #[cfg(any(test, feature = "pq_composite"))]
 pub const ML_DSA_87_ES384_ALGORITHM: i64 = -57;
+// draft-ietf-cose-falcon-07 §3 Table 3 & §6.1: FN-DSA-512 = -59, FN-DSA-1024 = -60
 #[cfg(any(test, feature = "fndsa"))]
-pub const FN_DSA_512_ALGORITHM: i64 = -60;
+pub const FN_DSA_512_ALGORITHM: i64 = -59;
 #[cfg(any(test, feature = "fndsa"))]
-pub const FN_DSA_1024_ALGORITHM: i64 = -61;
+pub const FN_DSA_1024_ALGORITHM: i64 = -60;
 #[cfg(any(test, feature = "rs256"))]
 pub const RS256_ALGORITHM: i64 = -257;
 #[cfg(any(test, feature = "brainpool"))]

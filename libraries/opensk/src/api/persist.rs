@@ -535,6 +535,56 @@ pub trait Persist {
         self.read_attestation_certificate_for_id(AttestationId::Batch)
     }
 
+    /// Returns the list of dynamically disabled CTAP2 credential COSE algorithm IDs.
+    ///
+    /// Empty (default) means all compiled credential algorithms are enabled.
+    fn disabled_credential_algorithms(&self) -> CtapResult<Vec<i64>> {
+        let Some(bytes) = self.find(keys::DISABLED_CREDENTIAL_ALGORITHMS)? else {
+            return Ok(Vec::new());
+        };
+        Ok(bytes
+            .chunks_exact(8)
+            .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+            .collect())
+    }
+
+    /// Persists the list of dynamically disabled CTAP2 credential COSE algorithm IDs.
+    fn set_disabled_credential_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
+        if algs.is_empty() {
+            return self.remove(keys::DISABLED_CREDENTIAL_ALGORITHMS);
+        }
+        let mut buf = Vec::with_capacity(algs.len() * 8);
+        for &alg in algs {
+            buf.extend_from_slice(&alg.to_le_bytes());
+        }
+        self.insert(keys::DISABLED_CREDENTIAL_ALGORITHMS, &buf)
+    }
+
+    /// Returns the list of dynamically disabled `previewSign` / `previewSign7` COSE algorithm IDs.
+    ///
+    /// Empty (default) means all compiled `previewSign` algorithms are enabled.
+    fn disabled_preview_sign_algorithms(&self) -> CtapResult<Vec<i64>> {
+        let Some(bytes) = self.find(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS)? else {
+            return Ok(Vec::new());
+        };
+        Ok(bytes
+            .chunks_exact(8)
+            .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+            .collect())
+    }
+
+    /// Persists the list of dynamically disabled `previewSign` / `previewSign7` COSE algorithm IDs.
+    fn set_disabled_preview_sign_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
+        if algs.is_empty() {
+            return self.remove(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS);
+        }
+        let mut buf = Vec::with_capacity(algs.len() * 8);
+        for &alg in algs {
+            buf.extend_from_slice(&alg.to_le_bytes());
+        }
+        self.insert(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, &buf)
+    }
+
     fn read_attestation_certificate_for_id(
         &self,
         id: AttestationId,

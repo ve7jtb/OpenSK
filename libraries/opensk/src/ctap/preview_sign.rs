@@ -42,9 +42,7 @@ use crate::ctap::data_formats::{
     extract_unsigned,
 };
 use crate::ctap::status_code::{Ctap2StatusCode, CtapResult};
-use crate::ctap::{
-    AT_FLAG, ED_FLAG, SUPPORTED_CRED_PARAMS, UP_FLAG, UV_FLAG, cbor_read, cbor_write, mtc,
-};
+use crate::ctap::{AT_FLAG, ED_FLAG, UP_FLAG, UV_FLAG, cbor_read, cbor_write, mtc};
 use crate::env::{EcdsaSk, Env, Hkdf, Hmac, Sha};
 use alloc::string::String;
 use alloc::vec;
@@ -364,22 +362,35 @@ pub struct PreviewSignProcessedOutput {
     pub unsigned_output: Option<cbor::Value>,
 }
 
-/// Builds the v7 `previewSignSupport` CBOR array (`[available, ?unavailable]`).
-///
-/// Because all `SUPPORTED_PREVIEW_SIGN_ALGS` are supported with every parent credential algorithm,
-/// `unavailable` is empty and omitted per v7 CDDL (`? unavailable: [+ COSEAlgorithmIdentifier]`).
-pub fn build_support_value() -> cbor::Value {
-    let available_algs: Vec<cbor::Value> = SUPPORTED_PREVIEW_SIGN_ALGS
+/// Returns the currently enabled `previewSign` / `previewSign7` signing algorithms
+/// in preference order, filtering `SUPPORTED_PREVIEW_SIGN_ALGS` against
+/// `Persist::disabled_preview_sign_algorithms`.
+pub fn active_preview_sign_algs<E: Env>(env: &mut E) -> CtapResult<Vec<i64>> {
+    let disabled = env.persist().disabled_preview_sign_algorithms()?;
+    Ok(SUPPORTED_PREVIEW_SIGN_ALGS
         .iter()
-        .map(|&a| cbor::Value::from(a))
-        .collect();
+        .copied()
+        .filter(|alg| !disabled.contains(alg))
+        .collect())
+}
+
+/// Builds the v7 `previewSignSupport` CBOR array (`[available, ?unavailable]`) for `algs`.
+pub fn build_support_value_for_algs(algs: &[i64]) -> cbor::Value {
+    let available_algs: Vec<cbor::Value> = algs.iter().map(|&a| cbor::Value::from(a)).collect();
     cbor_array![cbor::Value::array(available_algs)]
+}
+
+/// Builds the v7 `previewSignSupport` CBOR array (`[available, ?unavailable]`) for all compiled algorithms.
+pub fn build_support_value() -> cbor::Value {
+    build_support_value_for_algs(SUPPORTED_PREVIEW_SIGN_ALGS)
 }
 
 /// Pre-selects the parent credential algorithm in `authenticatorMakeCredential` when
 /// `extensions["previewSign7"]` specifies `prioritize-over-parent: true`.
 pub fn select_parent_cred_param<'a>(
     cred_params: &'a [PublicKeyCredentialParameter],
+    active_cred_params: &[PublicKeyCredentialParameter],
+    active_ps_algs: &[i64],
     ps7_input: Option<&PreviewSign7Input>,
 ) -> Option<&'a PublicKeyCredentialParameter> {
     if let Some(ps7) = ps7_input
@@ -387,10 +398,10 @@ pub fn select_parent_cred_param<'a>(
         && let Some(ref sign_algs) = ps7.alg
     {
         for &candidate_sign_alg in sign_algs {
-            if SUPPORTED_PREVIEW_SIGN_ALGS.contains(&candidate_sign_alg) {
+            if active_ps_algs.contains(&candidate_sign_alg) {
                 for cred_param in cred_params {
                     if cred_param.cred_type == PublicKeyCredentialType::PublicKey
-                        && SUPPORTED_CRED_PARAMS.contains(cred_param)
+                        && active_cred_params.contains(cred_param)
                     {
                         return Some(cred_param);
                     }
@@ -399,7 +410,7 @@ pub fn select_parent_cred_param<'a>(
         }
     }
     cred_params.iter().find(|p| {
-        p.cred_type == PublicKeyCredentialType::PublicKey && SUPPORTED_CRED_PARAMS.contains(p)
+        p.cred_type == PublicKeyCredentialType::PublicKey && active_cred_params.contains(p)
     })
 }
 
@@ -904,13 +915,14 @@ pub fn process_preview_sign_7<E: Env>(
 ) -> CtapResult<PreviewSignProcessedOutput> {
     let (mut cred_secret, mut mac_key) =
         derive_credential_secrets(env, parent_private_key, PREVIEW_SIGN_7_EXT_ID)?;
+    let active_algs = active_preview_sign_algs(env)?;
 
     // 1. Key Generation (`alg` is present)
     if let Some(ref candidate_algs) = input.alg {
         let chosen_alg = candidate_algs
             .iter()
             .copied()
-            .find(|alg| SUPPORTED_PREVIEW_SIGN_ALGS.contains(alg));
+            .find(|alg| active_algs.contains(alg));
 
         let Some(chosen_alg) = chosen_alg else {
             cred_secret.zeroize();
@@ -920,7 +932,7 @@ pub fn process_preview_sign_7<E: Env>(
                     KEY_ERR => ERR_UNSUPPORTED_ALGORITHM,
                 }),
                 unsigned_output: Some(cbor_map! {
-                    KEY_SUPPORT => build_support_value(),
+                    KEY_SUPPORT => build_support_value_for_algs(&active_algs),
                 }),
             });
         };
@@ -1031,7 +1043,9 @@ pub fn process_preview_sign_7<E: Env>(
             PREVIEW_SIGN_7_EXT_ID,
         )?;
 
-        let support_opt = input.support.then(build_support_value);
+        let support_opt = input
+            .support
+            .then(|| build_support_value_for_algs(&active_algs));
         let signed_output = Some(cbor_map! {
             KEY_ALG => chosen_alg,
         });
@@ -1341,7 +1355,7 @@ pub fn process_preview_sign_7<E: Env>(
 
         let unsigned_output = input.support.then(|| {
             cbor_map! {
-                KEY_SUPPORT => build_support_value(),
+                KEY_SUPPORT => build_support_value_for_algs(&active_algs),
             }
         });
         return Ok(PreviewSignProcessedOutput {
@@ -1360,7 +1374,7 @@ pub fn process_preview_sign_7<E: Env>(
     Ok(PreviewSignProcessedOutput {
         signed_output: None,
         unsigned_output: Some(cbor_map! {
-            KEY_SUPPORT => build_support_value(),
+            KEY_SUPPORT => build_support_value_for_algs(&active_algs),
         }),
     })
 }
@@ -1382,10 +1396,11 @@ pub fn process_preview_sign_4<E: Env>(
 
     // 1. Key Generation (`alg` is present in `makeCredential`)
     if let Some(ref candidate_algs) = input.alg {
+        let active_algs = active_preview_sign_algs(env)?;
         let chosen_alg = candidate_algs
             .iter()
             .copied()
-            .find(|alg| SUPPORTED_PREVIEW_SIGN_ALGS.contains(alg));
+            .find(|alg| active_algs.contains(alg));
 
         let Some(chosen_alg) = chosen_alg else {
             cred_secret.zeroize();
@@ -2708,7 +2723,12 @@ mod tests {
         .unwrap();
         assert!(ps7_prio_true.prioritize_over_parent);
         assert_eq!(
-            select_parent_cred_param(&[ES256_CRED_PARAM], Some(&ps7_prio_true)),
+            select_parent_cred_param(
+                &[ES256_CRED_PARAM],
+                crate::ctap::SUPPORTED_CRED_PARAMS,
+                SUPPORTED_PREVIEW_SIGN_ALGS,
+                Some(&ps7_prio_true),
+            ),
             Some(&ES256_CRED_PARAM)
         );
         let mc_prio = make_cred_with_ps7(
