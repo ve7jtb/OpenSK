@@ -261,6 +261,8 @@ mod test {
                 }),
                 cert_append: None,
                 attestation_id: None,
+                disabled_credential_algorithms: None,
+                disabled_preview_sign_algorithms: None,
             })
         );
     }
