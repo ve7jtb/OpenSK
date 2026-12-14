@@ -30,8 +30,9 @@ use hmac::Mac;
 use hmac::digest::FixedOutput;
 use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use p256::ecdsa::signature::{SignatureEncoding, Signer as _};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use sha2::Digest;
+use zeroize::Zeroizing;
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
@@ -77,8 +78,13 @@ impl ecdh::SecretKey for SoftwareEcdhSecretKey {
     type SharedSecret = SoftwareEcdhSharedSecret;
 
     fn random(rng: &mut impl Rng) -> Self {
-        let secret_key = p256::SecretKey::random(rng);
-        Self { secret_key }
+        let mut candidate = Zeroizing::new([0u8; EC_FIELD_SIZE]);
+        loop {
+            rng.fill_bytes(&mut *candidate);
+            if let Ok(secret_key) = p256::SecretKey::from_slice(&*candidate) {
+                return Self { secret_key };
+            }
+        }
     }
 
     fn from_bytes(bytes: &[u8; EC_FIELD_SIZE]) -> Option<Self> {
@@ -106,14 +112,16 @@ pub struct SoftwareEcdhPublicKey {
 
 impl ecdh::PublicKey for SoftwareEcdhPublicKey {
     fn from_coordinates(x: &[u8; EC_FIELD_SIZE], y: &[u8; EC_FIELD_SIZE]) -> Option<Self> {
-        let encoded_point: p256::EncodedPoint =
-            p256::EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-        let public_key = p256::PublicKey::from_sec1_bytes(encoded_point.as_bytes()).ok()?;
+        let mut sec1 = [0u8; 1 + 2 * EC_FIELD_SIZE];
+        sec1[0] = 0x04;
+        sec1[1..1 + EC_FIELD_SIZE].copy_from_slice(x);
+        sec1[1 + EC_FIELD_SIZE..].copy_from_slice(y);
+        let public_key = p256::PublicKey::from_sec1_bytes(&sec1).ok()?;
         Some(Self { public_key })
     }
 
     fn to_coordinates(&self, x: &mut [u8; EC_FIELD_SIZE], y: &mut [u8; EC_FIELD_SIZE]) {
-        let point = self.public_key.to_encoded_point(false);
+        let point = self.public_key.to_sec1_point(false);
         x.copy_from_slice(point.x().unwrap());
         y.copy_from_slice(point.y().unwrap());
     }
@@ -144,8 +152,13 @@ impl ec_signing::EcSecretKey for SoftwareEcdsaSecretKey {
     type Signature = SoftwareEcdsaSignature;
 
     fn random(rng: &mut impl Rng) -> Self {
-        let signing_key = p256::ecdsa::SigningKey::random(rng);
-        SoftwareEcdsaSecretKey { signing_key }
+        let mut candidate = Zeroizing::new([0u8; EC_FIELD_SIZE]);
+        loop {
+            rng.fill_bytes(&mut *candidate);
+            if let Ok(signing_key) = p256::ecdsa::SigningKey::from_slice(&*candidate) {
+                return SoftwareEcdsaSecretKey { signing_key };
+            }
+        }
     }
 
     fn public_key(&self) -> Self::PublicKey {
@@ -181,7 +194,7 @@ impl ec_signing::EcPublicKey for SoftwareEcdsaPublicKey {
     type Signature = SoftwareEcdsaSignature;
 
     fn to_coordinates(&self, x: &mut [u8; EC_FIELD_SIZE], y: &mut [u8; EC_FIELD_SIZE]) {
-        let point = self.verifying_key.to_encoded_point(false);
+        let point = self.verifying_key.to_sec1_point(false);
         x.copy_from_slice(point.x().unwrap());
         y.copy_from_slice(point.y().unwrap());
     }

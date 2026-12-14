@@ -2178,16 +2178,15 @@ mod tests {
         pk_bl_sec1[33..65].copy_from_slice(&y_bl);
 
         // Compute derived child public key `pk_derived = pk_bl + [tau]*G` using p256
-        use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
-        let bl_point = p256::ProjectivePoint::from_encoded_point(
-            &p256::EncodedPoint::from_bytes(pk_bl_sec1).unwrap(),
-        )
-        .unwrap();
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let bl_point = p256::PublicKey::from_sec1_bytes(&pk_bl_sec1)
+            .unwrap()
+            .to_projective();
         let tau_sk = p256::SecretKey::from_slice(&tau).unwrap();
         let tau_point = tau_sk.public_key().to_projective();
         let derived_point = (bl_point + tau_point).to_affine();
         let derived_vk =
-            p256::ecdsa::VerifyingKey::from_encoded_point(&derived_point.to_encoded_point(false))
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(derived_point.to_sec1_point(false).as_bytes())
                 .unwrap();
 
         // Sign with ARKG via `getAssertion`
@@ -3283,10 +3282,7 @@ mod tests {
         use hmac::{Hmac as RustCryptoHmac, Mac as _};
         use p384::ecdsa::signature::Verifier as _;
         use p384::ecdsa::signature::hazmat::PrehashVerifier as _;
-        use p384::elliptic_curve::sec1::ToEncodedPoint as _;
-        use p521::ecdsa::signature::Verifier as _;
-        use p521::ecdsa::signature::hazmat::PrehashVerifier as _;
-        use p521::elliptic_curve::sec1::ToSec1Point as _;
+        use p384::elliptic_curve::sec1::ToSec1Point as _;
         use sha2::{Digest, Sha384, Sha512};
 
         let mut env = TestEnv::default();
@@ -3531,7 +3527,7 @@ mod tests {
                 b"ARKG-KEM-ECDH-KG.ARKG-ECDH.ARKG-P384",
             ))
             .unwrap();
-            let c_prime = sk_eph.public_key().to_encoded_point(false);
+            let c_prime = sk_eph.public_key().to_sec1_point(false);
             let c_prime_bytes = c_prime.as_bytes();
 
             let mut kem_sec1 = vec![0x04];
@@ -3540,7 +3536,7 @@ mod tests {
             let pk_kem = p384::PublicKey::from_sec1_bytes(&kem_sec1).unwrap();
             let shared_pt =
                 (pk_kem.to_projective() * sk_eph.to_nonzero_scalar().as_ref()).to_affine();
-            let k_prime = shared_pt.to_encoded_point(false);
+            let k_prime = shared_pt.to_sec1_point(false);
             let hk = RustCryptoHkdf::<Sha384>::new(None, k_prime.x().unwrap());
 
             let mut mac_info =
@@ -3571,7 +3567,7 @@ mod tests {
             let derived_pt =
                 (pk_bl.to_projective() + tau_sk.public_key().to_projective()).to_affine();
             let derived_vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(
-                derived_pt.to_encoded_point(false).as_bytes(),
+                derived_pt.to_sec1_point(false).as_bytes(),
             )
             .unwrap();
 

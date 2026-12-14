@@ -17,8 +17,8 @@
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use core::convert::TryInto;
-use crypto_bigint::modular::runtime_mod::{DynResidue, DynResidueParams};
-use crypto_bigint::{Concat, Encoding, Limb, Uint};
+use crypto_bigint::modular::{FixedMontyForm as MontyForm, FixedMontyParams as MontyParams};
+use crypto_bigint::{Limb, Odd, Uint};
 use sha2::{Digest, Sha256};
 
 pub const RS256_MODULUS_SIZE: usize = 256;
@@ -27,8 +27,8 @@ pub const RS256_SEED_SIZE: usize = 32;
 pub const RS256_EXPORT_SIZE: usize = 36; // seed(32) + delta_p(2) + delta_q(2)
 pub const RS256_PUBLIC_EXPONENT: [u8; 3] = [0x01, 0x00, 0x01]; // 65537
 
-pub const LIMBS_1024: usize = 1024 / Limb::BITS;
-pub const LIMBS_2048: usize = 2048 / Limb::BITS;
+pub const LIMBS_1024: usize = 1024 / (Limb::BITS as usize);
+pub const LIMBS_2048: usize = 2048 / (Limb::BITS as usize);
 pub type U1024 = Uint<LIMBS_1024>;
 pub type U2048 = Uint<LIMBS_2048>;
 
@@ -184,18 +184,18 @@ fn miller_rabin(p: &U1024) -> bool {
     let p_minus_1 = p.wrapping_sub(&U1024::ONE);
     let s = p_minus_1.trailing_zeros();
     let d = p_minus_1.shr_vartime(s);
-    let params = DynResidueParams::new(p);
+    let params = MontyParams::new(Odd::new(*p).unwrap());
 
     const BASES: [u32; 4] = [2, 3, 5, 7];
     for &base in &BASES {
-        let base_res = DynResidue::new(&U1024::from(base), params);
+        let base_res = MontyForm::new(&U1024::from(base), &params);
         let mut x = base_res.pow_bounded_exp(&d, 1024 - s).retrieve();
         if x == U1024::ONE || x == p_minus_1 {
             continue;
         }
         let mut passed_round = false;
         for _ in 0..s - 1 {
-            let res_x = DynResidue::new(&x, params);
+            let res_x = MontyForm::new(&x, &params);
             x = (res_x * res_x).retrieve();
             if x == p_minus_1 {
                 passed_round = true;
@@ -355,8 +355,7 @@ impl Rs256SecretKey {
         let p = p0.wrapping_add(&U1024::from((delta_p as u64) * 2));
         let q = q0.wrapping_add(&U1024::from((delta_q as u64) * 2));
 
-        let (lo, hi) = p.mul_wide(&q);
-        let n: U2048 = Concat::concat(&hi, &lo);
+        let n: U2048 = p.concatenating_mul(&q);
         let mut n_bytes = [0u8; RS256_MODULUS_SIZE];
         n_bytes.copy_from_slice(n.to_be_bytes().as_ref());
 
@@ -389,11 +388,11 @@ impl Rs256SecretKey {
         let dp = mod_inv_e(&p);
         let dq = mod_inv_e(&q);
 
-        let p_params = DynResidueParams::new(&p);
-        let q_params = DynResidueParams::new(&q);
+        let p_params = MontyParams::new(Odd::new(p).unwrap());
+        let q_params = MontyParams::new(Odd::new(q).unwrap());
 
         // q_inv = q^(p - 2) mod p via Fermat's Little Theorem.
-        let q_inv = DynResidue::new(&q, p_params)
+        let q_inv = MontyForm::new(&q, &p_params)
             .pow(&p.wrapping_sub(&U1024::from(2u32)))
             .retrieve();
 
@@ -419,8 +418,8 @@ impl Rs256SecretKey {
         } else {
             m_lo
         };
-        let res_m_p = (DynResidue::new(&m_hi, p_params) * DynResidue::new(&rp, p_params))
-            + DynResidue::new(&m_lo_p, p_params);
+        let res_m_p = (MontyForm::new(&m_hi, &p_params) * MontyForm::new(&rp, &p_params))
+            + MontyForm::new(&m_lo_p, &p_params);
         let m_p = res_m_p.retrieve();
 
         let rq = (!q).wrapping_add(&U1024::ONE);
@@ -429,13 +428,13 @@ impl Rs256SecretKey {
         } else {
             m_lo
         };
-        let res_m_q = (DynResidue::new(&m_hi, q_params) * DynResidue::new(&rq, q_params))
-            + DynResidue::new(&m_lo_q, q_params);
+        let res_m_q = (MontyForm::new(&m_hi, &q_params) * MontyForm::new(&rq, &q_params))
+            + MontyForm::new(&m_lo_q, &q_params);
         let m_q = res_m_q.retrieve();
 
         // 4. CRT Modular Exponentiations: s_p = m_p^dp mod p, s_q = m_q^dq mod q.
-        let sp = DynResidue::new(&m_p, p_params).pow(&dp).retrieve();
-        let sq = DynResidue::new(&m_q, q_params).pow(&dq).retrieve();
+        let sp = MontyForm::new(&m_p, &p_params).pow(&dp).retrieve();
+        let sq = MontyForm::new(&m_q, &q_params).pow(&dq).retrieve();
 
         // 5. Garner's formula: h = (s_p - s_q) * q_inv mod p.
         let diff = if sp >= sq {
@@ -443,12 +442,11 @@ impl Rs256SecretKey {
         } else {
             p.wrapping_sub(&sq.wrapping_sub(&sp))
         };
-        let h = (DynResidue::new(&diff, p_params) * DynResidue::new(&q_inv, p_params)).retrieve();
+        let h = (MontyForm::new(&diff, &p_params) * MontyForm::new(&q_inv, &p_params)).retrieve();
 
         // 6. Combine: s = s_q + h * q.
-        let (lo, hi) = h.mul_wide(&q);
-        let hq: U2048 = Concat::concat(&hi, &lo);
-        let sq_2048: U2048 = Concat::concat(&U1024::ZERO, &sq);
+        let hq: U2048 = h.concatenating_mul(&q);
+        let sq_2048: U2048 = sq.resize();
         let s = hq.wrapping_add(&sq_2048);
 
         s.to_be_bytes().as_ref().to_vec()
@@ -479,8 +477,7 @@ impl Rs256SecretKey {
         let p = p0.wrapping_add(&U1024::from((delta_p as u64) * 2));
         let q = q0.wrapping_add(&U1024::from((delta_q as u64) * 2));
 
-        let (lo, hi) = p.mul_wide(&q);
-        let n: U2048 = Concat::concat(&hi, &lo);
+        let n: U2048 = p.concatenating_mul(&q);
         let mut n_bytes = [0u8; RS256_MODULUS_SIZE];
         n_bytes.copy_from_slice(n.to_be_bytes().as_ref());
 
@@ -520,8 +517,8 @@ mod tests {
         let n = U2048::from_be_slice(&n_bytes);
         let s = U2048::from_be_slice(&sig);
 
-        let n_params = DynResidueParams::new(&n);
-        let s_res = DynResidue::new(&s, n_params);
+        let n_params = MontyParams::new(Odd::new(n).unwrap());
+        let s_res = MontyForm::new(&s, &n_params);
         let recovered_em_u2048 = s_res.pow(&U2048::from(65537u32)).retrieve();
         let recovered_em = recovered_em_u2048.to_be_bytes();
 

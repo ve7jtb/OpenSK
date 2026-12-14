@@ -18,6 +18,7 @@ use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use p384::ecdsa::signature::Signer as _;
 use p384::ecdsa::signature::hazmat::PrehashSigner as _;
+use zeroize::Zeroizing;
 
 /// Field coordinate and secret scalar size in bytes for NIST P-384 (384 bits = 48 bytes).
 pub const ES384_FIELD_SIZE: usize = 48;
@@ -32,15 +33,19 @@ impl Es384SecretKey {
     /// Generates a new random P-384 ECDSA signing key.
     #[inline(never)]
     pub fn random(rng: &mut impl Rng) -> Self {
-        let signing_key = p384::ecdsa::SigningKey::random(rng);
-        Self { signing_key }
+        let mut candidate = Zeroizing::new([0u8; ES384_FIELD_SIZE]);
+        loop {
+            rng.fill_bytes(&mut *candidate);
+            if let Ok(signing_key) = p384::ecdsa::SigningKey::from_slice(&*candidate) {
+                return Self { signing_key };
+            }
+        }
     }
 
     /// Returns the 48-byte big-endian `(x, y)` affine coordinates of the public key.
     #[inline(never)]
     pub fn public_key_coordinates(&self) -> ([u8; ES384_FIELD_SIZE], [u8; ES384_FIELD_SIZE]) {
-        let verifying_key = p384::ecdsa::VerifyingKey::from(&self.signing_key);
-        let point = verifying_key.to_encoded_point(false);
+        let point = self.signing_key.verifying_key().to_sec1_point(false);
         let mut x = [0u8; ES384_FIELD_SIZE];
         let mut y = [0u8; ES384_FIELD_SIZE];
         x.copy_from_slice(point.x().unwrap());
@@ -92,9 +97,11 @@ mod tests {
         assert_eq!(sk, sk2);
 
         let (x, y) = sk.public_key_coordinates();
-        let encoded_point =
-            p384::EncodedPoint::from_affine_coordinates((&x).into(), (&y).into(), false);
-        let vk = p384::ecdsa::VerifyingKey::from_encoded_point(&encoded_point).unwrap();
+        let mut sec1 = [0u8; 1 + 2 * ES384_FIELD_SIZE];
+        sec1[0] = 0x04;
+        sec1[1..1 + ES384_FIELD_SIZE].copy_from_slice(&x);
+        sec1[1 + ES384_FIELD_SIZE..].copy_from_slice(&y);
+        let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
 
         let msg = b"CTAP2 ES384 test message";
         let der = sk.sign_der(msg);

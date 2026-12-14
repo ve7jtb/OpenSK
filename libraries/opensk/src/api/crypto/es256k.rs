@@ -17,6 +17,7 @@
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use k256::ecdsa::signature::Signer as _;
+use zeroize::Zeroizing;
 
 /// Field coordinate and secret scalar size in bytes for SECP256k1 (256 bits = 32 bytes).
 pub const ES256K_FIELD_SIZE: usize = 32;
@@ -31,15 +32,19 @@ impl Es256kSecretKey {
     /// Generates a new random SECP256k1 ECDSA signing key.
     #[inline(never)]
     pub fn random(rng: &mut impl Rng) -> Self {
-        let signing_key = k256::ecdsa::SigningKey::random(rng);
-        Self { signing_key }
+        let mut candidate = Zeroizing::new([0u8; ES256K_FIELD_SIZE]);
+        loop {
+            rng.fill_bytes(&mut *candidate);
+            if let Ok(signing_key) = k256::ecdsa::SigningKey::from_slice(&*candidate) {
+                return Self { signing_key };
+            }
+        }
     }
 
     /// Returns the 32-byte big-endian `(x, y)` affine coordinates of the public key.
     #[inline(never)]
     pub fn public_key_coordinates(&self) -> ([u8; ES256K_FIELD_SIZE], [u8; ES256K_FIELD_SIZE]) {
-        let verifying_key = k256::ecdsa::VerifyingKey::from(&self.signing_key);
-        let point = verifying_key.to_encoded_point(false);
+        let point = self.signing_key.verifying_key().to_sec1_point(false);
         let mut x = [0u8; ES256K_FIELD_SIZE];
         let mut y = [0u8; ES256K_FIELD_SIZE];
         x.copy_from_slice(point.x().unwrap());
@@ -94,9 +99,11 @@ mod tests {
         assert_eq!(sk, sk2);
 
         let (x, y) = sk.public_key_coordinates();
-        let encoded_point =
-            k256::EncodedPoint::from_affine_coordinates((&x).into(), (&y).into(), false);
-        let vk = k256::ecdsa::VerifyingKey::from_encoded_point(&encoded_point).unwrap();
+        let mut sec1 = [0u8; 1 + 2 * ES256K_FIELD_SIZE];
+        sec1[0] = 0x04;
+        sec1[1..1 + ES256K_FIELD_SIZE].copy_from_slice(&x);
+        sec1[1 + ES256K_FIELD_SIZE..].copy_from_slice(&y);
+        let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
 
         let msg = b"CTAP2 ES256K test message";
         let der = sk.sign_der(msg);

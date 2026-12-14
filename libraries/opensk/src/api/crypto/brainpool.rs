@@ -46,8 +46,8 @@ use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{Ordering, compiler_fence};
-use crypto_bigint::modular::constant_mod::Residue;
-use crypto_bigint::{Encoding, Limb, U384, U512, Uint, impl_modulus};
+use crypto_bigint::modular::ConstMontyForm;
+use crypto_bigint::{const_monty_params, Limb, U384, U512, Uint};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha384, Sha512};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
@@ -71,7 +71,7 @@ fn ct_in_range_1_to_max_exclusive<const LIMBS: usize>(
     max: &Uint<LIMBS>,
 ) -> Choice {
     let is_nonzero = !val.ct_eq(&Uint::<LIMBS>::ZERO);
-    let (_, borrow) = val.sbb(max, Limb::ZERO);
+    let (_, borrow) = val.borrowing_sub(max, Limb::ZERO);
     let is_lt_max = !borrow.ct_eq(&Limb::ZERO);
     is_nonzero & is_lt_max
 }
@@ -209,21 +209,21 @@ macro_rules! define_brainpool_curve {
         pub mod $mod_name {
             use super::*;
 
-            impl_modulus!(FieldMod, $Uint, $P_HEX);
-            impl_modulus!(ScalarMod, $Uint, $N_HEX);
+            const_monty_params!(FieldMod, $Uint, $P_HEX);
+            const_monty_params!(ScalarMod, $Uint, $N_HEX);
 
-            type Fe = Residue<FieldMod, { <$Uint>::LIMBS }>;
-            type Sc = Residue<ScalarMod, { <$Uint>::LIMBS }>;
+            type Fe = ConstMontyForm<FieldMod, { <$Uint>::LIMBS }>;
+            type Sc = ConstMontyForm<ScalarMod, { <$Uint>::LIMBS }>;
 
             const CURVE_P: $Uint = <$Uint>::from_be_hex($P_HEX);
             const CURVE_N: $Uint = <$Uint>::from_be_hex($N_HEX);
             const CURVE_N_HALF: $Uint = <$Uint>::from_be_hex($N_HALF_HEX);
 
-            const FE_A: Fe = Residue::new(&<$Uint>::from_be_hex($A_HEX));
-            const FE_B: Fe = Residue::new(&<$Uint>::from_be_hex($B_HEX));
-            const FE_B3: Fe = Residue::new(&<$Uint>::from_be_hex($B3_HEX));
-            const FE_GX: Fe = Residue::new(&<$Uint>::from_be_hex($GX_HEX));
-            const FE_GY: Fe = Residue::new(&<$Uint>::from_be_hex($GY_HEX));
+            const FE_A: Fe = Fe::new(&<$Uint>::from_be_hex($A_HEX));
+            const FE_B: Fe = Fe::new(&<$Uint>::from_be_hex($B_HEX));
+            const FE_B3: Fe = Fe::new(&<$Uint>::from_be_hex($B3_HEX));
+            const FE_GX: Fe = Fe::new(&<$Uint>::from_be_hex($GX_HEX));
+            const FE_GY: Fe = Fe::new(&<$Uint>::from_be_hex($GY_HEX));
 
             #[derive(Clone, Copy)]
             struct ProjectivePoint {
@@ -372,10 +372,11 @@ macro_rules! define_brainpool_curve {
 
                 /// Converts to affine coordinates `(x, y)` in `[0, p - 1]`, or `None` if identity.
                 fn to_affine(self) -> Option<($Uint, $Uint)> {
-                    let (z_inv, is_some) = self.z.invert();
-                    if !bool::from(is_some) {
+                    let z_inv_opt = self.z.invert();
+                    if !bool::from(z_inv_opt.is_some()) {
                         return None;
                     }
+                    let z_inv = z_inv_opt.unwrap();
                     let ax = (self.x * z_inv).retrieve();
                     let ay = (self.y * z_inv).retrieve();
                     Some((ax, ay))
@@ -673,10 +674,11 @@ macro_rules! define_brainpool_curve {
                     let k_sc = Sc::new(&k_uint);
                     zeroize_uint(&mut k_uint);
                     let u_sc = k_sc * b_sc;
-                    let (u_inv, is_inv) = u_sc.invert();
-                    if !bool::from(is_inv) {
+                    let u_inv_opt = u_sc.invert();
+                    if !bool::from(u_inv_opt.is_some()) {
                         return None;
                     }
+                    let u_inv = u_inv_opt.unwrap();
 
                     let bz_sc = b_sc * z_sc;
                     let br_sc = b_sc * r_sc;
@@ -687,7 +689,7 @@ macro_rules! define_brainpool_curve {
                     }
 
                     // Constant-time low-S normalization (`s <= (n - 1) / 2`).
-                    let (_, borrow) = CURVE_N_HALF.sbb(&s_uint, Limb::ZERO);
+                    let (_, borrow) = CURVE_N_HALF.borrowing_sub(&s_uint, Limb::ZERO);
                     let is_high_s = !borrow.ct_eq(&Limb::ZERO);
                     let neg_s = CURVE_N.wrapping_sub(&s_uint);
                     let s_norm = <$Uint>::conditional_select(&s_uint, &neg_s, is_high_s);
@@ -763,10 +765,11 @@ macro_rules! define_brainpool_curve {
                     let z_sc = Sc::new(&<$Uint>::from_be_slice(&digest));
                     let r_sc = Sc::new(&r_uint);
                     let s_sc = Sc::new(&s_uint);
-                    let (w_sc, is_inv) = s_sc.invert();
-                    if !bool::from(is_inv) {
+                    let w_sc_opt = s_sc.invert();
+                    if !bool::from(w_sc_opt.is_some()) {
                         return false;
                     }
+                    let w_sc = w_sc_opt.unwrap();
 
                     let u1_bytes = (z_sc * w_sc).retrieve().to_be_bytes();
                     let u2_bytes = (r_sc * w_sc).retrieve().to_be_bytes();

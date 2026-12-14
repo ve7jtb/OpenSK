@@ -29,18 +29,18 @@ hmac = { version = "0.12.1", default-features = false, optional = true }
 hkdf = { version = "0.12.3", default-features = false, optional = true }
 aes = { version = "0.8.2", default-features = false }
 cbc = { version = "0.1.2", default-features = false }
-crypto-bigint = { version = "0.5.5", default-features = false, optional = true }
+crypto-bigint = { version = "0.7.12", default-features = false, optional = true }
 zeroize = { version = "1.5.7", features = ["derive"] }
 wasefire-store = { version = "0.2.4", optional = true }
 
 [dependencies.p256]
-version = "0.13.0"
+version = "0.14.0"
 default-features = false
 features = ["alloc", "ecdh", "ecdsa"]
 optional = true
 
 [dependencies.p384]
-version = "0.13.0"
+version = "0.14.0"
 default-features = false
 features = ["alloc", "ecdsa"]
 optional = true
@@ -52,7 +52,7 @@ features = ["alloc", "ecdsa"]
 optional = true
 
 [dependencies.k256]
-version = "0.13.0"
+version = "0.14.0"
 default-features = false
 features = ["alloc", "ecdsa"]
 optional = true

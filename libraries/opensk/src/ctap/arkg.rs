@@ -701,7 +701,7 @@ pub fn derive_private_key_p384(
     use hkdf::Hkdf as RustCryptoHkdf;
     use hmac::{Hmac as RustCryptoHmac, Mac as _};
     use p384::elliptic_curve::Group as _;
-    use p384::elliptic_curve::sec1::ToEncodedPoint as _;
+    use p384::elliptic_curve::sec1::ToSec1Point as _;
     use sha2::Sha384;
     use subtle::ConstantTimeEq as _;
 
@@ -720,7 +720,7 @@ pub fn derive_private_key_p384(
     if bool::from(shared_proj.is_identity()) {
         return None;
     }
-    let shared_encoded = shared_proj.to_affine().to_encoded_point(false);
+    let shared_encoded = shared_proj.to_affine().to_sec1_point(false);
     let mut k_prime = [0u8; ES384_FIELD_SIZE];
     k_prime.copy_from_slice(shared_encoded.x()?);
 
