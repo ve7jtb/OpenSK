@@ -33,3 +33,21 @@ jobs:
           enable-cache: true
       - run: ./setup.sh
       - run: ./run_desktop_tests.sh
+
+  security-audit:
+    name: Cargo Audit (RUSTSEC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit root Cargo.lock
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          lockfile-path: Cargo.lock
+      - name: Audit libraries/opensk/Cargo.lock
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          lockfile-path: libraries/opensk/Cargo.lock
