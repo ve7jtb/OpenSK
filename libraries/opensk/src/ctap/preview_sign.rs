@@ -2185,9 +2185,10 @@ mod tests {
         let tau_sk = p256::SecretKey::from_slice(&tau).unwrap();
         let tau_point = tau_sk.public_key().to_projective();
         let derived_point = (bl_point + tau_point).to_affine();
-        let derived_vk =
-            p256::ecdsa::VerifyingKey::from_sec1_bytes(derived_point.to_sec1_point(false).as_bytes())
-                .unwrap();
+        let derived_vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(
+            derived_point.to_sec1_point(false).as_bytes(),
+        )
+        .unwrap();
 
         // Sign with ARKG via `getAssertion`
         let mut args_bytes = Vec::new();

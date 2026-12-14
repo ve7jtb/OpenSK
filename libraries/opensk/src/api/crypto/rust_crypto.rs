@@ -32,9 +32,9 @@ use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use p256::ecdsa::signature::{SignatureEncoding, Signer as _};
 use p256::elliptic_curve::sec1::ToSec1Point;
 use sha2::Digest;
-use zeroize::Zeroizing;
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
+use zeroize::Zeroizing;
 
 // To be able to support hardware cryptography, we want to make sure we never compute multiple
 // sha256 in parallel. Note that calling `digest` or `digest_mut` is statically correct.

@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{Ordering, compiler_fence};
 use crypto_bigint::modular::ConstMontyForm;
-use crypto_bigint::{const_monty_params, Limb, U384, U512, Uint};
+use crypto_bigint::{Limb, U384, U512, Uint, const_monty_params};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha384, Sha512};
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
