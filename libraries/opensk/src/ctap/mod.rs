@@ -1977,7 +1977,8 @@ impl<E: Env> CtapState<E> {
         self.assertion_response(env, credential, assertion_input, None, true)
     }
 
-    fn process_get_info(&self, env: &mut E) -> CtapResult<ResponseData> {
+    /// Builds the authoritative CTAP2 `authenticatorGetInfo` response for the current authenticator state.
+    pub fn get_info(&self, env: &mut E) -> CtapResult<AuthenticatorGetInfoResponse> {
         let has_always_uv = storage::has_always_uv(env)?;
         #[cfg_attr(not(feature = "ctap1"), allow(unused_mut))]
         let mut versions = vec![
@@ -2077,60 +2078,58 @@ impl<E: Env> CtapState<E> {
             extensions.push(String::from("mtc-debug"));
         }
 
-        Ok(ResponseData::AuthenticatorGetInfo(
-            AuthenticatorGetInfoResponse {
-                versions,
-                extensions: Some(extensions),
-                aaguid: env.persist().aaguid()?,
-                options: Some(options),
-                max_msg_size: Some(env.customization().max_msg_size() as u64),
-                // The order implies preference. We favor the new V2.
-                pin_protocols: Some(pin_protocols),
-                max_credential_count_in_list: env
-                    .customization()
-                    .max_credential_count_in_list()
-                    .map(|c| c as u64),
-                max_credential_id_length: Some(MAX_CREDENTIAL_ID_SIZE as u64),
-                transports: Some(vec![AuthenticatorTransport::Usb]),
-                algorithms: Some(active_cred_params(env)?),
-                max_serialized_large_blob_array: Some(
-                    env.customization().max_large_blob_array_size() as u64,
-                ),
-                force_pin_change: Some(env.persist().has_force_pin_change()?),
-                min_pin_length: storage::min_pin_length(env)?,
-                firmware_version: env.firmware_version(),
-                max_cred_blob_length: Some(env.customization().max_cred_blob_length() as u64),
-                max_rp_ids_for_set_min_pin_length: Some(
-                    env.customization().max_rp_ids_length() as u64
-                ),
-                #[cfg(feature = "fingerprint")]
-                preferred_platform_uv_attempts: Some(
-                    env.customization().preferred_platform_uv_attempts() as u64,
-                ),
-                #[cfg(not(feature = "fingerprint"))]
-                preferred_platform_uv_attempts: None,
-                // https://fidoalliance.org/specs/common-specs/fido-registry-v2.2-ps-20220523.html#user-verification-methods
-                #[cfg(feature = "fingerprint")]
-                uv_modality: Some(0x02),
-                #[cfg(not(feature = "fingerprint"))]
-                uv_modality: None,
-                certifications: None,
-                remaining_discoverable_credentials: Some(
-                    storage::remaining_credentials(env)? as u64
-                ),
-                attestation_formats: Some(attestation_formats),
-                enc_identifier,
-                enc_cred_store_state,
-                #[cfg(feature = "config_command")]
-                authenticator_config_commands: Some(if has_enterprise_attestation {
-                    vec![0x01, 0x02, 0x03]
-                } else {
-                    vec![0x02, 0x03]
-                }),
-                #[cfg(not(feature = "config_command"))]
-                authenticator_config_commands: None,
-            },
-        ))
+        Ok(AuthenticatorGetInfoResponse {
+            versions,
+            extensions: Some(extensions),
+            aaguid: env.persist().aaguid()?,
+            options: Some(options),
+            max_msg_size: Some(env.customization().max_msg_size() as u64),
+            // The order implies preference. We favor the new V2.
+            pin_protocols: Some(pin_protocols),
+            max_credential_count_in_list: env
+                .customization()
+                .max_credential_count_in_list()
+                .map(|c| c as u64),
+            max_credential_id_length: Some(MAX_CREDENTIAL_ID_SIZE as u64),
+            transports: Some(vec![AuthenticatorTransport::Usb]),
+            algorithms: Some(active_cred_params(env)?),
+            max_serialized_large_blob_array: Some(
+                env.customization().max_large_blob_array_size() as u64
+            ),
+            force_pin_change: Some(env.persist().has_force_pin_change()?),
+            min_pin_length: storage::min_pin_length(env)?,
+            firmware_version: env.firmware_version(),
+            max_cred_blob_length: Some(env.customization().max_cred_blob_length() as u64),
+            max_rp_ids_for_set_min_pin_length: Some(env.customization().max_rp_ids_length() as u64),
+            #[cfg(feature = "fingerprint")]
+            preferred_platform_uv_attempts: Some(
+                env.customization().preferred_platform_uv_attempts() as u64,
+            ),
+            #[cfg(not(feature = "fingerprint"))]
+            preferred_platform_uv_attempts: None,
+            // https://fidoalliance.org/specs/common-specs/fido-registry-v2.2-ps-20220523.html#user-verification-methods
+            #[cfg(feature = "fingerprint")]
+            uv_modality: Some(0x02),
+            #[cfg(not(feature = "fingerprint"))]
+            uv_modality: None,
+            certifications: None,
+            remaining_discoverable_credentials: Some(storage::remaining_credentials(env)? as u64),
+            attestation_formats: Some(attestation_formats),
+            enc_identifier,
+            enc_cred_store_state,
+            #[cfg(feature = "config_command")]
+            authenticator_config_commands: Some(if has_enterprise_attestation {
+                vec![0x01, 0x02, 0x03]
+            } else {
+                vec![0x02, 0x03]
+            }),
+            #[cfg(not(feature = "config_command"))]
+            authenticator_config_commands: None,
+        })
+    }
+
+    fn process_get_info(&self, env: &mut E) -> CtapResult<ResponseData> {
+        Ok(ResponseData::AuthenticatorGetInfo(self.get_info(env)?))
     }
 
     fn encrypt_with_persistent_token(

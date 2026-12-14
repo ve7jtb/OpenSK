@@ -166,6 +166,16 @@ impl<E: Env> Ctap<E> {
         self.state.u2f_needs_user_presence(&mut self.env)
     }
 
+    /// Returns the authoritative CTAP2 `authenticatorGetInfo` response for the current authenticator state.
+    pub fn get_info(
+        &mut self,
+    ) -> Result<
+        crate::ctap::response::AuthenticatorGetInfoResponse,
+        crate::ctap::status_code::Ctap2StatusCode,
+    > {
+        self.state.get_info(&mut self.env)
+    }
+
     /// Re-arms the 10-second `StatefulCommand::Reset` window upon an explicit smartcard power cycle.
     pub fn rearm_reset_permission(&mut self) {
         self.state.rearm_reset_permission(&mut self.env)
