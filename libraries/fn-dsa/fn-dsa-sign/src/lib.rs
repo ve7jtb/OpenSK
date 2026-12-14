@@ -134,18 +134,20 @@ pub fn vrfy_key_from_sign_key_with_alloc(src: &[u8], vrfy_key: &mut [u8]) -> Opt
 }
 
 /// Active signing arithmetic. More restrictive Cargo features take precedence.
-pub const FLOAT_PROFILE: &str = if cfg!(feature = "float_emu") || !cfg!(any(
+const ARITHMETIC: (&str, &str) = if cfg!(feature = "float_emu") || !cfg!(any(
     target_arch = "aarch64", target_arch = "arm64ec", target_arch = "x86_64",
     target_arch = "riscv64",
 )) {
-    "emulated"
+    ("emulated", "binary64-emulated")
 } else if cfg!(all(feature = "div_emu", feature = "sqrt_emu")) {
-    "hardened"
+    ("hardened", "binary64-hardened")
 } else if cfg!(any(feature = "div_emu", feature = "sqrt_emu")) {
-    "mixed"
+    ("mixed", "binary64-mixed")
 } else {
-    "native"
+    ("native", "binary64-native")
 };
+pub const FLOAT_PROFILE: &str = ARITHMETIC.0;
+pub const SIGNING_BACKEND: &str = ARITHMETIC.1;
 
 /// Reusable FFT scratch space. Only the zeroed capacity survives a call.
 #[derive(Default, ZeroizeOnDrop)]
@@ -629,21 +631,10 @@ fn decode_inner(logn_min: u32, logn_max: u32,
     let k = 1 + codec::modq_encode(&w0[..n], &mut vk[1..]);
     assert!(k == vk.len());
 
-    // Here we could rehash the verifying key, to validate the hash which
-    // is included in the encoded signing key. However, the FN-DSA standard
-    // does not mandate this check (the signing key is assumed to be
-    // consistent).
-    // let mut sh = SHAKE256::new();
-    // sh.inject(vk);
-    // sh.flip();
-    // sh.extract(hashed_vrfy_key);
-    // let mut cc = 0;
-    // for k in 0..hashed_vrfy_key.len() {
-    //     cc |= hashed_vrfy_key[k] ^ src[j + k];
-    // }
-    // if cc != 0 {
-    //     return None;
-    // }
+    // Imported encoded keys must bind the reconstructed public key.
+    if fn_dsa_comm::hashed_vrfykey_from_vrfykey(vk) != *hashed_vrfy_key {
+        return None;
+    }
 
     // Convert back G to external representation and check that all
     // elements are small.
@@ -706,10 +697,10 @@ fn sign_inner<P: PRNG>(logn: u32, seed: &[u8],
     for counter in 0..27u8 {
         fn_dsa_comm::progress();
         // Initialize a PRNG with the seed and the counter.
-        let mut seed2 = [0u8; 41];
+        let mut seed2 = zeroize::Zeroizing::new([0u8; 41]);
         seed2[..40].copy_from_slice(&seed);
         seed2[40] = counter;
-        let mut samp = sampler::Sampler::<P>::new(logn, &seed2);
+        let mut samp = sampler::Sampler::<P>::new(logn, &seed2[..]);
 
         // Get a 40-byte nonce.
         let mut nonce = [0u8; 40];

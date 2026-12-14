@@ -121,11 +121,9 @@ impl<E: Env> PartialEq for PrivateKey<E> {
 impl<E: Env> PrivateKey<E> {
     /// Creates a new private key for the given algorithm.
     ///
-    /// # Panics
-    ///
-    /// Panics if the algorithm is [`SignatureAlgorithm::Unknown`].
-    pub fn new(env: &mut E, alg: SignatureAlgorithm) -> Self {
-        match alg {
+    /// FN-DSA entropy failures are reported before a credential is stored.
+    pub fn try_new(env: &mut E, alg: SignatureAlgorithm) -> CtapResult<Self> {
+        Ok(match alg {
             SignatureAlgorithm::Es256 => Self::Ecdsa(EcdsaSk::<E>::random(env.rng())),
             #[cfg(feature = "es384")]
             SignatureAlgorithm::Es384 => Self::Es384(Es384SecretKey::random(env.rng())),
@@ -154,13 +152,15 @@ impl<E: Env> PrivateKey<E> {
                 Self::MlDsa(MlDsaSecretKey::random(env.rng(), MlDsaVariant::MlDsa87))
             }
             #[cfg(feature = "fndsa")]
-            SignatureAlgorithm::FnDsa512 => {
-                Self::FnDsa(FnDsaSecretKey::random(env.rng(), FnDsaVariant::FnDsa512))
-            }
+            SignatureAlgorithm::FnDsa512 => Self::FnDsa(
+                FnDsaSecretKey::try_random(env.rng(), FnDsaVariant::FnDsa512)
+                    .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?,
+            ),
             #[cfg(feature = "fndsa")]
-            SignatureAlgorithm::FnDsa1024 => {
-                Self::FnDsa(FnDsaSecretKey::random(env.rng(), FnDsaVariant::FnDsa1024))
-            }
+            SignatureAlgorithm::FnDsa1024 => Self::FnDsa(
+                FnDsaSecretKey::try_random(env.rng(), FnDsaVariant::FnDsa1024)
+                    .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?,
+            ),
             #[cfg(feature = "pq_composite")]
             SignatureAlgorithm::MlDsa65Es384 => Self::Composite(CompositeSecretKey::random(
                 env,
@@ -173,13 +173,15 @@ impl<E: Env> PrivateKey<E> {
             )),
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs256 => Self::Rs256(Rs256SecretKey::random(env.rng())),
-            SignatureAlgorithm::Unknown => unreachable!(),
-        }
+            SignatureAlgorithm::Unknown => {
+                return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
+            }
+        })
     }
 
     /// Creates a new ecdsa private key.
     pub fn new_ecdsa(env: &mut E) -> PrivateKey<E> {
-        Self::new(env, SignatureAlgorithm::Es256)
+        Self::Ecdsa(EcdsaSk::<E>::random(env.rng()))
     }
 
     /// Returns the corresponding public key.
@@ -351,7 +353,7 @@ impl<E: Env> PrivateKey<E> {
         if array.len() != 2 {
             return Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR);
         }
-        let wrapped_bytes = extract_byte_string(array.pop().unwrap())?;
+        let wrapped_bytes = zeroize::Zeroizing::new(extract_byte_string(array.pop().unwrap())?);
         match SignatureAlgorithm::try_from(array.pop().unwrap())? {
             SignatureAlgorithm::Es256 => EcdsaSk::<E>::import(&wrapped_bytes)
                 .map(|k| PrivateKey::Ecdsa(k))
@@ -467,7 +469,8 @@ mod test {
     #[cfg(feature = "ed25519")]
     fn test_new_ed25519_export_import() {
         let mut env = TestEnv::default();
-        let private_key = PrivateKey::<TestEnv>::new(&mut env, SignatureAlgorithm::Eddsa);
+        let private_key =
+            PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::Eddsa).unwrap();
         let key_bytes = private_key.export();
         let ed25519_key = Ed25519Sk::<TestEnv>::import(&key_bytes).unwrap();
         let reconstructed = PrivateKey::<TestEnv>::Ed25519(ed25519_key);
@@ -501,7 +504,7 @@ mod test {
 
     fn test_private_key_signature_algorithm(signature_algorithm: SignatureAlgorithm) {
         let mut env = TestEnv::default();
-        let private_key = PrivateKey::<TestEnv>::new(&mut env, signature_algorithm);
+        let private_key = PrivateKey::<TestEnv>::try_new(&mut env, signature_algorithm).unwrap();
         assert_eq!(private_key.signature_algorithm(), signature_algorithm);
     }
 
@@ -518,7 +521,7 @@ mod test {
 
     fn test_private_key_from_to_cbor(signature_algorithm: SignatureAlgorithm) {
         let mut env = TestEnv::default();
-        let private_key = PrivateKey::<TestEnv>::new(&mut env, signature_algorithm);
+        let private_key = PrivateKey::<TestEnv>::try_new(&mut env, signature_algorithm).unwrap();
         let cbor = private_key.to_cbor();
         assert!(PrivateKey::<TestEnv>::from_cbor(cbor) == Ok(private_key));
     }
@@ -620,7 +623,7 @@ mod test {
             test_private_key_from_to_cbor(alg);
             test_private_key_signature_algorithm(alg);
             let mut env = TestEnv::default();
-            let sk = PrivateKey::<TestEnv>::new(&mut env, alg);
+            let sk = PrivateKey::<TestEnv>::try_new(&mut env, alg).unwrap();
             let cose_val = cbor::Value::from(sk.get_pub_key().unwrap());
             assert_eq!(CoseKey::try_from(cose_val), sk.get_pub_key());
         }
@@ -633,7 +636,7 @@ mod test {
         let mut env = TestEnv::default();
         let message = [0x5A; 32];
 
-        let sk44 = PrivateKey::<TestEnv>::new(&mut env, SignatureAlgorithm::MlDsa44);
+        let sk44 = PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
         let sig44 = sk44.sign_and_encode(env.rng(), &message).unwrap();
         assert_eq!(sig44.len(), 2420);
         let cose44 = cbor::Value::from(sk44.get_pub_key().unwrap());
@@ -657,7 +660,7 @@ mod test {
             test_private_key_from_to_cbor(alg);
             test_private_key_signature_algorithm(alg);
             let mut env = TestEnv::default();
-            let sk = PrivateKey::<TestEnv>::new(&mut env, alg);
+            let sk = PrivateKey::<TestEnv>::try_new(&mut env, alg).unwrap();
             let cose_val = cbor::Value::from(sk.get_pub_key().unwrap());
             assert_eq!(CoseKey::try_from(cose_val), sk.get_pub_key());
         }

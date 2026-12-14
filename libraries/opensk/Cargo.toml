@@ -93,3 +93,7 @@ up_always_true = []
 [dev-dependencies]
 enum-iterator = "0.6.0"
 
+
+[[example]]
+name = "fndsa_probe"
+required-features = ["std"]

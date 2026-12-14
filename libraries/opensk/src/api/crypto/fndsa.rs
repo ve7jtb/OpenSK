@@ -30,6 +30,10 @@ use fn_dsa::{
 pub use fn_dsa::FLOAT_PROFILE;
 #[cfg(feature = "fndsa-progress")]
 pub use fn_dsa::set_progress_callback;
+/// A bare 32-byte seed always means v1, including pre-versioning credentials.
+/// Future expansion rules require a separate tagged encoding and decoder.
+pub const KEYGEN_VERSION: u8 = 1;
+pub const BACKEND: &str = fn_dsa::SIGNING_BACKEND;
 pub const SELF_CHECK: bool = cfg!(feature = "fndsa-self-check");
 
 #[cfg(feature = "std")]
@@ -147,6 +151,7 @@ impl core::fmt::Debug for FnDsaSecretKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnDsaError {
     ContextTooLong,
+    EntropyUnavailable,
     SigningFailed,
     VerificationFailed,
 }
@@ -164,7 +169,7 @@ impl Eq for FnDsaSecretKey {}
 mod fndsa_precomputed;
 
 #[inline(never)]
-fn expand_seed(variant: FnDsaVariant, seed: &[u8; FN_DSA_SEED_SIZE]) -> (Vec<u8>, Vec<u8>) {
+fn expand_seed_v1(variant: FnDsaVariant, seed: &[u8; FN_DSA_SEED_SIZE]) -> (Vec<u8>, Vec<u8>) {
     let logn = variant.logn();
     let mut sign_key = vec![0u8; variant.sign_key_len()];
     let mut vrfy_key = vec![0u8; variant.vrfy_key_len()];
@@ -178,16 +183,26 @@ impl FnDsaSecretKey {
     /// using an independent 32-byte seed from the NIST SP 800-90A `HMAC_DRBG` (`rng`)
     /// expanded via `SHAKE256` and `keygen_with_alloc`.
     #[inline(never)]
-    pub fn random(rng: &mut impl Rng, variant: FnDsaVariant) -> Self {
-        let mut seed = [0u8; FN_DSA_SEED_SIZE];
-        rng.fill_bytes(&mut seed);
-        let (sign_key, vrfy_key) = expand_seed(variant, &seed);
+    pub fn try_random(rng: &mut impl Rng, variant: FnDsaVariant) -> Result<Self, FnDsaError> {
+        let mut seed = zeroize::Zeroizing::new([0u8; FN_DSA_SEED_SIZE]);
+        rng.try_fill_bytes(&mut seed[..])
+            .map_err(|_| FnDsaError::EntropyUnavailable)?;
+        Ok(Self::from_seed_v1(variant, &seed))
+    }
+
+    fn from_seed_v1(variant: FnDsaVariant, seed: &[u8; FN_DSA_SEED_SIZE]) -> Self {
+        let (sign_key, vrfy_key) = expand_seed_v1(variant, seed);
         Self {
             variant,
-            seed: Some(seed),
+            seed: Some(*seed),
             sign_key,
             vrfy_key,
         }
+    }
+
+    /// Full encoded imports have no recoverable generation version.
+    pub fn keygen_version(&self) -> Option<u8> {
+        self.seed.as_ref().map(|_| KEYGEN_VERSION)
     }
 
     /// Returns the FN-DSA parameter set variant.
@@ -262,14 +277,9 @@ impl FnDsaSecretKey {
     /// full encoded signing key bytes.
     #[inline(never)]
     pub fn import(variant: FnDsaVariant, bytes: &[u8]) -> Option<Self> {
-        if let Ok(seed) = <[u8; FN_DSA_SEED_SIZE]>::try_from(bytes) {
-            let (sign_key, vrfy_key) = expand_seed(variant, &seed);
-            return Some(Self {
-                variant,
-                seed: Some(seed),
-                sign_key,
-                vrfy_key,
-            });
+        // Dispatch by encoding, never by the currently selected signing backend.
+        if let Ok(seed) = <&[u8; FN_DSA_SEED_SIZE]>::try_from(bytes) {
+            return Some(Self::from_seed_v1(variant, seed));
         }
         if bytes.len() == variant.sign_key_len() {
             let mut vrfy_key = vec![0u8; variant.vrfy_key_len()];
@@ -306,7 +316,7 @@ mod test {
         let mut env = TestEnv::default();
         for variant in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024] {
             TICKS.set(0);
-            let key = FnDsaSecretKey::random(env.rng(), variant);
+            let key = FnDsaSecretKey::try_random(env.rng(), variant).unwrap();
             assert!(TICKS.replace(0) > 1);
             let restored = FnDsaSecretKey::import(variant, &key.export()).unwrap();
             assert!(TICKS.replace(0) > 1);
@@ -318,7 +328,7 @@ mod test {
     #[test]
     fn test_fndsa512_keygen_export_import_sign_verify() {
         let mut env = TestEnv::default();
-        let sk = FnDsaSecretKey::random(env.rng(), FnDsaVariant::FnDsa512);
+        let sk = FnDsaSecretKey::try_random(env.rng(), FnDsaVariant::FnDsa512).unwrap();
         let pk_bytes = sk.public_key_bytes();
         assert_eq!(pk_bytes.len(), FN_DSA_512_PK_SIZE);
 
@@ -341,7 +351,7 @@ mod test {
     #[test]
     fn test_fndsa1024_keygen_export_import_sign_verify() {
         let mut env = TestEnv::default();
-        let sk = FnDsaSecretKey::random(env.rng(), FnDsaVariant::FnDsa1024);
+        let sk = FnDsaSecretKey::try_random(env.rng(), FnDsaVariant::FnDsa1024).unwrap();
         let pk_bytes = sk.public_key_bytes();
         assert_eq!(pk_bytes.len(), FN_DSA_1024_PK_SIZE);
 
@@ -367,7 +377,7 @@ mod test {
             let mut seeds = Vec::new();
             let mut pubkeys = Vec::new();
             for _ in 0..8 {
-                let sk = FnDsaSecretKey::random(env.rng(), variant);
+                let sk = FnDsaSecretKey::try_random(env.rng(), variant).unwrap();
                 let seed = sk.export();
                 let pk = sk.public_key_bytes();
                 assert!(!seeds.contains(&seed), "duplicate FN-DSA seed generated");
@@ -457,5 +467,144 @@ mod test {
             key.sign(env.rng(), b"test"),
             Err(FnDsaError::VerificationFailed)
         );
+    }
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore = "release-mode cross-backend regression corpus"]
+    fn test_fndsa_corpus() {
+        let count = if std::env::var_os("FNDSA_EXTENDED").is_some() {
+            1000
+        } else {
+            100
+        };
+        for v in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024] {
+            let mut keys = SHAKE256::new();
+            let mut signatures = SHAKE256::new();
+            for i in 0..count as u32 {
+                let mut seed = [0x5a; 32];
+                seed[..4].copy_from_slice(&i.to_le_bytes());
+                let key = FnDsaSecretKey::import(v, &seed).unwrap();
+                keys.inject(&key.vrfy_key);
+                seed[31] ^= 1;
+                let mut rng = Shake256Drbg::from_seed_bytes(&seed);
+                let ctx = &seed[..i as usize % 33];
+                let msg = i.to_be_bytes();
+                let sig = key.sign_with_ctx(&mut rng, &msg, ctx).unwrap();
+                signatures.inject(&sig);
+                let vk = VerifyingKeyStandard::decode(&key.vrfy_key).unwrap();
+                assert!(vk.verify(&sig, &DomainContext(ctx), &HASH_ID_RAW, &msg));
+            }
+            // SHAKE256 digests frozen against the native c4eef0d implementation.
+            let expected = match (v, count) {
+                (FnDsaVariant::FnDsa512, 100) => [
+                    [
+                        92, 178, 72, 231, 90, 181, 87, 15, 148, 178, 155, 212, 4, 36, 43, 219, 118,
+                        50, 185, 18, 238, 82, 153, 207, 252, 83, 51, 189, 223, 54, 232, 112,
+                    ],
+                    [
+                        217, 63, 165, 66, 189, 8, 246, 110, 197, 67, 85, 10, 41, 227, 185, 179,
+                        240, 148, 76, 92, 239, 244, 174, 132, 11, 59, 224, 70, 32, 13, 116, 20,
+                    ],
+                ],
+                (FnDsaVariant::FnDsa1024, 100) => [
+                    [
+                        91, 57, 253, 54, 119, 34, 173, 93, 175, 219, 145, 216, 217, 76, 88, 11, 68,
+                        29, 10, 21, 102, 181, 209, 112, 35, 202, 104, 241, 127, 223, 167, 130,
+                    ],
+                    [
+                        182, 101, 111, 21, 208, 25, 121, 132, 36, 45, 80, 51, 101, 100, 35, 40, 27,
+                        151, 230, 42, 154, 69, 11, 162, 179, 83, 98, 94, 144, 49, 135, 149,
+                    ],
+                ],
+                (FnDsaVariant::FnDsa512, 1000) => [
+                    [
+                        238, 172, 210, 159, 170, 128, 224, 116, 100, 177, 223, 49, 19, 38, 192,
+                        177, 237, 110, 31, 168, 91, 64, 21, 205, 81, 234, 36, 183, 87, 31, 93, 171,
+                    ],
+                    [
+                        220, 246, 45, 204, 39, 234, 27, 194, 208, 95, 160, 132, 37, 127, 70, 81,
+                        40, 83, 75, 181, 77, 150, 118, 212, 111, 14, 156, 130, 187, 133, 158, 229,
+                    ],
+                ],
+                (FnDsaVariant::FnDsa1024, 1000) => [
+                    [
+                        211, 4, 207, 244, 9, 205, 220, 151, 48, 91, 190, 217, 180, 223, 161, 54,
+                        234, 234, 172, 87, 88, 249, 211, 153, 198, 62, 219, 180, 217, 188, 114,
+                        178,
+                    ],
+                    [
+                        225, 29, 133, 153, 191, 11, 186, 84, 230, 221, 83, 8, 228, 21, 70, 246,
+                        145, 69, 14, 255, 31, 48, 88, 63, 52, 225, 114, 75, 224, 33, 20, 16,
+                    ],
+                ],
+                _ => unreachable!(),
+            };
+            for (mut hash, want) in [keys, signatures].into_iter().zip(expected) {
+                let mut digest = [0; 32];
+                hash.flip();
+                hash.extract(&mut digest);
+                assert_eq!(digest, want);
+            }
+        }
+    }
+
+    #[test]
+    fn test_fndsa_legacy_pool_compatibility() {
+        for (seed, _, pk) in fndsa_precomputed::PRECOMPUTED_FNDSA512 {
+            assert_eq!(
+                FnDsaSecretKey::import(FnDsaVariant::FnDsa512, &seed)
+                    .unwrap()
+                    .vrfy_key,
+                pk
+            );
+        }
+        for (seed, _, pk) in fndsa_precomputed::PRECOMPUTED_FNDSA1024 {
+            assert_eq!(
+                FnDsaSecretKey::import(FnDsaVariant::FnDsa1024, &seed)
+                    .unwrap()
+                    .vrfy_key,
+                pk
+            );
+        }
+    }
+
+    #[test]
+    fn test_fndsa_failure_paths() {
+        struct Broken;
+        impl CryptoRng for Broken {}
+        impl Rng for Broken {}
+        impl RngCore for Broken {
+            fn next_u32(&mut self) -> u32 {
+                unreachable!()
+            }
+            fn next_u64(&mut self) -> u64 {
+                unreachable!()
+            }
+            fn fill_bytes(&mut self, _: &mut [u8]) {
+                unreachable!()
+            }
+            fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), RngError> {
+                out[0] = 1;
+                Err(core::num::NonZeroU32::new(RngError::CUSTOM_START)
+                    .unwrap()
+                    .into())
+            }
+        }
+        for v in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024] {
+            assert_eq!(
+                FnDsaSecretKey::try_random(&mut Broken, v),
+                Err(FnDsaError::EntropyUnavailable)
+            );
+            let key = FnDsaSecretKey::import(v, &[42; 32]).unwrap();
+            assert_eq!(key.keygen_version(), Some(1));
+            assert_eq!(
+                key.sign(&mut Broken, b"test"),
+                Err(FnDsaError::SigningFailed)
+            );
+            assert!(FnDsaSecretKey::import(v, &[2; 33]).is_none());
+            let mut bad = key.sign_key.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(FnDsaSecretKey::import(v, &bad).is_none());
+        }
     }
 }

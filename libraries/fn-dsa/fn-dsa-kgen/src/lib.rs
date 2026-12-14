@@ -268,6 +268,8 @@ fn keygen_inner<T: CryptoRng + RngCore>(logn: u32, rng: &mut T,
         break;
     }
 
+    seed.zeroize();
+
     // Encode the verifying key.
     vrfy_key[0] = 0x00 + (logn as u8);
     let j = 1 + codec::modq_encode(h, &mut vrfy_key[1..]);
@@ -376,6 +378,7 @@ unsafe fn keygen_from_seed_avx2(logn: u32, seed: &[u8],
     let mut rng = <shake::SHAKE256_PRNG as PRNG>::new(seed);
 
     loop {
+        fn_dsa_comm::progress();
         // Generate f with odd parity.
         gauss::sample_f(logn, &mut rng, f);
 

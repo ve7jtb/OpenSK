@@ -44,6 +44,10 @@ no_avx2 = []
 name = "fn_dsa_comm"
 path = "src/lib.rs"
 
+[dependencies.zeroize]
+version = "1.5"
+default-features = false
+
 [dependencies.spin]
 version = "0.12"
 default-features = false

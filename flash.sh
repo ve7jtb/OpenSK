@@ -132,7 +132,7 @@ case $TARGET in
     ;;
   nrf52840dk)
     if [[ ",$FEATURES," == *",fndsa,"* ]]; then
-      FEATURES+=",opensk/fndsa-float-hardened,opensk/fndsa-stack-scratch"
+      FEATURES+=",opensk/fndsa-float-hardened,opensk/fndsa-stack-scratch,opensk/fndsa-self-check"
     fi
     if [ "${CMD[0]}" = "flash" ]; then
       nordic_xtask "${XTASK_FLAGS[@]}" applet rust ../.. --opt-level=z --features="$FEATURES" \

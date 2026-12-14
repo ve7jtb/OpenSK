@@ -293,11 +293,8 @@ pub fn hash_to_point(nonce: &[u8], mu: &[u8], c: &mut [u16])
 /// indistinguishable from uniform randomness up to exhaustive enumeration
 /// of the possible values of the seed.
 ///
-/// `PRNG` instances must also implement `Copy` and `Clone` so that they
-/// may be embedded in clonable structures. This implies that copying a
-/// `PRNG` instance is supposed to clone its internal state, and the copy
-/// will output the same values as the original.
-pub trait PRNG: Copy + Clone {
+/// Cloning copies the stream position. Avoid implicit copies of secret state.
+pub trait PRNG: Clone {
     /// Create a new instance over the provided seed.
     fn new(seed: &[u8]) -> Self;
     /// Get the next byte from the PRNG.

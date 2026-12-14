@@ -99,21 +99,10 @@ pub(crate) unsafe fn decode_avx2_inner(logn_min: u32, logn_max: u32,
     let k = 1 + codec::modq_encode(&w0[..n], &mut vk[1..]);
     assert!(k == vk.len());
 
-    // Here we could rehash the verifying key, to validate the hash which
-    // is included in the encoded signing key. However, the FN-DSA standard
-    // does not mandate this check (the signing key is assumed to be
-    // consistent).
-    // let mut sh = SHAKE256::new();
-    // sh.inject(vk);
-    // sh.flip();
-    // sh.extract(hashed_vrfy_key);
-    // let mut cc = 0;
-    // for k in 0..hashed_vrfy_key.len() {
-    //     cc |= hashed_vrfy_key[k] ^ src[j + k];
-    // }
-    // if cc != 0 {
-    //     return None;
-    // }
+    // Imported encoded keys must bind the reconstructed public key.
+    if fn_dsa_comm::hashed_vrfykey_from_vrfykey(vk) != *hashed_vrfy_key {
+        return None;
+    }
 
     // Convert back G to external representation and check that all
     // elements are small.
@@ -179,10 +168,10 @@ pub(crate) unsafe fn sign_avx2_inner<P: PRNG>(
     // that the private key is incorrect.
     for counter in 0..27u8 {
         // Initialize a PRNG with the seed and the counter.
-        let mut seed2 = [0u8; 41];
+        let mut seed2 = zeroize::Zeroizing::new([0u8; 41]);
         seed2[..40].copy_from_slice(&seed);
         seed2[40] = counter;
-        let mut samp = sampler_avx2::Sampler::<P>::new(logn, &seed2);
+        let mut samp = sampler_avx2::Sampler::<P>::new(logn, &seed2[..]);
 
         // Get a 40-byte nonce.
         let mut nonce = [0u8; 40];

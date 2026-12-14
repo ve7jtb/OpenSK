@@ -28,6 +28,7 @@ dependencies = [
  "cpufeatures",
  "rand_core",
  "spin",
+ "zeroize",
 ]
 
 [[package]]

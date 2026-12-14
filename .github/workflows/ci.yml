@@ -77,13 +77,18 @@ jobs:
           esac
           cd libraries/fn-dsa/fn-dsa-sign
           cargo +stable test --locked --lib --features "$sign"
-          if [[ "$sign" != small_context ]]; then
-            asm="${RUNNER_TEMP:-/tmp}/fn_dsa_sign-${{ matrix.profile }}.s"
-            cargo +stable rustc --locked --release --features "$sign" --lib -- --emit=asm="$asm"
-            test -s "$asm"
-            if grep -Ei '^[[:space:]]+(f(div|sqrt)([.][24]d)?|v?(div|sqrt)(sd|pd))[[:space:]]' "$asm"; then
-              exit 1
-            fi
-          fi
           cd ../../opensk
           cargo +stable test --locked --lib --features "$api" fndsa
+          if [[ "${{ github.event_name }}" == schedule ]]; then
+            export FNDSA_EXTENDED=1
+          fi
+          cargo +stable test --locked --release --lib --features "$api" test_fndsa_corpus -- --ignored
+          cargo +stable build --locked --release --example fndsa_probe --features "$api"
+          probe=target/release/examples/fndsa_probe
+          "$probe" 3 | python3 tools/check_fndsa.py vectors
+          if [[ "$sign" != small_context ]]; then
+            rustup component add llvm-tools-preview --toolchain stable
+            host=$(rustc +stable -vV | awk '/^host:/ {print $2}')
+            dump="$(rustc +stable --print sysroot)/lib/rustlib/$host/bin/llvm-objdump"
+            "$dump" --demangle -d "$probe" | python3 tools/check_fndsa.py "${{ matrix.profile }}"
+          fi

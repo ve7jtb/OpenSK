@@ -583,7 +583,7 @@ impl<const SZ: usize> SHA3Core<SZ> {
 /// back the instance to its starting state (input mode, and empty).
 ///
 /// Instances are cloneable, which captures the current engine state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct SHAKE<const SZ: usize> {
     state: KeccakState,
     ptr: usize,
@@ -686,11 +686,25 @@ impl<const SZ: usize> SHAKE<SZ> {
 /// This is just a wrapper SHAKE256 itself, with an extra buffer to speed
 /// up common usage. 16-bit and 64-bit words are obtained from the
 /// corresponding number of bytes, interpreted in little-endian order.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone)]
 pub struct SHAKE256_PRNG {
     sh: SHAKE256,
     buf: [u8; 136],
     ptr: usize,
+}
+
+impl<const SZ: usize> Drop for SHAKE<SZ> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.state.0.zeroize();
+    }
+}
+
+impl Drop for SHAKE256_PRNG {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.buf.zeroize();
+    }
 }
 
 impl SHAKE256_PRNG {

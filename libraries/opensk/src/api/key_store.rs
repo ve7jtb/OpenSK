@@ -547,7 +547,7 @@ mod test {
         env: &mut TestEnv,
         signature_algorithm: SignatureAlgorithm,
     ) -> CredentialSource {
-        let private_key = PrivateKey::new(env, signature_algorithm);
+        let private_key = PrivateKey::try_new(env, signature_algorithm).unwrap();
         CredentialSource {
             wrapped_private_key: private_key.to_cbor(),
             rp_id_hash: [0x55; 32],
@@ -609,6 +609,18 @@ mod test {
             .unwrap()
             .unwrap();
         assert_eq!(credential_source, unwrapped);
+    }
+
+    #[cfg(feature = "fndsa")]
+    #[test]
+    fn test_wrap_unwrap_credential_fndsa() {
+        for alg in [SignatureAlgorithm::FnDsa512, SignatureAlgorithm::FnDsa1024] {
+            test_wrap_unwrap_credential(alg);
+            let mut env = TestEnv::default();
+            let source = generate_credential_source(&mut env, alg);
+            let id = env.key_store().wrap_credential(source).unwrap();
+            assert_eq!(id.len(), CBOR_CREDENTIAL_ID_SIZE);
+        }
     }
 
     #[test]
