@@ -78,8 +78,8 @@ jobs:
           cd libraries/fn-dsa/fn-dsa-sign
           cargo +stable test --locked --lib --features "$sign"
           if [[ "$sign" != small_context ]]; then
-            cargo +stable rustc --locked --release --features "$sign" --lib -- --emit=asm
-            asm="$(find "$(cargo +stable metadata --format-version=1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/release/deps" -name 'fn_dsa_sign-*.s' -print -quit)"
+            asm="${RUNNER_TEMP:-/tmp}/fn_dsa_sign-${{ matrix.profile }}.s"
+            cargo +stable rustc --locked --release --features "$sign" --lib -- --emit=asm="$asm"
             test -s "$asm"
             if grep -Ei '^[[:space:]]+(f(div|sqrt)([.][24]d)?|v?(div|sqrt)(sd|pd))[[:space:]]' "$asm"; then
               exit 1
