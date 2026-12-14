@@ -76,8 +76,8 @@ make_partition! {
     /// Authenticator Attestation Global Unique Identifier.
     AAGUID = 3;
 
-    /// Additional shards for batch attestation certificates larger than 1023 bytes.
-    ATTESTATION_CERTIFICATE_EXTRA_SHARDS = 5..15;
+    /// Additional shards for batch attestation certificates larger than 1023 bytes (up to 17 KiB total).
+    ATTESTATION_CERTIFICATE_EXTRA_SHARDS = 5..21;
 
     /// Private key used during enterprise attestation.
     ENTERPRISE_ATTESTATION_PRIVATE_KEY = 21;
