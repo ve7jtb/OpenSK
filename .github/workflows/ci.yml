@@ -45,9 +45,8 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile-path: Cargo.lock
       - name: Audit libraries/opensk/Cargo.lock
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          lockfile-path: libraries/opensk/Cargo.lock
+          working-directory: libraries/opensk
