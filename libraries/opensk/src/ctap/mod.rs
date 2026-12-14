@@ -6259,7 +6259,8 @@ mod test {
         // 1. Provision Key 1: Non-Enterprise 100k-Device Batch Key (AttestationId::Batch)
         //    configured with `key_ref: true` (proof-less `mtcKeyRef = { caId, serial }` on the wire)
         //    and non-expiring `not_after = MTC_NON_EXPIRING_NOT_AFTER` (253402300799).
-        let batch_att_key = PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
+        let batch_att_key =
+            PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
         let mut batch_sk_bytes = Vec::new();
         cbor_write(batch_att_key.to_cbor(), &mut batch_sk_bytes).unwrap();
         let mut batch_pk_bytes = Vec::new();
@@ -6304,7 +6305,8 @@ mod test {
         // 2. Provision Key 2: Enterprise Single-Device Key (AttestationId::Enterprise)
         //    with BOTH Enterprise mtcCert (`key_ref: true` -> proof-less `mtcKeyRef` on wire, full MtcProof in flash)
         //    AND Per-Enterprise-Batch-Key X.509 DER certificate (x5c).
-        let ent_att_key = PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
+        let ent_att_key =
+            PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
         let mut ent_sk_bytes = Vec::new();
         cbor_write(ent_att_key.to_cbor(), &mut ent_sk_bytes).unwrap();
         let mut ent_pk_bytes = Vec::new();
@@ -6626,7 +6628,8 @@ mod test {
         env.persist().set_aaguid(&aaguid).unwrap();
 
         // 1. Primary Non-Enterprise PQ Batch Key (ML-DSA-44) + PQ X.509 cert + MTC descriptor
-        let pq_batch_key = PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
+        let pq_batch_key =
+            PrivateKey::<TestEnv>::try_new(&mut env, SignatureAlgorithm::MlDsa44).unwrap();
         let mut pq_sk_bytes = Vec::new();
         cbor_write(pq_batch_key.to_cbor(), &mut pq_sk_bytes).unwrap();
         let pq_x509_der = vec![0x30, 0x82, 0x04, 0x00, 0xAA, 0xBB];
