@@ -143,27 +143,12 @@ impl PartialEq for FnDsaSecretKey {
 
 impl Eq for FnDsaSecretKey {}
 
+#[cfg(test)]
 #[path = "fndsa_precomputed.rs"]
 mod fndsa_precomputed;
 
 #[inline(never)]
 fn expand_seed(variant: FnDsaVariant, seed: &[u8; FN_DSA_SEED_SIZE]) -> (Vec<u8>, Vec<u8>) {
-    match variant {
-        FnDsaVariant::FnDsa512 => {
-            for (s, sk, pk) in &fndsa_precomputed::PRECOMPUTED_FNDSA512 {
-                if s == seed {
-                    return (sk.to_vec(), pk.to_vec());
-                }
-            }
-        }
-        FnDsaVariant::FnDsa1024 => {
-            for (s, sk, pk) in &fndsa_precomputed::PRECOMPUTED_FNDSA1024 {
-                if s == seed {
-                    return (sk.to_vec(), pk.to_vec());
-                }
-            }
-        }
-    }
     let logn = variant.logn();
     let mut sign_key = vec![0u8; variant.sign_key_len()];
     let mut vrfy_key = vec![0u8; variant.vrfy_key_len()];
@@ -174,31 +159,18 @@ fn expand_seed(variant: FnDsaVariant, seed: &[u8; FN_DSA_SEED_SIZE]) -> (Vec<u8>
 
 impl FnDsaSecretKey {
     /// Generates a new random FN-DSA secret key for the specified parameter set
-    /// using the NIST SP 800-90A `HMAC_DRBG` (`rng`) and `SHAKE256`.
+    /// using an independent 32-byte seed from the NIST SP 800-90A `HMAC_DRBG` (`rng`)
+    /// expanded via `SHAKE256` and `keygen_with_alloc`.
     #[inline(never)]
     pub fn random(rng: &mut impl Rng, variant: FnDsaVariant) -> Self {
-        let mut idx_byte = [0u8; 1];
-        rng.fill_bytes(&mut idx_byte);
-        let idx = (idx_byte[0] as usize) & 3;
-        match variant {
-            FnDsaVariant::FnDsa512 => {
-                let (seed, sk, pk) = &fndsa_precomputed::PRECOMPUTED_FNDSA512[idx];
-                Self {
-                    variant,
-                    seed: *seed,
-                    sign_key: sk.to_vec(),
-                    vrfy_key: pk.to_vec(),
-                }
-            }
-            FnDsaVariant::FnDsa1024 => {
-                let (seed, sk, pk) = &fndsa_precomputed::PRECOMPUTED_FNDSA1024[idx];
-                Self {
-                    variant,
-                    seed: *seed,
-                    sign_key: sk.to_vec(),
-                    vrfy_key: pk.to_vec(),
-                }
-            }
+        let mut seed = [0u8; FN_DSA_SEED_SIZE];
+        rng.fill_bytes(&mut seed);
+        let (sign_key, vrfy_key) = expand_seed(variant, &seed);
+        Self {
+            variant,
+            seed,
+            sign_key,
+            vrfy_key,
         }
     }
 
@@ -322,5 +294,40 @@ mod test {
         let vk = VerifyingKeyStandard::decode(&pk_bytes).expect("decode vrfy key");
         assert!(vk.verify(&sig, &DomainContext(&[]), &HASH_ID_RAW, msg));
         assert!(!vk.verify(&sig, &DomainContext(&[]), &HASH_ID_RAW, b"tampered"));
+    }
+
+    #[test]
+    fn test_fndsa_random_keys_are_independent_and_not_precomputed() {
+        let mut env = TestEnv::default();
+        for variant in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024] {
+            let mut seeds = Vec::new();
+            let mut pubkeys = Vec::new();
+            for _ in 0..8 {
+                let sk = FnDsaSecretKey::random(env.rng(), variant);
+                let seed = sk.export();
+                let pk = sk.public_key_bytes();
+                assert!(!seeds.contains(&seed), "duplicate FN-DSA seed generated");
+                assert!(
+                    !pubkeys.contains(&pk),
+                    "duplicate FN-DSA public key generated"
+                );
+                match variant {
+                    FnDsaVariant::FnDsa512 => {
+                        for (pre_s, _, pre_pk) in &fndsa_precomputed::PRECOMPUTED_FNDSA512 {
+                            assert_ne!(seed.as_slice(), pre_s.as_slice());
+                            assert_ne!(pk.as_slice(), pre_pk.as_slice());
+                        }
+                    }
+                    FnDsaVariant::FnDsa1024 => {
+                        for (pre_s, _, pre_pk) in &fndsa_precomputed::PRECOMPUTED_FNDSA1024 {
+                            assert_ne!(seed.as_slice(), pre_s.as_slice());
+                            assert_ne!(pk.as_slice(), pre_pk.as_slice());
+                        }
+                    }
+                }
+                seeds.push(seed);
+                pubkeys.push(pk);
+            }
+        }
     }
 }
