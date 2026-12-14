@@ -37,7 +37,9 @@ repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
 default = []
-no_avx2 = []
+no_avx2 = ["fn-dsa-sign/no_avx2", "fn-dsa-kgen/no_avx2", "fn-dsa-vrfy/no_avx2", "fn-dsa-comm/no_avx2"]
+float_hardened = ["fn-dsa-sign/div_emu", "fn-dsa-sign/sqrt_emu"]
+float_emu = ["fn-dsa-sign/float_emu"]
 
 [lib]
 name = "fn_dsa"

@@ -23,9 +23,17 @@ use alloc::vec::Vec;
 use core::convert::TryFrom;
 use fn_dsa::{
     CryptoRng, DomainContext, FN_DSA_LOGN_512, FN_DSA_LOGN_1024, HASH_ID_RAW, RngCore, RngError,
-    SHAKE256, keygen_with_alloc, sign_key_size, sign_with_alloc, signature_size,
-    vrfy_key_from_sign_key_with_alloc, vrfy_key_size,
+    SHAKE256, SigningWorkspace, keygen_with_alloc, sign_key_size, sign_with_workspace,
+    signature_size, vrfy_key_from_sign_key_with_alloc, vrfy_key_size,
 };
+
+pub use fn_dsa::FLOAT_PROFILE;
+pub const SELF_CHECK: bool = cfg!(feature = "fndsa-self-check");
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SCRATCH: core::cell::Cell<SigningWorkspace> = core::cell::Cell::default();
+}
 
 /// The size in bytes of the compact FN-DSA key generation seed.
 pub const FN_DSA_SEED_SIZE: usize = 32;
@@ -86,17 +94,6 @@ impl Shake256Drbg {
         sh.flip();
         Self(sh)
     }
-
-    fn for_signing(seed: &[u8; FN_DSA_SEED_SIZE], ctx: &[u8], message: &[u8]) -> Self {
-        let mut sh = SHAKE256::new();
-        sh.inject(b"OpenSK-FN-DSA-DetSign-v1");
-        sh.inject(seed);
-        sh.inject(&[ctx.len() as u8]);
-        sh.inject(ctx);
-        sh.inject(message);
-        sh.flip();
-        Self(sh)
-    }
 }
 
 impl CryptoRng for Shake256Drbg {}
@@ -127,12 +124,29 @@ impl RngCore for Shake256Drbg {
 /// Compact FN-DSA signing key backed by a 32-byte seed generated from the NIST DRBG
 /// (`HMAC_DRBG`), with cached encoded key material in RAM so `make_credential` does not
 /// repeat NTRU key generation across `new()`, `get_pub_key()`, and `sign_and_encode()`.
-#[derive(Clone, Debug)]
+#[derive(Clone, zeroize::ZeroizeOnDrop)]
 pub struct FnDsaSecretKey {
+    #[zeroize(skip)]
     variant: FnDsaVariant,
-    seed: [u8; FN_DSA_SEED_SIZE],
+    // Imported encoded keys cannot be inverted to a key-generation seed.
+    seed: Option<[u8; FN_DSA_SEED_SIZE]>,
     sign_key: Vec<u8>,
     vrfy_key: Vec<u8>,
+}
+
+impl core::fmt::Debug for FnDsaSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FnDsaSecretKey")
+            .field("variant", &self.variant)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FnDsaError {
+    ContextTooLong,
+    SigningFailed,
+    VerificationFailed,
 }
 
 impl PartialEq for FnDsaSecretKey {
@@ -168,7 +182,7 @@ impl FnDsaSecretKey {
         let (sign_key, vrfy_key) = expand_seed(variant, &seed);
         Self {
             variant,
-            seed,
+            seed: Some(seed),
             sign_key,
             vrfy_key,
         }
@@ -184,32 +198,62 @@ impl FnDsaSecretKey {
         self.vrfy_key.clone()
     }
 
-    /// Signs the message deterministically using FN-DSA with an empty domain context.
-    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.sign_with_ctx(message, &[])
+    /// Supply the authenticator RNG in production and a reproducible RNG for KATs.
+    pub fn sign(
+        &self,
+        rng: &mut (impl CryptoRng + RngCore),
+        message: &[u8],
+    ) -> Result<Vec<u8>, FnDsaError> {
+        self.sign_with_ctx(rng, message, &[])
     }
 
-    /// Signs the message deterministically using FN-DSA with the specified domain context (`ctx.len() <= 255`).
     #[inline(never)]
-    pub fn sign_with_ctx(&self, message: &[u8], ctx: &[u8]) -> Vec<u8> {
+    pub fn sign_with_ctx(
+        &self,
+        rng: &mut (impl CryptoRng + RngCore),
+        message: &[u8],
+        ctx: &[u8],
+    ) -> Result<Vec<u8>, FnDsaError> {
+        if ctx.len() > u8::MAX as usize {
+            return Err(FnDsaError::ContextTooLong);
+        }
         let mut sig = vec![0u8; self.variant.signature_len()];
-        let mut drbg = Shake256Drbg::for_signing(&self.seed, ctx, message);
-        sign_with_alloc(
+        let domain = DomainContext(ctx);
+        #[cfg(feature = "std")]
+        let mut scratch = SCRATCH.with(|slot| slot.take());
+        #[cfg(not(feature = "std"))]
+        let mut scratch = SigningWorkspace::default();
+        let result = sign_with_workspace(
             &self.sign_key,
-            &mut drbg,
-            &DomainContext(ctx),
+            rng,
+            &domain,
             &HASH_ID_RAW,
             message,
             &mut sig,
-        )
-        .expect("FN-DSA signing failed");
-        sig
+            &mut scratch,
+        );
+        #[cfg(feature = "std")]
+        SCRATCH.with(|slot| slot.set(scratch));
+        result.ok_or(FnDsaError::SigningFailed)?;
+        #[cfg(feature = "fndsa-self-check")]
+        {
+            use fn_dsa::{VerifyingKey, VerifyingKeyStandard};
+            let vk = VerifyingKeyStandard::decode(&self.vrfy_key)
+                .ok_or(FnDsaError::VerificationFailed)?;
+            if !vk.verify(&sig, &domain, &HASH_ID_RAW, message) {
+                return Err(FnDsaError::VerificationFailed);
+            }
+        }
+        Ok(sig)
     }
 
-    /// Exports the 32-byte seed representation of the secret key so stateless encrypted
-    /// credential IDs remain compact and fit within `CBOR_CREDENTIAL_ID_SIZE` (241 bytes).
+    /// Return a compact seed only when it reproduces this exact key.
+    /// Full encoded imports remain full length and cannot fit a compact credential ID.
     pub fn export(&self) -> Vec<u8> {
-        self.seed.to_vec()
+        match &self.seed {
+            Some(seed) => seed.to_vec(),
+            None => self.sign_key.clone(),
+        }
     }
 
     /// Imports an FN-DSA secret key from either its 32-byte seed representation or its
@@ -220,7 +264,7 @@ impl FnDsaSecretKey {
             let (sign_key, vrfy_key) = expand_seed(variant, &seed);
             return Some(Self {
                 variant,
-                seed,
+                seed: Some(seed),
                 sign_key,
                 vrfy_key,
             });
@@ -228,14 +272,9 @@ impl FnDsaSecretKey {
         if bytes.len() == variant.sign_key_len() {
             let mut vrfy_key = vec![0u8; variant.vrfy_key_len()];
             vrfy_key_from_sign_key_with_alloc(bytes, &mut vrfy_key)?;
-            let mut sh = SHAKE256::new();
-            sh.inject(bytes);
-            sh.flip();
-            let mut seed = [0u8; FN_DSA_SEED_SIZE];
-            sh.extract(&mut seed);
             return Some(Self {
                 variant,
-                seed,
+                seed: None,
                 sign_key: bytes.to_vec(),
                 vrfy_key,
             });
@@ -266,7 +305,7 @@ mod test {
         assert_eq!(sk_imported.public_key_bytes(), pk_bytes);
 
         let msg = b"CTAP2 WebAuthn FN-DSA-512 assertion challenge";
-        let sig = sk.sign(msg);
+        let sig = sk.sign(env.rng(), msg).unwrap();
         assert_eq!(sig.len(), FN_DSA_512_SIG_SIZE);
 
         let vk = VerifyingKeyStandard::decode(&pk_bytes).expect("decode vrfy key");
@@ -288,7 +327,7 @@ mod test {
         assert_eq!(sk, sk_imported);
 
         let msg = b"CTAP2 WebAuthn FN-DSA-1024 assertion challenge";
-        let sig = sk.sign(msg);
+        let sig = sk.sign(env.rng(), msg).unwrap();
         assert_eq!(sig.len(), FN_DSA_1024_SIG_SIZE);
 
         let vk = VerifyingKeyStandard::decode(&pk_bytes).expect("decode vrfy key");
@@ -329,5 +368,69 @@ mod test {
                 pubkeys.push(pk);
             }
         }
+    }
+    #[test]
+    fn test_fndsa_encoded_roundtrip_context_and_randomness() {
+        let mut env = TestEnv::default();
+        for variant in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024] {
+            let key = FnDsaSecretKey::import(variant, &[42; 32]).unwrap();
+            let full = FnDsaSecretKey::import(variant, &key.sign_key).unwrap();
+            assert_eq!(full.export(), key.sign_key);
+            let restored = FnDsaSecretKey::import(variant, &full.export()).unwrap();
+            assert_eq!(restored.vrfy_key, key.vrfy_key);
+            assert_eq!(
+                restored.sign_with_ctx(env.rng(), b"check", &[0; 256]),
+                Err(FnDsaError::ContextTooLong)
+            );
+            let ctx = [1; 255];
+            let vk = VerifyingKeyStandard::decode(&key.vrfy_key).unwrap();
+            let a = restored.sign_with_ctx(env.rng(), b"check", &ctx).unwrap();
+            let b = restored.sign_with_ctx(env.rng(), b"check", &ctx).unwrap();
+            assert_ne!(a, b);
+            for sig in [a, b] {
+                assert!(vk.verify(&sig, &DomainContext(&ctx), &HASH_ID_RAW, b"check"));
+                assert!(!vk.verify(&sig, &DomainContext(&[]), &HASH_ID_RAW, b"check"));
+            }
+        }
+    }
+    // Regression digests from 6767de8's native sign_with_alloc with supplied
+    // SHAKE256 randomness. These are OpenSK vectors, not NIST validation vectors.
+    #[test]
+    fn test_fndsa_binary64_vectors() {
+        let expected: [[u8; 32]; 2] = [
+            [
+                244, 236, 167, 229, 115, 200, 51, 75, 126, 29, 199, 158, 131, 64, 76, 176, 150,
+                142, 60, 72, 82, 253, 197, 166, 150, 37, 229, 17, 0, 135, 222, 100,
+            ],
+            [
+                172, 118, 36, 93, 74, 54, 46, 218, 145, 206, 88, 148, 82, 86, 120, 33, 247, 34, 8,
+                52, 36, 100, 92, 9, 2, 237, 132, 167, 218, 55, 224, 109,
+            ],
+        ];
+        for (v, want) in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024]
+            .into_iter()
+            .zip(expected)
+        {
+            let key = FnDsaSecretKey::import(v, &[42; 32]).unwrap();
+            let mut rng = Shake256Drbg::from_seed_bytes(&[99; 32]);
+            let sig = key.sign(&mut rng, b"OpenSK binary64").unwrap();
+            let mut sh = SHAKE256::new();
+            sh.inject(&sig);
+            sh.flip();
+            let mut got = [0; 32];
+            sh.extract(&mut got);
+            assert_eq!(got, want);
+        }
+    }
+    #[cfg(feature = "fndsa-self-check")]
+    #[test]
+    fn test_fndsa_self_check_rejects_unrelated_public_key() {
+        let mut key = FnDsaSecretKey::import(FnDsaVariant::FnDsa512, &[42; 32]).unwrap();
+        key.vrfy_key.fill(0);
+        let mut env = TestEnv::default();
+        assert_eq!(
+            key.sign(env.rng(), b"test"),
+            Err(FnDsaError::VerificationFailed)
+        );
     }
 }

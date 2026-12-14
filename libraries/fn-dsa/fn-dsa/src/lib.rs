@@ -125,6 +125,7 @@ pub use fn_dsa_comm::{
 };
 pub use fn_dsa_comm::shake::{SHAKE, SHAKE128, SHAKE256, SHA3_224, SHA3_256, SHA3_384, SHA3_512};
 pub use fn_dsa_kgen::{KeyPairGenerator, KeyPairGeneratorStandard, KeyPairGeneratorWeak, KeyPairGenerator512, KeyPairGenerator1024, keygen_with_alloc};
+pub use fn_dsa_sign::{SigningWorkspace, sign_with_workspace, FLOAT_PROFILE};
 pub use fn_dsa_sign::{SigningKey, SigningKeyStandard, SigningKeyWeak, SigningKey512, SigningKey1024, sign_with_alloc, vrfy_key_from_sign_key_with_alloc};
 pub use fn_dsa_vrfy::{VerifyingKey, VerifyingKeyStandard, VerifyingKeyWeak, VerifyingKey512, VerifyingKey1024};
 

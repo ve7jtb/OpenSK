@@ -260,7 +260,9 @@ impl<E: Env> PrivateKey<E> {
             #[cfg(feature = "mldsa")]
             PrivateKey::MlDsa(key) => key.sign(message),
             #[cfg(feature = "fndsa")]
-            PrivateKey::FnDsa(key) => key.sign(message),
+            PrivateKey::FnDsa(key) => key
+                .sign(rng, message)
+                .map_err(|_| Ctap2StatusCode::CTAP2_ERR_VENDOR_HARDWARE_FAILURE)?,
             #[cfg(feature = "pq_composite")]
             PrivateKey::Composite(key) => key.sign(message),
             #[cfg(feature = "rs256")]

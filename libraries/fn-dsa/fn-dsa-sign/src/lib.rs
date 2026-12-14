@@ -133,6 +133,24 @@ pub fn vrfy_key_from_sign_key_with_alloc(src: &[u8], vrfy_key: &mut [u8]) -> Opt
     decoded_logn.map(|_| ())
 }
 
+/// Active signing arithmetic. More restrictive Cargo features take precedence.
+pub const FLOAT_PROFILE: &str = if cfg!(feature = "float_emu") || !cfg!(any(
+    target_arch = "aarch64", target_arch = "arm64ec", target_arch = "x86_64",
+    target_arch = "riscv64",
+)) {
+    "emulated"
+} else if cfg!(all(feature = "div_emu", feature = "sqrt_emu")) {
+    "hardened"
+} else if cfg!(any(feature = "div_emu", feature = "sqrt_emu")) {
+    "mixed"
+} else {
+    "native"
+};
+
+/// Reusable FFT scratch space. Only the zeroed capacity survives a call.
+#[derive(Default, ZeroizeOnDrop)]
+pub struct SigningWorkspace(alloc::vec::Vec<flr::FLR>);
+
 /// Sign a message from an encoded signing key using heap-allocated temporary
 /// buffers (`alloc::vec!`), avoiding large stack allocations on embedded targets.
 #[inline(never)]
@@ -144,6 +162,19 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
     hv: &[u8],
     sig: &mut [u8],
 ) -> Option<()> {
+    sign_with_workspace(src, rng, ctx, id, hv, sig, &mut SigningWorkspace::default())
+}
+
+/// As sign_with_alloc, retaining the largest scratch allocation across calls.
+pub fn sign_with_workspace<T: CryptoRng + RngCore>(
+    src: &[u8],
+    rng: &mut T,
+    ctx: &DomainContext,
+    id: &HashIdentifier,
+    hv: &[u8],
+    sig: &mut [u8],
+    workspace: &mut SigningWorkspace,
+) -> Option<()> {
     if src.is_empty() {
         return None;
     }
@@ -152,19 +183,23 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
         return None;
     }
     let n = 1usize << logn;
-    let mut f = alloc::vec![0i8; n];
-    let mut g = alloc::vec![0i8; n];
-    let mut F = alloc::vec![0i8; n];
-    let mut G = alloc::vec![0i8; n];
-    let mut vrfy_key = alloc::vec![0u8; vrfy_key_size(logn)];
+    if ctx.0.len() > 255 || (id.0 == [0xFE] && hv.len() != 64) {
+        return None;
+    }
+    // Keep secret scratch buffers off the stack, including on early returns.
+    use zeroize::Zeroizing;
+    let mut f = Zeroizing::new(alloc::vec![0i8; n]);
+    let mut g = Zeroizing::new(alloc::vec![0i8; n]);
+    let mut F = Zeroizing::new(alloc::vec![0i8; n]);
+    let mut G = Zeroizing::new(alloc::vec![0i8; n]);
+    let mut vrfy_key = Zeroizing::new(alloc::vec![0u8; vrfy_key_size(logn)]);
     let mut hashed_vrfy_key = [0u8; 64];
     let mut hashed_sign_key = [0u8; 40];
-    let mut tmp_i16 = alloc::vec![0i16; n];
-    let mut tmp_u16 = alloc::vec![0u16; 2 * n];
-    let mut tmp_flr_buf = [flr::FLR::ZERO; 9 * 1024];
-    let tmp_flr = &mut tmp_flr_buf[..9 * n];
+    let mut tmp_i16 = Zeroizing::new(alloc::vec![0i16; n]);
+    let mut tmp_u16 = Zeroizing::new(alloc::vec![0u16; 2 * n]);
+
     #[cfg(not(feature = "small_context"))]
-    let mut basis = alloc::vec![flr::FLR::ZERO; 4 * n];
+    let mut basis = Zeroizing::new(alloc::vec![flr::FLR::ZERO; 4 * n]);
 
     let decoded = decode_inner(
         logn,
@@ -180,10 +215,6 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
         src,
     );
     if decoded.is_none() {
-        f.zeroize();
-        g.zeroize();
-        F.zeroize();
-        G.zeroize();
         hashed_sign_key.zeroize();
         return None;
     }
@@ -192,9 +223,6 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
     compute_basis_inner(logn, &f, &g, &F, &G, &mut basis);
 
     let mu = if id.0.len() == 1 && id.0[0] == 0xFE {
-        if hv.len() != 64 {
-            return None;
-        }
         let mut mubuf = [0u8; 64];
         mubuf.copy_from_slice(hv);
         mubuf
@@ -203,7 +231,11 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
     };
 
     let mut seed = [0u8; 40];
-    rng.fill_bytes(&mut seed);
+    if rng.try_fill_bytes(&mut seed).is_err() {
+        seed.zeroize();
+        hashed_sign_key.zeroize();
+        return None;
+    }
 
     let mut sh = SHAKE256::new();
     sh.inject(&hashed_sign_key);
@@ -212,6 +244,8 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
     sh.flip();
     sh.extract(&mut seed);
 
+    workspace.0.resize(9 * n, flr::FLR::ZERO);
+    let tmp_flr = &mut workspace.0[..];
     let ok = sign_inner::<SHAKE256_PRNG>(
         logn,
         &seed,
@@ -228,17 +262,9 @@ pub fn sign_with_alloc<T: CryptoRng + RngCore>(
         tmp_flr,
     );
 
-    f.zeroize();
-    g.zeroize();
-    F.zeroize();
-    G.zeroize();
+    tmp_flr.zeroize();
     hashed_sign_key.zeroize();
     seed.zeroize();
-    tmp_i16.zeroize();
-    tmp_u16.zeroize();
-    tmp_flr.zeroize();
-    #[cfg(not(feature = "small_context"))]
-    basis.zeroize();
 
     if ok {
         Some(())
@@ -428,10 +454,13 @@ macro_rules! sign_key_impl {
         {
             let n = 1usize << self.logn;
 
+            if ctx.0.len() > 255 || sig.len() != signature_size(self.logn) {
+                return None;
+            }
             // Get the message representative.
             let mu = if id.0.len() == 1 && id.0[0] == 0xFE {
                 // External mu mode. The mu value is in hv.
-                assert!(hv.len() == 64);
+                if hv.len() != 64 { return None; }
                 let mut mubuf = [0u8; 64];
                 mubuf[..].copy_from_slice(hv);
                 mubuf
@@ -441,7 +470,10 @@ macro_rules! sign_key_impl {
 
             // Get a 40-byte seed from the provided RNG.
             let mut seed = [0u8; 40];
-            rng.fill_bytes(&mut seed);
+            if rng.try_fill_bytes(&mut seed).is_err() {
+                seed.zeroize();
+                return None;
+            }
 
             // Hedging: replace the seed with a derived seed.
             let mut sh = SHAKE256::new();
@@ -464,6 +496,7 @@ macro_rules! sign_key_impl {
                         &mut self.tmp_i16, &mut self.tmp_u16,
                         &mut self.tmp_flr);
                 }
+                seed.zeroize();
                 return if rr { Some(()) } else { None };
             }
 
@@ -473,6 +506,7 @@ macro_rules! sign_key_impl {
                 #[cfg(not(feature = "small_context"))]
                 &self.basis[..(4 * n)],
                 &mut self.tmp_i16, &mut self.tmp_u16, &mut self.tmp_flr);
+            seed.zeroize();
             return if rr { Some(()) } else { None };
         }
     }

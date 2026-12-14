@@ -50,3 +50,36 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: libraries/opensk
+
+  fndsa-float:
+    name: FN-DSA binary64
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        profile: [native, hardened, emulated]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check signing library and OpenSK vectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.profile }}" in
+            native)   sign=small_context; api=std ;;
+            hardened) sign=div_emu,sqrt_emu; api=std,fndsa-float-hardened,fndsa-self-check ;;
+            emulated) sign=float_emu; api=std,fndsa-float-emulated,fndsa-self-check ;;
+          esac
+          cd libraries/fn-dsa/fn-dsa-sign
+          cargo +stable test --locked --lib --features "$sign"
+          if [[ "$sign" != small_context ]]; then
+            cargo +stable rustc --locked --release --features "$sign" --lib -- --emit=asm
+            asm="$(find "$(cargo +stable metadata --format-version=1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/release/deps" -name 'fn_dsa_sign-*.s' -print -quit)"
+            test -s "$asm"
+            if grep -Ei '^[[:space:]]+(f(div|sqrt)([.][24]d)?|v?(div|sqrt)(sd|pd))[[:space:]]' "$asm"; then
+              exit 1
+            fi
+          fi
+          cd ../../opensk
+          cargo +stable test --locked --lib --features "$api" fndsa
