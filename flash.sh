@@ -105,6 +105,16 @@ if [[ "$TARGET" != "host" ]]; then
   sleep 1
 fi
 
+# Apply the timer fix only for the DK runner build. Keep the pinned
+# Wasefire checkout unchanged between builds, including on build failure.
+nordic_xtask() (
+  local patch="$SCRIPT_DIR/scripts/nordic-keepalive.patch"
+  git apply --check "$patch" || exit 1
+  git apply "$patch" || exit 1
+  trap 'git apply --reverse "$patch" || exit 1' EXIT
+  cargo xtask "$@"
+)
+
 case $TARGET in
   host)
     if [ "${CMD[0]}" = "update" ]; then
@@ -125,7 +135,7 @@ case $TARGET in
       FEATURES+=",opensk/fndsa-float-hardened,opensk/fndsa-stack-scratch"
     fi
     if [ "${CMD[0]}" = "flash" ]; then
-      cargo xtask "${XTASK_FLAGS[@]}" applet rust ../.. --opt-level=z --features="$FEATURES" \
+      nordic_xtask "${XTASK_FLAGS[@]}" applet rust ../.. --opt-level=z --features="$FEATURES" \
         runner nordic "${RUNNER_LOG_FLAGS[@]}" --opt-level=z --features=usb-ctap \
           --features="$SOFTWARE_CRYPTO_FEATURES"
       cargo build --manifest-path crates/runner-nordic/crates/bootloader/Cargo.toml \
@@ -139,7 +149,7 @@ case $TARGET in
       ./scripts/wrapper.sh probe-rs download --chip=nRF52840_xxAA target/thumbv7em-none-eabi/release/runner-nordic
       ./scripts/wrapper.sh probe-rs reset --chip=nRF52840_xxAA
     else
-      cargo xtask "${XTASK_FLAGS[@]}" applet rust ../.. --opt-level=z --features="$FEATURES" \
+      nordic_xtask "${XTASK_FLAGS[@]}" applet rust ../.. --opt-level=z --features="$FEATURES" \
         runner nordic "${RUNNER_LOG_FLAGS[@]}" --opt-level=z --features=usb-ctap \
           --features="$SOFTWARE_CRYPTO_FEATURES" \
         "${CMD[@]}"

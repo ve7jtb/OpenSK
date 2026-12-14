@@ -1,0 +1,164 @@
+diff --git a/crates/runner-nordic/src/board/usb.rs b/crates/runner-nordic/src/board/usb.rs
+index 443d7a82..0db7371d 100644
+--- a/crates/runner-nordic/src/board/usb.rs
++++ b/crates/runner-nordic/src/board/usb.rs
+@@ -34,8 +34,10 @@ pub type ProtocolImpl = wasefire_protocol_usb::Impl<'static, Usb, crate::board::
+ 
+ #[cfg(feature = "_usb")]
+ impl Api for Impl {
+-    #[cfg(feature = "usb-ctap")]
++    #[cfg(all(feature = "usb-ctap", feature = "ble-adv"))]
+     type Ctap = WithHid<Impl>;
++    #[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++    type Ctap = TimedHid;
+     #[cfg(feature = "usb-serial")]
+     type Serial = WithSerial<Impl>;
+ }
+@@ -148,3 +150,86 @@ impl HasSerial for Impl {
+         with_state(|state| f(&mut state.serial))
+     }
+ }
++
++// TIMER0 is available only when the BLE radio is disabled.
++#[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++pub use timed::{Keepalive, TimedHid};
++
++#[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++mod timed {
++    use nrf52840_hal::Timer;
++    use nrf52840_hal::pac::TIMER0;
++    use wasefire_board_api::usb::ctap::{Api, Event};
++
++    use super::{Error, Impl, WithHid, with_state};
++
++    pub enum TimedHid {}
++
++    impl Api for TimedHid {
++        fn read(output: &mut [u8; 64]) -> Result<bool, Error> {
++            WithHid::<Impl>::read(output)
++        }
++
++        fn write(input: &[u8; 64]) -> Result<bool, Error> {
++            // Serialize the first response packet and timer cancellation.
++            critical_section::with(|_| {
++                let sent = WithHid::<Impl>::write(input)?;
++                if sent {
++                    with_state(|state| state.keepalive.sent(input));
++                }
++                Ok(sent)
++            })
++        }
++
++        fn enable(event: &Event) -> Result<(), Error> {
++            WithHid::<Impl>::enable(event)
++        }
++
++        fn disable(event: &Event) -> Result<(), Error> {
++            WithHid::<Impl>::disable(event)
++        }
++    }
++
++    pub struct Keepalive {
++        timer: Timer<TIMER0>,
++        report: [u8; 64],
++        remaining: u8,
++    }
++
++    impl Keepalive {
++        const INTERVAL_US: u32 = 40_000;
++
++        pub fn new(timer: TIMER0) -> Self {
++            let mut timer = Timer::one_shot(timer);
++            timer.enable_interrupt();
++            Self { timer, report: [0; 64], remaining: 0 }
++        }
++
++        fn sent(&mut self, packet: &[u8; 64]) {
++            // Only repeat a complete CTAPHID_KEEPALIVE, never response data.
++            if matches!(packet[4..8], [0xbb, 0, 1, 1 | 2]) {
++                self.report[..8].copy_from_slice(&packet[..8]);
++                // Stop after 3 seconds without a fresh applet heartbeat.
++                self.remaining = 75;
++                self.timer.start(Self::INTERVAL_US);
++            } else if packet[..4] == self.report[..4] {
++                self.stop();
++            }
++        }
++
++        pub fn stop(&mut self) {
++            self.remaining = 0;
++        }
++
++        pub fn tick(&mut self) -> Option<[u8; 64]> {
++            if !self.timer.reset_if_finished() || self.remaining == 0 {
++                return None;
++            }
++            self.remaining -= 1;
++            if self.remaining != 0 {
++                self.timer.start(Self::INTERVAL_US);
++            }
++            Some(self.report)
++        }
++    }
++}
+diff --git a/crates/runner-nordic/src/main.rs b/crates/runner-nordic/src/main.rs
+index 35d48e42..6c20db5f 100644
+--- a/crates/runner-nordic/src/main.rs
++++ b/crates/runner-nordic/src/main.rs
+@@ -103,6 +103,8 @@ struct State {
+     protocol: wasefire_protocol_usb::Rpc<'static, Usb>,
+     #[cfg(feature = "usb-ctap")]
+     ctap: Ctap<'static, Usb>,
++    #[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++    keepalive: board::usb::Keepalive,
+     #[cfg(feature = "usb-serial")]
+     serial: Serial<'static, Usb>,
+     clock: Clock,
+@@ -276,6 +278,8 @@ fn main() -> ! {
+         protocol,
+         #[cfg(feature = "usb-ctap")]
+         ctap,
++        #[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++        keepalive: board::usb::Keepalive::new(p.TIMER0),
+         #[cfg(feature = "usb-serial")]
+         serial,
+         clock,
+@@ -324,6 +328,8 @@ interrupts! {
+     RADIO = radio(),
+     #[cfg(feature = "ble-adv")]
+     TIMER0 = radio_timer(),
++    #[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++    TIMER0 = keepalive(),
+     TIMER1 = clock(),
+     TIMER2 = timer(0),
+     TIMER3 = timer(1),
+@@ -373,6 +379,20 @@ fn radio_timer() {
+     with_state(|state| state.ble.tick_timer())
+ }
+ 
++#[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++fn keepalive() {
++    with_state(|state| {
++        if let Some(report) = state.keepalive.tick() {
++            // Never wait on a busy endpoint in an interrupt.
++            if state.usb_dev.state() == UsbDeviceState::Configured {
++                let _ = state.ctap.class().push_raw_input(&report);
++            } else {
++                state.keepalive.stop();
++            }
++        }
++    })
++}
++
+ fn clock() {
+     with_state(|state| state.clock.tick())
+ }
+@@ -414,6 +434,8 @@ fn usbd() {
+             }
+         }
+         if state.usb_dev.state() != UsbDeviceState::Configured {
++            #[cfg(all(feature = "usb-ctap", not(feature = "ble-adv")))]
++            state.keepalive.stop();
+             return;
+         }
+         state.protocol.tick(|event| state.events.push(event.into()));

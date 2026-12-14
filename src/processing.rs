@@ -48,6 +48,7 @@ pub fn poll() {
     // checkpoint. A keepalive always fits in one 64-byte report.
     let mut reports = CtapHid::<WasefireEnv>::keepalive(*cid, KeepaliveStatus::Processing);
     if matches!(ctap::write(&reports.next().unwrap()), Ok(true)) {
-        *deadline = now + KEEPALIVE_DELAY_MS as u64 * 1000;
+        // Leave time for endpoint polling and command transitions.
+        *deadline = now + KEEPALIVE_DELAY_MS as u64 * 500;
     }
 }

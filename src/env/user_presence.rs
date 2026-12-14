@@ -51,6 +51,9 @@ impl UserPresence for Impl {
                 touch.is_present() || timeout.is_over() || listener.is_notified()
             });
             if touch.is_present() {
+                // Change the active status as soon as user presence completes.
+                #[cfg(feature = "fndsa")]
+                crate::processing::poll();
                 return Ok((Ok(()), RecvStatus::Timeout));
             }
             if timeout.is_over() {
