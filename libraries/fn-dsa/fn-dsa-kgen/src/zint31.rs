@@ -435,6 +435,7 @@ pub(crate) fn zint_bezout(u: &mut [u32], v: &mut [u32],
     // at least 31 bits at each outer iteration.
     let mut num = 62 * nlen + 31;
     while num >= 31 {
+        fn_dsa_comm::progress();
         num -= 31;
 
         // Extract the top 32 bits of a and b: if j is such that:

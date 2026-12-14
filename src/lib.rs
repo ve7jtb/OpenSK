@@ -23,10 +23,14 @@ use opensk::env::Env as _;
 
 mod blink;
 mod env;
+#[cfg(feature = "fndsa")]
+mod processing;
 mod touch;
 
 #[allow(dead_code)]
 fn main() -> ! {
+    #[cfg(feature = "fndsa")]
+    opensk::api::crypto::fndsa::set_progress_callback(processing::poll);
     let mut opensk_ctap = opensk::Ctap::new(env::init());
     let mut wink: Option<blink::Blink> = None;
     #[cfg(feature = "ctap1")]
@@ -51,7 +55,12 @@ fn main() -> ! {
             opensk_ctap.u2f_grant_user_presence();
         }
         if let Some(recv_packet) = recv_packet {
-            for send_packet in opensk_ctap.process_hid_packet(&recv_packet, Transport::MainHid) {
+            #[cfg(feature = "fndsa")]
+            processing::begin(&recv_packet);
+            let response = opensk_ctap.process_hid_packet(&recv_packet, Transport::MainHid);
+            #[cfg(feature = "fndsa")]
+            processing::end();
+            for send_packet in response {
                 if opensk_ctap
                     .env()
                     .hid_connection()

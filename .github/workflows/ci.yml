@@ -62,13 +62,17 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        # Stable Cargo cannot parse the nightly Wasefire root manifest.
+        with:
+          sparse-checkout: /libraries/
+          sparse-checkout-cone-mode: false
       - name: Check signing library and OpenSK vectors
         shell: bash
         run: |
           set -euo pipefail
           case "${{ matrix.profile }}" in
             native)   sign=small_context; api=std ;;
-            hardened) sign=div_emu,sqrt_emu; api=std,fndsa-float-hardened,fndsa-self-check ;;
+            hardened) sign=div_emu,sqrt_emu; api=std,fndsa-float-hardened,fndsa-self-check,fndsa-progress,fndsa-stack-scratch ;;
             emulated) sign=float_emu; api=std,fndsa-float-emulated,fndsa-self-check ;;
           esac
           cd libraries/fn-dsa/fn-dsa-sign

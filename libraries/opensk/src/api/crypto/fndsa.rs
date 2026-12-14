@@ -28,6 +28,8 @@ use fn_dsa::{
 };
 
 pub use fn_dsa::FLOAT_PROFILE;
+#[cfg(feature = "fndsa-progress")]
+pub use fn_dsa::set_progress_callback;
 pub const SELF_CHECK: bool = cfg!(feature = "fndsa-self-check");
 
 #[cfg(feature = "std")]
@@ -289,6 +291,29 @@ mod test {
     use crate::env::Env;
     use crate::env::test::TestEnv;
     use fn_dsa::{VerifyingKey, VerifyingKeyStandard};
+
+    #[cfg(all(
+        feature = "fndsa-progress",
+        feature = "fndsa-float-hardened",
+        feature = "std"
+    ))]
+    #[test]
+    fn test_fndsa_progress_during_keygen_import_and_signing() {
+        std::thread_local! {
+            static TICKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        }
+        set_progress_callback(|| TICKS.with(|n| n.set(n.get() + 1)));
+        let mut env = TestEnv::default();
+        for variant in [FnDsaVariant::FnDsa512, FnDsaVariant::FnDsa1024] {
+            TICKS.set(0);
+            let key = FnDsaSecretKey::random(env.rng(), variant);
+            assert!(TICKS.replace(0) > 1);
+            let restored = FnDsaSecretKey::import(variant, &key.export()).unwrap();
+            assert!(TICKS.replace(0) > 1);
+            restored.sign(env.rng(), b"check progress").unwrap();
+            assert!(TICKS.replace(0) > 1);
+        }
+    }
 
     #[test]
     fn test_fndsa512_keygen_export_import_sign_verify() {

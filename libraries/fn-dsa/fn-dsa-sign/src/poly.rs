@@ -203,6 +203,7 @@ pub(crate) fn FFT(logn: u32, f: &mut [FLR]) {
         let hn = n >> 1;
         let mut t = hn;
         for lm in 1..logn {
+            fn_dsa_comm::progress();
             let m = 1 << lm;
             let hm = m >> 1;
             let ht = t >> 1;
@@ -435,6 +436,7 @@ pub(crate) fn iFFT(logn: u32, f: &mut [FLR]) {
         let hn = n >> 1;
         let mut t = 1;
         for lm in 1..logn {
+            fn_dsa_comm::progress();
             let hm = 1 << (logn - lm);
             let dt = t << 1;
             let mut j0 = 0;

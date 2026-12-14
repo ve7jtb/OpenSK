@@ -36,6 +36,8 @@ license = "Unlicense"
 repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
+progress = ["fn-dsa-comm/progress"]
+stack_scratch = ["fn-dsa-sign/stack_scratch", "fn-dsa-kgen/stack_scratch"]
 default = []
 no_avx2 = ["fn-dsa-sign/no_avx2", "fn-dsa-kgen/no_avx2", "fn-dsa-vrfy/no_avx2", "fn-dsa-comm/no_avx2"]
 float_hardened = ["fn-dsa-sign/div_emu", "fn-dsa-sign/sqrt_emu"]

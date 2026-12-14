@@ -152,7 +152,7 @@ pub const FLOAT_PROFILE: &str = if cfg!(feature = "float_emu") || !cfg!(any(
 pub struct SigningWorkspace(alloc::vec::Vec<flr::FLR>);
 
 /// Sign a message from an encoded signing key using heap-allocated temporary
-/// buffers (`alloc::vec!`), avoiding large stack allocations on embedded targets.
+/// buffers. With `stack_scratch`, reserve 72 KiB on the stack for the FFT.
 #[inline(never)]
 pub fn sign_with_alloc<T: CryptoRng + RngCore>(
     src: &[u8],
@@ -186,7 +186,7 @@ pub fn sign_with_workspace<T: CryptoRng + RngCore>(
     if ctx.0.len() > 255 || (id.0 == [0xFE] && hv.len() != 64) {
         return None;
     }
-    // Keep secret scratch buffers off the stack, including on early returns.
+    // Wipe secret buffers on early returns as well.
     use zeroize::Zeroizing;
     let mut f = Zeroizing::new(alloc::vec![0i8; n]);
     let mut g = Zeroizing::new(alloc::vec![0i8; n]);
@@ -244,8 +244,20 @@ pub fn sign_with_workspace<T: CryptoRng + RngCore>(
     sh.flip();
     sh.extract(&mut seed);
 
-    workspace.0.resize(9 * n, flr::FLR::ZERO);
-    let tmp_flr = &mut workspace.0[..];
+    // The Nordic DK has a 184 KiB stack and only 72 KiB for data and heap.
+    // The largest FFT buffer alone needs 72 KiB. Both paths wipe it below.
+    #[cfg(feature = "stack_scratch")]
+    let mut stack_fft = [flr::FLR::ZERO; 9 * 1024];
+    #[cfg(feature = "stack_scratch")]
+    let tmp_flr = {
+        let _ = workspace;
+        &mut stack_fft[..9 * n]
+    };
+    #[cfg(not(feature = "stack_scratch"))]
+    let tmp_flr = {
+        workspace.0.resize(9 * n, flr::FLR::ZERO);
+        &mut workspace.0[..]
+    };
     let ok = sign_inner::<SHAKE256_PRNG>(
         logn,
         &seed,
@@ -692,6 +704,7 @@ fn sign_inner<P: PRNG>(logn: u32, seed: &[u8],
     // less than 2^(-256); if we run out of iterations then we assume
     // that the private key is incorrect.
     for counter in 0..27u8 {
+        fn_dsa_comm::progress();
         // Initialize a PRNG with the seed and the counter.
         let mut seed2 = [0u8; 41];
         seed2[..40].copy_from_slice(&seed);

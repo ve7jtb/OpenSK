@@ -4,6 +4,26 @@
 //! key pair generation, signing, and verifying. It is not meant to
 //! be used directly.
 
+// Installed once by the single-threaded applet. Other consumers compile
+// out the checkpoints and do not depend on a USB stack.
+#[cfg(feature = "progress")]
+static PROGRESS: spin::Once<fn()> = spin::Once::new();
+
+/// Register a non-blocking progress callback. It must not re-enter FN-DSA.
+#[cfg(feature = "progress")]
+pub fn set_progress_callback(callback: fn()) {
+    PROGRESS.call_once(|| callback);
+}
+
+/// Yield at coarse algorithm boundaries without passing cryptographic data.
+#[inline(always)]
+pub fn progress() {
+    #[cfg(feature = "progress")]
+    if let Some(callback) = PROGRESS.get() {
+        callback();
+    }
+}
+
 /// Encoding/decoding primitives.
 pub mod codec;
 

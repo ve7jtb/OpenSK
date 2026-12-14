@@ -36,12 +36,19 @@ license = "Unlicense"
 repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
+progress = ["dep:spin"]
 default = []
 no_avx2 = []
 
 [lib]
 name = "fn_dsa_comm"
 path = "src/lib.rs"
+
+[dependencies.spin]
+version = "0.12"
+default-features = false
+features = ["once"]
+optional = true
 
 [dependencies.rand_core]
 version = "0.6"

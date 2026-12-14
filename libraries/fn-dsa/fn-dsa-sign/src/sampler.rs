@@ -425,6 +425,9 @@ impl<T: PRNG> Sampler<T> {
         t0: &mut [FLR], t1: &mut [FLR],
         g00: &mut [FLR], g01: &mut [FLR], g11: &mut [FLR], tmp: &mut [FLR])
     {
+        if logn >= 4 {
+            fn_dsa_comm::progress();
+        }
         // When logn = 1, arrays have length 2; we unroll the last steps.
         #[cfg(all(target_arch = "x86", target_feature = "sse2", not(feature = "div_emu"), not(feature = "sqrt_emu")))]
         if logn == 1 {

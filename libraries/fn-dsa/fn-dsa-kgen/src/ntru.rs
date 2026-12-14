@@ -92,6 +92,7 @@ pub(crate) fn solve_NTRU(logn: u32,
         return false;
     }
     for depth in (1..logn).rev() {
+        fn_dsa_comm::progress();
         if !solve_NTRU_intermediate(logn, f, g, depth, tmp_u32, tmp_fxr) {
             return false;
         }
@@ -465,6 +466,7 @@ fn solve_NTRU_intermediate(logn_top: u32,
         let mut FGlen = llen;
         let reduce_bits = REDUCE_BITS[logn_top as usize];
         loop {
+            fn_dsa_comm::progress();
             // Convert F into fixed-point. We want to apply scaling
             // scale_FG + scale_x.
             let (sch, coff) = divrem31(scale_FG);
@@ -856,6 +858,7 @@ fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
     // Compute all the reduced (f,g) values, saving the intermediate
     // values (except that the highest levels).
     for d in 0..logn {
+        fn_dsa_comm::progress();
         make_fg_step(logn, d, work);
         let d2 = d + 1;
         if d2 < logn && d2 >= MIN_SAVE_FG[logn as usize] {

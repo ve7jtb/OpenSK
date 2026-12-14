@@ -102,6 +102,8 @@
 //! [rand_core]: https://crates.io/crates/rand_core
 //! [zeroize]: https://crates.io/crates/zeroize
 
+#[cfg(feature = "progress")]
+pub use fn_dsa_comm::set_progress_callback;
 pub use fn_dsa_comm::{
     sign_key_size, vrfy_key_size, signature_size,
     FN_DSA_LOGN_512, FN_DSA_LOGN_1024,

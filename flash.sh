@@ -121,6 +121,9 @@ case $TARGET in
       "${CMD[@]}"
     ;;
   nrf52840dk)
+    if [[ ",$FEATURES," == *",fndsa,"* ]]; then
+      FEATURES+=",opensk/fndsa-float-hardened,opensk/fndsa-stack-scratch"
+    fi
     if [ "${CMD[0]}" = "flash" ]; then
       cargo xtask "${XTASK_FLAGS[@]}" applet rust ../.. --opt-level=z --features="$FEATURES" \
         runner nordic "${RUNNER_LOG_FLAGS[@]}" --opt-level=z --features=usb-ctap \

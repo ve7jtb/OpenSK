@@ -36,6 +36,7 @@ license = "Unlicense"
 repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
+stack_scratch = []
 default = ["small_context"]
 div_emu = ["no_avx2"]
 float_emu = ["div_emu", "sqrt_emu"]

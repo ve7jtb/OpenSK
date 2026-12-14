@@ -99,7 +99,7 @@ pub use fn_dsa_comm::{
 };
 
 /// Generate a key pair using heap-allocated temporary buffers (`alloc::vec!`),
-/// avoiding large stack allocations on constrained embedded targets.
+/// except that `stack_scratch` places the 20 KiB fixed-point buffer on the stack.
 pub fn keygen_with_alloc<T: CryptoRng + RngCore>(
     logn: u32,
     rng: &mut T,
@@ -110,6 +110,9 @@ pub fn keygen_with_alloc<T: CryptoRng + RngCore>(
     let mut tmp_i8 = alloc::vec![0i8; 4 << logn];
     let mut tmp_u16 = alloc::vec![0u16; 2 << logn];
     let mut tmp_u32 = alloc::vec![0u32; 5 << logn];
+    #[cfg(feature = "stack_scratch")]
+    let mut tmp_fxr = [fxp::FXR::ZERO; 5 * 512];
+    #[cfg(not(feature = "stack_scratch"))]
     let mut tmp_fxr = alloc::vec![fxp::FXR::ZERO; 5 << (logn - 1)];
     keygen_inner(
         logn,
@@ -119,7 +122,7 @@ pub fn keygen_with_alloc<T: CryptoRng + RngCore>(
         &mut tmp_i8,
         &mut tmp_u16,
         &mut tmp_u32,
-        &mut tmp_fxr,
+        &mut tmp_fxr[..5 << (logn - 1)],
     );
     tmp_i8.zeroize();
     tmp_u16.zeroize();
@@ -309,6 +312,7 @@ fn keygen_from_seed(logn: u32, seed: &[u8],
     let mut rng = <shake::SHAKE256_PRNG as PRNG>::new(seed);
 
     loop {
+        fn_dsa_comm::progress();
         // Generate f with odd parity.
         gauss::sample_f(logn, &mut rng, f);
 
