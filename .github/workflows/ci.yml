@@ -75,6 +75,11 @@ jobs:
             hardened) sign=div_emu,sqrt_emu; api=std,fndsa-float-hardened,fndsa-self-check,fndsa-progress,fndsa-stack-scratch ;;
             emulated) sign=float_emu; api=std,fndsa-float-emulated,fndsa-self-check ;;
           esac
+          if [[ "$sign" == small_context ]]; then
+            for component in fn-dsa-comm fn-dsa-kgen fn-dsa-vrfy fn-dsa; do
+              (cd "libraries/fn-dsa/$component" && cargo +stable test --locked --release --lib)
+            done
+          fi
           cd libraries/fn-dsa/fn-dsa-sign
           cargo +stable test --locked --lib --features "$sign"
           cd ../../opensk

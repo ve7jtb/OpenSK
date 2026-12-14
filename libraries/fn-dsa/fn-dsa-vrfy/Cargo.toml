@@ -45,3 +45,6 @@ path = "src/lib.rs"
 
 [dependencies.fn-dsa-comm]
 path = "../fn-dsa-comm"
+
+[dev-dependencies]
+hex = "0.4.3"

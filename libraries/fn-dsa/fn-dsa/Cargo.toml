@@ -78,3 +78,6 @@ features = ["small_context"]
 
 [dependencies.fn-dsa-vrfy]
 path = "../fn-dsa-vrfy"
+
+[dev-dependencies]
+hex = "0.4.3"

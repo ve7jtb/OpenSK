@@ -50,3 +50,9 @@ path = "../fn-dsa-comm"
 [dependencies.zeroize]
 version = "1.5"
 features = ["zeroize_derive"]
+
+[dev-dependencies]
+hex = "0.4.3"
+sha2 = "0.10"
+num-bigint = "0.4"
+num-traits = "0.2"
