@@ -84,14 +84,19 @@ pub fn enc_cred_store_state<E: Env>(env: &mut E) -> CtapResult<[u8; 16]> {
     }
 }
 
-/// Rotates the 16-byte credential store state if it has already been initialized.
-fn rotate_cred_store_state_if_present<E: Env>(env: &mut E) -> CtapResult<()> {
-    if env.persist().find(keys::ENC_CRED_STORE_STATE)?.is_some() {
+/// Prepare rotation before handing the whole change to persistence.
+fn commit_credential_change(
+    env: &mut impl Env,
+    key: usize,
+    value: Option<&[u8]>,
+) -> CtapResult<()> {
+    let state = if env.persist().find(keys::ENC_CRED_STORE_STATE)?.is_some() {
         let random_bytes = env.rng().gen_uniform_u8x32();
-        let state = *array_ref![random_bytes, 0, 16];
-        env.persist().insert(keys::ENC_CRED_STORE_STATE, &state)?;
-    }
-    Ok(())
+        Some(*array_ref![random_bytes, 0, 16])
+    } else {
+        None
+    };
+    env.persist().commit_credential_change(key, value, state)
 }
 
 /// Returns the credential at the given key.
@@ -183,9 +188,7 @@ pub fn store_credential<E: Env>(
         Some(x) => x,
     };
     let value = serialize_credential(new_credential)?;
-    env.persist().write_credential_bytes(key, &value)?;
-    rotate_cred_store_state_if_present(env)?;
-    Ok(())
+    commit_credential_change(env, key, Some(&value))
 }
 
 /// Deletes a credential.
@@ -195,8 +198,7 @@ pub fn store_credential<E: Env>(
 /// Returns `CTAP2_ERR_NO_CREDENTIALS` if the credential is not found.
 pub fn delete_credential(env: &mut impl Env, credential_id: &[u8]) -> CtapResult<()> {
     let (key, _) = find_credential_item(env, credential_id)?;
-    env.persist().remove_credential(key)?;
-    rotate_cred_store_state_if_present(env)
+    commit_credential_change(env, key, None)
 }
 
 /// Updates a credential's user information.
@@ -217,8 +219,7 @@ pub fn update_credential<E: Env>(
     credential.user_display_name = user.user_display_name.filter(|s| !s.is_empty());
     credential.user_icon = user.user_icon.filter(|s| !s.is_empty());
     let value = serialize_credential(credential)?;
-    env.persist().write_credential_bytes(key, &value)?;
-    rotate_cred_store_state_if_present(env)
+    commit_credential_change(env, key, Some(&value))
 }
 
 /// Returns the number of credentials.

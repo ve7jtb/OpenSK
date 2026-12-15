@@ -104,6 +104,24 @@ pub trait Persist {
             .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
     }
 
+    /// Apply one CTAP mutation and its optional GetInfo state rotation.
+    /// Transactional backends should publish both changes together.
+    fn commit_credential_change(
+        &mut self,
+        key: usize,
+        value: Option<&[u8]>,
+        state: Option<[u8; 16]>,
+    ) -> CtapResult<()> {
+        match value {
+            Some(bytes) => self.write_credential_bytes(key, bytes)?,
+            None => self.remove_credential(key)?,
+        }
+        if let Some(state) = state {
+            self.insert(keys::ENC_CRED_STORE_STATE, &state)?;
+        }
+        Ok(())
+    }
+
     /// Writes a credential at the given key.
     fn write_credential_bytes(&mut self, key: usize, value: &[u8]) -> CtapResult<()> {
         if !keys::CREDENTIALS.contains(&key) {
