@@ -63,6 +63,16 @@ pub type LargeBlobBuffer = Vec<u8>;
 ///   When the trait gets extended, new features will silently work.
 ///   Credentials still need keys to be identified by.
 pub trait Persist {
+    /// Highest creation order retained outside the active credential range.
+    fn credential_order_floor(&self) -> CtapResult<u64> {
+        Ok(0)
+    }
+
+    /// Optional physical limit in additional credentials, independent of slot count.
+    fn credential_capacity(&self) -> CtapResult<usize> {
+        Ok(usize::MAX)
+    }
+
     /// Retrieves the value for a given key.
     fn find(&self, key: usize) -> CtapResult<Option<Vec<u8>>>;
 

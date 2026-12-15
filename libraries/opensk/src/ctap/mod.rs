@@ -818,6 +818,22 @@ impl<E: Env> CtapState<E> {
         self.stateful_command_permission.clear_old_channels(channel);
     }
 
+    /// Drop references into the credential store after an external commit.
+    /// Reset permission and in-progress large blob transfers are independent.
+    pub fn invalidate_credential_cursors(&mut self) {
+        let permission = &mut self.stateful_command_permission;
+        if matches!(
+            permission.command_type,
+            Some(
+                StatefulCommand::GetAssertion(_)
+                    | StatefulCommand::EnumerateRps(_)
+                    | StatefulCommand::EnumerateCredentials(_)
+            )
+        ) {
+            permission.clear();
+        }
+    }
+
     /// Checks if the application has any timers running.
     pub fn can_sleep(&mut self, env: &mut E) -> bool {
         !self.client_pin.has_token(env)
@@ -5219,6 +5235,32 @@ mod test {
     }
 
     #[test]
+    fn credential_changes_preserve_reset_and_clear_enumerations() {
+        let mut env = TestEnv::default();
+        let mut state = CtapState::<TestEnv>::new(&mut env);
+        state.invalidate_credential_cursors();
+        assert!(matches!(
+            state.stateful_command_permission.get_command(&mut env),
+            Ok(StatefulCommand::Reset)
+        ));
+        for command in [
+            StatefulCommand::EnumerateRps(1),
+            StatefulCommand::EnumerateCredentials(vec![1700]),
+        ] {
+            state
+                .stateful_command_permission
+                .set_command(&mut env, command, DUMMY_CHANNEL);
+            state.invalidate_credential_cursors();
+            assert!(
+                state
+                    .stateful_command_permission
+                    .get_command(&mut env)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn test_large_blob_stateful() {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
@@ -5242,6 +5284,7 @@ mod test {
         );
         assert_eq!(response, Ok(ResponseData::AuthenticatorLargeBlobs(None)));
 
+        ctap_state.invalidate_credential_cursors();
         let params = AuthenticatorLargeBlobsParameters {
             get: None,
             set: Some(EMPTY_BLOB_ARRAY[1..].to_vec()),
@@ -5289,6 +5332,7 @@ mod test {
         );
         assert_eq!(response, Ok(ResponseData::AuthenticatorSelection));
 
+        ctap_state.invalidate_credential_cursors();
         let params = AuthenticatorLargeBlobsParameters {
             get: None,
             set: Some(EMPTY_BLOB_ARRAY[1..].to_vec()),

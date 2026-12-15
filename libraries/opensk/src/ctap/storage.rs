@@ -169,7 +169,10 @@ pub fn store_credential<E: Env>(
     }
     iter_result?;
     let max_supported_resident_keys = env.customization().max_supported_resident_keys();
-    if old_key.is_none() && count_credentials(env)? >= max_supported_resident_keys {
+    if old_key.is_none()
+        && (count_credentials(env)? >= max_supported_resident_keys
+            || env.persist().credential_capacity()? == 0)
+    {
         return Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL);
     }
     let key = match old_key {
@@ -220,15 +223,19 @@ pub fn update_credential<E: Env>(
 
 /// Returns the number of credentials.
 pub fn count_credentials(env: &mut impl Env) -> CtapResult<usize> {
-    Ok(env.persist().iter_credentials()?.count())
+    env.persist()
+        .iter_credentials()?
+        .try_fold(0, |n, item| item.map(|_| n + 1))
 }
 
 /// Returns the estimated number of credentials that can still be stored.
 pub fn remaining_credentials(env: &mut impl Env) -> CtapResult<usize> {
-    env.customization()
+    let slots = env
+        .customization()
         .max_supported_resident_keys()
         .checked_sub(count_credentials(env)?)
-        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
+        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+    Ok(slots.min(env.persist().credential_capacity()?))
 }
 
 /// Iterates through the credentials.
@@ -247,7 +254,10 @@ pub fn new_creation_order(env: &mut impl Env) -> CtapResult<u64> {
     let iter = iter_credentials(env, &mut iter_result)?;
     let max = iter.map(|(_, credential)| credential.creation_order).max();
     iter_result?;
-    Ok(max.unwrap_or(0).wrapping_add(1))
+    max.unwrap_or(0)
+        .max(env.persist().credential_order_floor()?)
+        .checked_add(1)
+        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
 }
 
 /// Returns the number of remaining PIN retries.

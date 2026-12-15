@@ -116,17 +116,20 @@ impl<E: Env> Ctap<E> {
         self.hid.should_wink(&mut self.env)
     }
 
+    /// Reports a HID lock without dispatching a command on another transport.
+    pub fn has_channel_lock(&mut self) -> bool {
+        #[cfg(feature = "vendor_hid")]
+        if self.vendor_hid.has_channel_lock(&mut self.env) {
+            return true;
+        }
+        self.hid.has_channel_lock(&mut self.env)
+    }
+
     /// Processes a raw CTAP2 CBOR command payload (`[command_byte, ...cbor_params]`) over ISO 7816 / CCID,
     /// returning `[status_byte, ...cbor_response]` without CTAPHID's 7,609-byte frame limit.
     pub fn process_apdu_cbor(&mut self, command_cbor: &[u8]) -> alloc::vec::Vec<u8> {
         self.hid.should_wink(&mut self.env);
-        if self.hid.has_channel_lock(&mut self.env) {
-            return alloc::vec![
-                crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8
-            ];
-        }
-        #[cfg(feature = "vendor_hid")]
-        if self.vendor_hid.has_channel_lock(&mut self.env) {
+        if self.has_channel_lock() {
             return alloc::vec![
                 crate::ctap::status_code::Ctap2StatusCode::CTAP1_ERR_CHANNEL_BUSY as u8
             ];
