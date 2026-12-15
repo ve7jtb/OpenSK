@@ -259,3 +259,61 @@ fn screen(scheduled: bool) {
         );
     }
 }
+
+#[test]
+#[ignore = "manual scheduled retry frequency screen, use release"]
+fn retry_frequency() {
+    for logn in [9, 10] {
+        let n = 1usize << logn;
+        let mut rejects = 0;
+        let mut exhausted = 0;
+        for id in 1..=4u8 {
+            let mut key = vec![0; crate::sign_key_size(logn)];
+            let mut pk = vec![0; crate::vrfy_key_size(logn)];
+            fn_dsa_kgen::keygen_with_alloc(logn, &mut Fixture(id), &mut key, &mut pk);
+            let sk = SigningKeyStandard::decode(&key).unwrap();
+            let basis = [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]];
+            let stream = signing::expand_stream(basis).unwrap();
+            let mut work = vec![compact::Limbs::default(); n];
+            let mut point = vec![0; n];
+            let mut z1 = vec![0; n];
+            let mut sig = vec![0; crate::signature_size(logn)];
+            for i in 0..=255u8 {
+                let mut seed = [0x53; 40];
+                seed[..2].copy_from_slice(&[id, i]);
+                let mut nonce = [0; 40];
+                Sampler::scheduled(n, &seed, 0)
+                    .unwrap()
+                    .next_bytes(&mut nonce);
+                match compact::scheduled::sign(
+                    basis,
+                    &stream,
+                    &[i; 64],
+                    &seed,
+                    &mut sig,
+                    compact::Reused {
+                        work: &mut work,
+                        point: &mut point,
+                        z1: &mut z1,
+                    },
+                ) {
+                    Ok(()) if sig[1..41] != nonce => {
+                        Sampler::scheduled(n, &seed, 1)
+                            .unwrap()
+                            .next_bytes(&mut nonce);
+                        assert_eq!(sig[1..41], nonce);
+                        rejects += 1;
+                    }
+                    Ok(()) => {}
+                    Err(Error::RetryLimit) => {
+                        assert!(sig.iter().all(|&b| b == 0));
+                        rejects += 1;
+                        exhausted += 1;
+                    }
+                    Err(e) => panic!("unexpected error {e:?}"),
+                }
+            }
+        }
+        std::println!("n={n} trials=1024 first_rejected={rejects} both_rejected={exhausted}");
+    }
+}

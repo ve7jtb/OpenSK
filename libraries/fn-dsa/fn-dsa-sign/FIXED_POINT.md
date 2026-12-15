@@ -274,7 +274,8 @@ Do not reuse this test domain for credential deployment.
 
 For each scalar, evaluate 64 proposals. Each uses the original ten-byte
 base draw and an eight-byte big-endian acceptance draw. Select the first
-success by mask. Nine fixed steps reduce the exponent modulo ln(2), then
+success by mask. A 96-bit reciprocal scale and one masked correction reduce
+the exponent modulo the Q64 ln(2) constant, then
 six power-of-two shifts implement the saturated exponent adjustment.
 The proposal loop keeps drawing after success. If none succeeded, carry
 a placeholder through the remaining work and reject the entire candidate.
@@ -292,8 +293,7 @@ used polynomial buffers after processing. Malformed inputs, arithmetic
 errors and invalid scale factors can still exit early.
 
 These limits are experimental engineering choices. The legacy 27-attempt
-failure bound does not apply. Exhaustion probability, distributional effects
-and conformance need separate analysis. A fixed schedule consumes much
+failure estimate does not apply. See the analysis below. A fixed schedule consumes much
 more randomness and CPU time. Both attempts together draw 4,608n bytes
 from the Gaussian PRNG, in addition to the nonces.
 
@@ -309,8 +309,9 @@ from the Gaussian PRNG, in addition to the nonces.
 
 The 952-byte attempt frame includes sampler storage. The model also
 charges the sampler allowance separately for conservatism. The recursive
-walk frame was 80 bytes. The scheduled scalar frame was 152 bytes on
-thumbv7m and 144 on thumbv7em. No device high-water measurement is available.
+walk frame was 80 bytes. The scheduled scalar frame was 176 bytes on
+both thumbv7m and thumbv7em after the optimization, within the same
+4 KiB general stack allowance. The threshold helper used 88 bytes. No device high-water measurement is available.
 
 ### Prepared signing benchmark
 
@@ -334,7 +335,95 @@ rows use the native build. Host results do not predict SC300 latency.
 | Regenerated tree | 7,038 / 7,233 | 23,973 / 24,698 |
 | Streamed filter | 7,787 / 7,923 | 26,539 / 27,322 |
 | Cached streamed filter | 4,119 / 4,316 | 13,149 / 13,481 |
-| Scheduled signing | 20,296 / 20,825 | 50,805 / 51,513 |
+| Scheduled before optimization | 20,296 / 20,825 | 50,805 / 51,513 |
+| Scheduled optimized | 17,315 / 17,669 | 44,929 / 45,547 |
+
+The optimized row is a new host run. It uses one 18-byte PRNG read,
+scans all 18 precombined cutoffs and replaces nine reduction steps with
+a truncated reciprocal and one correction. The table is constant data.
+The schedule, input domain and transcripts are unchanged. The earlier
+rows are historic measurements. Cached signing in the new run took
+4,085 / 4,209 and 13,125 / 13,513 microseconds respectively.
+
+### Gaussian distribution and retry budget
+
+Run `python3 tools/gaussian_analysis.py` from this crate. The script reads
+the Rust table and constants. It assumes independent uniform SHAKE bytes,
+valid inverse widths and no arithmetic or key errors.
+
+For magnitude j, the mass for each of -j and j+1 before rejection is
+(T[j] - T[j+1])/2^80 with endpoint cutoffs 2^79 and zero. Multiply by
+the exact integer threshold divided by 2^64, then normalize. Selecting
+the first success within 64 preserves this conditional scalar law since
+each mass acquires the same geometric factor. Failure discards the whole
+candidate. Conditioning on success across adaptive leaves and the final
+signature checks can change the joint law.
+
+| Scalar analysis | 512 | 1024 |
+|---|---:|---:|
+| Grid acceptance (rounded) | 0.5757454060 | 0.5849579175 |
+| Largest grid total variation distance | 1.635e-16 | 1.642e-16 |
+| Largest absolute mean error | 3.47e-16 | 3.17e-16 |
+| Largest absolute variance error | 5.24e-16 | 5.56e-16 |
+| Uniform acceptance lower bound (rounded down) | 0.56327 | 0.57278 |
+| 64 misses for one scalar, upper bound | 9.41e-24 | 2.30e-24 |
+| Any misses of all 64 in 2n scalars, upper bound | 9.64e-21 | 4.71e-21 |
+| Same bound with only 32 draws | 3.15e-9 | 3.11e-9 |
+| Hash-to-point underfill | 1.77e-113 | 4.75e-224 |
+
+The 578-point grid per degree compares against a 75-digit discrete
+Gaussian over -44 through 45 including ideal mass outside -18 through 19.
+These discrepancies are sampled maxima. They do not bound all parameters
+or account for errors in computing centers and widths from the compact key.
+
+The uniform acceptance calculation covers the valid Q64 domain with
+64 by 32 closed boxes. Rounded dss at the smallest inverse equals the
+base exponent coefficient, so x cannot go negative by monotonicity.
+Bound the square at the fraction endpoints and dss at the inverse
+endpoints. Interval Horner evaluation encloses the polynomial, splitting
+at ln(2) or using the entire remainder range for multiple crossings.
+Sum the per-outcome lower masses, then take the smallest box sum p.
+The union bound 2n(1-p)^64 uses the unrounded result and permits adaptive
+centers. Point underfill is a separate binomial lower tail below n
+successes out of 3n/2 with probability 61445/65536.
+
+#### Whole-signature estimates
+
+For planning only, model the 2n reconstructed coordinates as independent
+centered discrete Gaussians at the degree's global sigma. Count magnitude
+overflow above 840 on either half. Conditional on all magnitudes fitting,
+convolve the n high-bit counts floor(abs(s2)/128) with 392 or 696 spare
+bits after the nine mandatory bits per coefficient. The norm row uses
+a continuous chi-square analogue separately because the events overlap.
+
+| Model | 512 | 1024 |
+|---|---:|---:|
+| Magnitude overflow | 4.045e-4 | 1.227e-3 |
+| Conditional packing overflow | 1.882e-7 | 9.472e-4 |
+| Continuous norm tail proxy | 3.925e-6 | 1.393e-10 |
+| One attempt, magnitude or packing | 4.047e-4 | 2.173e-3 |
+| Two independent misses, same checks | 1.638e-7 | 4.721e-6 |
+| Three independent misses | 6.627e-11 | 1.026e-8 |
+| Four independent misses | 2.682e-14 | 2.228e-11 |
+
+These powers assume the same fixed-key failure probability on fresh
+counter streams. Lattice dependencies and key variation are unmodeled.
+In particular, squaring the approximate 1/820 figure in src/lib.rs
+would give 1.49e-6 for 1024 and misses the potential packing cost.
+Keep 64 proposals. For applications needing a modeled rate below 1e-9
+consider three full attempts at 512 and four at 1024, with roughly
+50% and 100% more work respectively. The experiment still runs two.
+Do not infer a production reliability or security guarantee.
+
+Run the ignored release test `retry_frequency` with `--ignored --nocapture`.
+On four deterministic keys and 256 inputs per key, the selected nonce
+showed 1/1024 first rejections at 512 and 4/1024 at 1024. All recovered
+on attempt two. Zero double failures in 1024 trials only gives a one-sided
+95% upper limit of about 0.00292 under an iid Bernoulli assumption.
+The separate 514-row vector test includes a known retry per degree.
+All rows matched the earlier bytes in small_context, div_emu with
+sqrt_emu and float_emu builds. The independent Python verifier accepted
+every signature and rejected every wrong-message control.
 
 ### Side-channel assessment for public fixtures
 

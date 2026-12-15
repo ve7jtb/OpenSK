@@ -75,7 +75,7 @@ const SIGMA_MIN: [FLR; 11] = [
 // Values from Table 5 (Distribution for BaseSampler), split into
 // three chunks of 31, 24 and 24 bits, in high-to-low order,
 // respectively.
-const GAUSS0: [[u32; 3]; 18] = [
+pub(crate) const GAUSS0: [[u32; 3]; 18] = [
     [ 1375468055,  6936092,  9176346 ],
     [  711562636,  1023934, 15582455 ],
     [  289335016,  4826132, 14746371 ],

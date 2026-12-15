@@ -21,19 +21,21 @@ fn square(delta: i128) -> u128 {
     (h * h << 64) + 2 * h * u128::from(l) + product(u128::from(l), l)
 }
 
-// x is nonnegative and <= 19²/2 for a valid proposal. Nine public binary
-// steps cover the entire quotient. The six fixed shifts avoid a variable
-// 64-bit shift count on 32-bit devices.
+// 0 <= x <= 19²/2 in Q64.64, hence x < 2^72. Truncating the
+// reciprocal gives an underestimate by less than 2^-24 before flooring.
+// The product fits in 105 bits and at most one correction is needed.
+fn reduce(x: i128) -> (u32, u64) {
+    const RECIP: i128 = (1 << 96) / LN2;
+    let q = (x * RECIP) >> 96;
+    let r = x - q * LN2;
+    let carry = i128::from(r >= LN2);
+    ((q + carry) as u32, (r - (LN2 & -carry)) as u64)
+}
+
+// Retain fixed shifts on 32-bit devices.
 #[inline(never)]
 fn threshold(x: i128, scale: i128) -> u64 {
-    let mut r = x;
-    let mut shift = 0u32;
-    for bit in (0..9).rev() {
-        let v = LN2 << bit;
-        let take = i128::from(r >= v);
-        r -= v & -take;
-        shift |= (take as u32) << bit;
-    }
+    let (mut shift, r) = reduce(x);
     let mut y = EXP[0] as u128;
     for &c in &EXP[1..] {
         y = c as u128 - ((y * r as u128) >> 64);
@@ -46,6 +48,34 @@ fn threshold(x: i128, scale: i128) -> u64 {
         value ^= mask & (value ^ (value >> (1 << bit)));
     }
     value
+}
+
+// Combine the same 31+24+24 bit cutoffs once at compile time.
+// A wrapped difference has its top bit set exactly on borrow.
+const CUTOFFS: [u128; 18] = {
+    let mut a = [0; crate::sampler::GAUSS0.len()];
+    let mut i = 0;
+    while i < a.len() {
+        let [h, m, l] = crate::sampler::GAUSS0[i];
+        a[i] = ((h as u128) << 48) | ((m as u128) << 24) | l as u128;
+        i += 1;
+    }
+    a
+};
+
+fn proposal(bytes: &[u8; 18]) -> (i32, i32, u64) {
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let hi = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+    let v = (u128::from(hi) << 63) | u128::from(lo >> 1);
+    let mut base = 0;
+    for &cut in &CUTOFFS {
+        base += (v.wrapping_sub(cut) >> 127) as i32;
+    }
+    (
+        base,
+        (lo & 1) as i32,
+        u64::from_be_bytes(bytes[10..].try_into().unwrap()),
+    )
 }
 
 impl Sampler {
@@ -83,7 +113,9 @@ impl Sampler {
         let mut chosen = 0i32;
         let mut found = 0i32;
         for _ in 0..PROPOSALS {
-            let (base, b) = self.source.gaussian0();
+            let mut bytes = [0; 18];
+            self.next_bytes(&mut bytes);
+            let (base, b, draw) = proposal(&bytes);
             let z = b + (2 * b - 1) * base;
             let delta = (i128::from(z) << 64) - frac;
             let x =
@@ -92,9 +124,7 @@ impl Sampler {
             // drawing to preserve the schedule even after the first success.
             self.exhausted |= x < 0;
             let limit = threshold(x.max(0), scale);
-            let mut bytes = [0; 8];
-            self.next_bytes(&mut bytes);
-            let accept = -i32::from(u64::from_be_bytes(bytes) < limit);
+            let accept = -i32::from(draw < limit);
             chosen |= z & accept & !found;
             found |= accept;
         }
@@ -152,6 +182,27 @@ mod tests {
             }
             assert_eq!(tails[0], tails[1]);
             assert_eq!(tails[0], tails[2]);
+        }
+    }
+
+    #[test]
+    fn reduction_and_table_boundaries() {
+        for k in 0..=260 {
+            for x in [k * LN2, k * LN2 + 1, (k + 1) * LN2 - 1] {
+                assert_eq!(reduce(x), (k as u32, (x % LN2) as u64));
+            }
+        }
+        for (i, &cut) in CUTOFFS.iter().enumerate() {
+            for v in [cut - 1, cut] {
+                for b in 0..=1 {
+                    let mut bytes = [0; 18];
+                    bytes[..16].copy_from_slice(&(2 * v + b).to_le_bytes());
+                    assert_eq!(
+                        proposal(&bytes),
+                        (i as i32 + i32::from(v < cut), b as i32, 0)
+                    );
+                }
+            }
         }
     }
 
