@@ -132,9 +132,12 @@ def run(image, cpu, n, fixture):
             writer = csv.writer(profile)
             writer.writerow(["slots", "percent", "address", "symbol"])
             writer.writerows(sorted(rows, reverse=True))
-        gaussian = sum(lib.total(sym["st_value"] & ~1, (sym["st_value"] & ~1)+sym["st_size"])
-                       for sym in syms.iter_symbols() if "8gaussian9scheduled" in sym.name and ("4draw" in sym.name or "8evaluate" in sym.name))
-    print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval", gaussian)
+        # Count each linked symbol once, including the cutoff scan when
+        # the compiler outlines it. SHAKE refill is profiled separately.
+        gaussian = sum(slots for slots, _, _, name in rows
+                       if "8gaussian9scheduled" in name
+                       and any(part in name for part in ("4draw", "8evaluate", "8proposal")))
+    print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval/proposal", gaussian)
     print(image.name, n, f"{elapsed:.3f}s", "stack touched", stack, "buffers+stack", 12*n+size+stack)
     result = fixture[16*n+104:] + m.mem_read(RAM+12*n, size)
     if n == 512:

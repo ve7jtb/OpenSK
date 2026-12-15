@@ -2,7 +2,7 @@
 //! schedule requires its own domain. Never reuse the legacy nonce stream.
 use super::*;
 const PROPOSALS: usize = 64;
-// The compact path keeps fixed-distance shifts on 32-bit devices.
+// Keep one Horner chain live on microcontrollers.
 const WIDE: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 const BATCH: usize = if WIDE { 8 } else { 4 };
 
@@ -12,7 +12,8 @@ fn product(a: u128, b: u64) -> u128 {
     let p = u128::from(a as u64) * u128::from(b);
     let q = (a >> 64) * u128::from(b) + (p >> 64);
     let r = p as u64;
-    q + u128::from((r > (1 << 63)) | ((r == (1 << 63)) & (q & 1 != 0)))
+    // Setting the bottom bit can only change the comparison at a tie.
+    q + u128::from((r | (q as u64 & 1)) > (1 << 63))
 }
 
 // Expand (z - frac)^2 in Q64. The correction to frac_sq is
@@ -34,22 +35,52 @@ fn reduce(x: i128) -> (u32, u64) {
     ((q + carry) as u32, (r - (LN2 & -carry)) as u64)
 }
 
+// Right shift by 0..63. Select the word pair with bit 5, then shift
+// both words by the low five bits. Split the cross-word shift so even
+// k == 0 never shifts a u32 by its width.
+fn shift_words(value: u64, shift: u32) -> u64 {
+    let half = 0u32.wrapping_sub(shift >> 5);
+    let h = (value >> 32) as u32;
+    let l = value as u32;
+    let a = (l & !half) | (h & half);
+    let b = h & !half;
+    let k = shift & 31;
+    let lower = (a >> k) | ((b << 1) << (31 - k));
+    u64::from(lower) | (u64::from(b >> k) << 32)
+}
+
+// Materializing each 64-bit constant as immediate halves costs extra
+// instructions on Thumb-2. Encourage sequential loads for public tables.
+// This hint is only for code generation.
+#[inline(always)]
+fn table<const NATIVE: bool, T>(data: &T) -> &T {
+    if !NATIVE && cfg!(target_feature = "thumb2") {
+        core::hint::black_box(data)
+    } else {
+        data
+    }
+}
+
 // Overwrite remainders with cutoffs after their last use. On 32-bit
 // targets, smaller groups keep fewer 64-bit products live at once.
 #[inline(never)]
 fn evaluate<const N: usize, const NATIVE: bool>(r: &mut [u64; N], shifts: &[u8; N], scale: i128) {
     let mut y = [EXP[0]; N];
-    for &c in &EXP[1..] {
+    for &c in &table::<NATIVE, _>(&EXP)[1..] {
         for j in 0..N {
             y[j] = c - ((u128::from(y[j]) * u128::from(r[j])) >> 64) as u64;
         }
     }
     for j in 0..N {
-        let p = (u128::from(y[j]) * scale as u128) >> 64;
-        let mut value = (p << 1).saturating_sub(1) as u64;
+        // y <= 2^63 and scale <= 2^64. This computes max(2p - 1, 0)
+        // in a single limb, including both p == 0 and p == 2^63.
+        let p = ((u128::from(y[j]) * scale as u128) >> 64) as u64;
+        let mut value = p + p.saturating_sub(1);
         let shift = u32::from(shifts[j]);
         if NATIVE {
             value >>= shift;
+        } else if cfg!(any(test, target_feature = "thumb2")) {
+            value = shift_words(value, shift);
         } else {
             for bit in 0..6 {
                 let mask = 0u64.wrapping_sub(u64::from((shift >> bit) & 1));
@@ -81,7 +112,7 @@ const CUTOFFS: [u128; 18] = {
     a
 };
 
-fn proposal(bytes: &[u8; 18]) -> (i32, i32) {
+fn proposal<const NATIVE: bool>(bytes: &[u8; 18], cuts: &[u128; 18]) -> (i32, i32) {
     let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let hi = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
     let v = (u128::from(hi) << 63) | u128::from(lo >> 1);
@@ -90,14 +121,23 @@ fn proposal(bytes: &[u8; 18]) -> (i32, i32) {
     // every time and mask their sum once if the high limb is nonzero.
     const SPLIT: usize = 7;
     const _: () = assert!(CUTOFFS[SPLIT] <= u64::MAX as u128);
-    for &cut in &CUTOFFS[..SPLIT] {
-        base += (v.wrapping_sub(cut) >> 127) as i32;
+    let top = (v >> 64) as u32;
+    for &cut in &cuts[..SPLIT] {
+        if NATIVE {
+            base += (v.wrapping_sub(cut) >> 127) as i32;
+        } else {
+            // Both high limbs fit 15 bits. Propagate the low-limb borrow
+            // into one word, whose sign bit then gives the full borrow.
+            let borrow = u32::from((v as u64) < cut as u64);
+            let diff = top.wrapping_sub((cut >> 64) as u32).wrapping_sub(borrow);
+            base += (diff >> 31) as i32;
+        }
     }
     let mut tail = 0;
-    for &cut in &CUTOFFS[SPLIT..] {
+    for &cut in &cuts[SPLIT..] {
         tail += i32::from((v as u64) < cut as u64);
     }
-    base += tail & -i32::from(v >> 64 == 0);
+    base += tail & -i32::from(top == 0);
     (base, (lo & 1) as i32)
 }
 
@@ -146,6 +186,7 @@ impl Sampler {
         let mut chosen = 0i32;
         let mut found = 0i32;
         const { assert!(PROPOSALS % N == 0) };
+        let cuts = table::<NATIVE, _>(&CUTOFFS);
         // next_bytes overwrites the entire block on every iteration.
         let mut block = [[0u8; 18]; N];
         for _ in 0..PROPOSALS / N {
@@ -154,7 +195,7 @@ impl Sampler {
             let mut shifts = [0; N];
             let mut zs = [0; N];
             for (j, bytes) in block.iter().enumerate() {
-                let (base, b) = proposal(bytes);
+                let (base, b) = proposal::<NATIVE>(bytes, cuts);
                 let z = b + (2 * b - 1) * base;
                 let x = product(square(z, frac, frac_sq), dss) as i128
                     - i128::from(base * base) * INV_TWO_SIGMA0_SQ;
@@ -196,6 +237,47 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_threshold_boundaries() {
+        for shift in 0..64 {
+            for x in [
+                0,
+                1,
+                u64::MAX,
+                1 << 31,
+                1 << 32,
+                1 << 63,
+                0x0123_4567_89ab_cdef,
+            ] {
+                assert_eq!(shift_words(x, shift), x >> shift);
+            }
+            for scale in [0, 1, ONE / 2, ONE - 1, ONE] {
+                let mut rs = [0];
+                evaluate::<1, false>(&mut rs, &[shift as u8], scale);
+                // With zero remainder, the final coefficient is 2^63.
+                let expected = (2 * (scale as u128 >> 1)).saturating_sub(1);
+                assert_eq!(rs[0], (expected >> shift) as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn product_halfway_cases() {
+        // Exercise even and odd quotients, including high cross terms.
+        for high in [0, 1, 2, 323] {
+            for lo in [1, 3, 5, 1 << 63, u64::MAX] {
+                for b in [1, 3, (1u64 << 63) - 1, 1 << 63, (1 << 63) + 1] {
+                    let p = u128::from(lo) * u128::from(b);
+                    let q = high * u128::from(b) + (p >> 64);
+                    let rem = p as u64;
+                    let expected =
+                        q + u128::from(rem > (1 << 63) || (rem == (1 << 63) && q & 1 != 0));
+                    assert_eq!(product((high << 64) | u128::from(lo), b), expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn expanded_square_matches_wide_multiply() {
         for frac in [0, 1, 1 << 31, ONE / 2 - 1, ONE / 2, ONE / 2 + 1, ONE - 1] {
@@ -305,17 +387,18 @@ mod tests {
         ] {
             let mut bytes = [0; 18];
             bytes[..16].copy_from_slice(&(2 * v).to_le_bytes());
-            assert_eq!(
-                proposal(&bytes).0,
-                CUTOFFS.iter().filter(|&&c| v < c).count() as i32
-            );
+            let count = CUTOFFS.iter().filter(|&&c| v < c).count() as i32;
+            assert_eq!(proposal::<true>(&bytes, &CUTOFFS).0, count);
+            assert_eq!(proposal::<false>(&bytes, &CUTOFFS).0, count);
         }
         for (i, &cut) in CUTOFFS.iter().enumerate() {
             for v in [cut - 1, cut] {
                 for b in 0..=1 {
                     let mut bytes = [0; 18];
                     bytes[..16].copy_from_slice(&(2 * v + b).to_le_bytes());
-                    assert_eq!(proposal(&bytes), (i as i32 + i32::from(v < cut), b as i32));
+                    let expected = (i as i32 + i32::from(v < cut), b as i32);
+                    assert_eq!(proposal::<true>(&bytes, &CUTOFFS), expected);
+                    assert_eq!(proposal::<false>(&bytes, &CUTOFFS), expected);
                 }
             }
         }

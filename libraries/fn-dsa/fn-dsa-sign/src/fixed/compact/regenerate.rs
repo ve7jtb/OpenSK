@@ -33,26 +33,99 @@ pub(super) struct Node<'a, const CACHE: bool = false> {
     reciprocal: bool,
 }
 
-impl<const CACHE: bool> Node<'_, CACHE> {
-    // Retain only the current subtree, indexed entirely by public degree
-    // and traversal position. Reset path depth without changing polarity.
-    #[inline(never)]
-    fn restart<T: Lane, const N: usize>(self, s: &mut Sampler, t: &mut [T]) -> Result<(), Error> {
-        let mut bins = zeroize::Zeroizing::new([0i64; N]);
+impl Node<'_, true> {
+    pub(super) fn finish<T: Lane>(self, s: &mut Sampler, t: &mut [T]) -> Result<(), Error> {
+        transform(t, false)?;
+        self.walk(s, t)?;
+        transform(t, true)
+    }
+
+    // Keep the low path bits below a checkpoint and add a new leading
+    // one. Each of the checkpoint's bins covers two target lanes.
+    fn relative<'a>(self, bins: &'a [i64], width: usize) -> Node<'a, true> {
+        let root = ((bins.len() * 2) >> width.trailing_zeros()) as u16;
+        Node {
+            diagonal: bins,
+            path: root | (self.path & (root - 1)),
+            reciprocal: self.reciprocal,
+        }
+    }
+
+    fn snapshot(self, bins: &mut [i64]) -> Result<(), Error> {
         for (j, v) in bins.iter_mut().enumerate() {
             *v = self.value(j)? as i64;
         }
-        walk_inner(
-            s,
-            t,
-            Node::<CACHE> {
-                diagonal: &bins[..],
-                path: 1,
-                reciprocal: self.reciprocal,
-            },
-        )
+        Ok(())
     }
 
+    // A one bit descends right, a zero bit left. The leading one marks
+    // the root. Width, position and both checkpoint lifetimes depend
+    // only on the public traversal. No parent needs a stack frame.
+    #[inline(never)]
+    fn walk<T: Lane>(mut self, s: &mut Sampler, t: &mut [T]) -> Result<(), Error> {
+        const OUTER: usize = 64;
+        const INNER: usize = 8;
+        let mut outer = zeroize::Zeroizing::new([0i64; OUTER / 2]);
+        let mut inner = zeroize::Zeroizing::new([0i64; INNER / 2]);
+        let mut descending = true;
+        let mut start = 0;
+        let mut width = t.len();
+        loop {
+            // Only a fresh descent can replace a snapshot. When backing
+            // up past it, the enclosing snapshot is still intact.
+            if descending {
+                if width == OUTER {
+                    self.snapshot(&mut outer[..])?;
+                } else if width == INNER {
+                    self.relative(&outer[..], width).snapshot(&mut inner[..])?;
+                }
+            }
+            let node = if width <= INNER {
+                self.relative(&inner[..], width)
+            } else if width <= OUTER {
+                self.relative(&outer[..], width)
+            } else {
+                self
+            };
+            let span = &mut t[start..start + width];
+            if width > 2 {
+                if descending {
+                    if width >= 16 {
+                        fn_dsa_comm::progress();
+                    }
+                    butterfly(span, false)?;
+                }
+                // On first arrival add the contribution of t1 and visit
+                // the right half. On return subtract z1 and go left.
+                adjust(span, node, !descending)?;
+                self.path = 2 * self.path + u16::from(descending);
+                width /= 2;
+                if descending {
+                    start += width;
+                }
+                descending = true;
+                continue;
+            }
+            leaf(s, span, node)?;
+            // A completed left child finishes its parent. Merge all such
+            // parents, then cross from the last right child to its sibling.
+            while self.path & 1 == 0 {
+                self.path /= 2;
+                width *= 2;
+                butterfly(&mut t[start..start + width], true)?;
+            }
+            if self.path == 1 {
+                return Ok(());
+            }
+            start -= width;
+            width *= 2;
+            self.path /= 2;
+            descending = false;
+        }
+    }
+}
+
+impl<const CACHE: bool> Node<'_, CACHE> {
     // Reducing adjacent diagonal entries x,y yields (x+y)/2 and 2xy/(x+y).
     // Reciprocation swaps these means. Follow the complementary path for
     // D11 and reciprocate only at the leaf. This also negates the L ratio.
@@ -95,16 +168,6 @@ impl<const CACHE: bool> Node<'_, CACHE> {
 }
 
 impl<const CACHE: bool> Branch for Node<'_, CACHE> {
-    fn checkpoint<T: Lane>(self, s: &mut Sampler, t: &mut [T]) -> Option<Result<(), Error>> {
-        if !CACHE || self.path == 1 {
-            return None;
-        }
-        match t.len() {
-            64 => Some(self.restart::<T, 32>(s, t)),
-            8 => Some(self.restart::<T, 4>(s, t)),
-            _ => None,
-        }
-    }
     fn children(self, _: usize) -> (Self, Self) {
         (
             Self {
@@ -278,6 +341,28 @@ pub(in crate::fixed) fn compare(key: &[i64], full: &[Q32], n: usize) {
     let (a, b) = trees.split_at(trees.len() / 2);
     check(r, a, n);
     check(l, b, n);
+
+    // Compare the iterative traversal directly with the recursive one
+    // using identical arithmetic. Check every lane before the inverse
+    // transform, plus the random stream position for both polarities.
+    let (right, left) = cached(&key[2 * n..]);
+    for tree in [right, left] {
+        let mut expected = alloc::vec![Limbs::default(); n];
+        for (j, x) in expected.iter_mut().enumerate() {
+            *x = Limbs::store((j as i128 - (n / 2) as i128) << 54).unwrap();
+        }
+        let mut actual = expected.clone();
+        let mut reference = Sampler::new(n, b"tree-walk").unwrap();
+        let mut trial = Sampler::new(n, b"tree-walk").unwrap();
+        super::walk(&mut reference, &mut expected, tree).unwrap();
+        tree.walk(&mut trial, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        let mut a = [0; 32];
+        let mut b = [0; 32];
+        reference.next_bytes(&mut a);
+        trial.next_bytes(&mut b);
+        assert_eq!(a, b);
+    }
 }
 
 #[cfg(test)]

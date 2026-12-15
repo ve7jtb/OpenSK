@@ -238,30 +238,30 @@ Tests check every regenerated coefficient within two Q8.56 units of the
 stored filter and compare complete signatures. These are empirical checks
 on public keys. They do not bound all possible partial sums or establish
 constant-time behavior. The original streamed target frame was 152 bytes on both
-Arm targets. The new cached target frame is 192 and 168 bytes respectively.
+Arm targets. The linked cached target frame is now 192 bytes on both.
 
 ### Cached signing with the same stored key
 
 `compact::stream::cached_candidate` takes exactly the same key and buffers
 as `stream::candidate`. At public subtree sizes 64 and 8 it saves 32 or 4
 diagonal bins and begins a shorter reduction path. The reciprocal flag
-survives the restart. The two arrays are scoped to their subtrees and
-zeroized on drop. These checkpoints avoid recalculating upper reductions
-for every leaf. They do not introduce a key-indexed lookup table.
+is preserved. The iterative walk reuses both arrays across subtrees
+and zeroizes them on exit. The public traversal determines all checkpoint
+accesses and avoids recalculating upper reductions for every leaf.
 
 | Signing budget in bytes | 512 | 1024 |
 |---|---:|---:|
 | Existing model including 4 KiB stack reserve | 11,523 | 18,281 |
-| Two checkpoint frames, charged separately | 400 | 400 |
+| Checkpoint allowance, charged separately | 400 | 400 |
 | **Conservative modeled RAM** | **11,923** | **18,681** |
 | Headroom below 20,000 | 8,077 | 1,319 |
 | Expanded payload including basis | 8,192 | 16,384 |
 
-The checkpoint arrays themselves total 288 bytes. Both Arm builds report
-320 and 80 bytes for the corresponding complete frames. The 4 KiB reserve
-covers the remaining stack. Checkpoints now enter the inner walk directly,
-and the last pair of leaves skips a recursive call. These estimates exclude platform services, interrupts and the
-host fixture generator. A device stack watermark is still required.
+The checkpoint arrays total 288 bytes. The budget keeps the original
+400-byte allowance for both checkpoints. The iterative walk now uses
+one 392-byte frame including both arrays. These estimates exclude
+platform services, interrupts and the host fixture generator. A
+device stack watermark is still required.
 
 ### Scheduled Gaussian and signing rejection
 
@@ -285,9 +285,10 @@ The scalar oracle compares the arithmetic, first success and exact stream
 position after 1,152 bytes per draw. The Arm microcontroller path uses
 16 reads of four draws each, initializing the block once. It evaluates
 one polynomial at a time and selects each result immediately with a
-mask. Each cutoff still uses six masked fixed-distance shifts. AArch64
-and x86-64 use eight batches of eight and a native shift by the
-clamped exponent. Both overwrite remainders with thresholds once the
+mask. Thumb-2 uses a masked word selection and bounded register
+shifts. The portable compact path retains six masked fixed-distance
+shifts. AArch64 and x86-64 use eight batches of eight and a native
+shift by the clamped exponent. Both overwrite remainders with thresholds once the
 Horner chains have consumed them. The final masked selection
 visits proposals in stream order, including those after the first success.
 The wide path keeps acceptance words in the block and stores signed
@@ -330,7 +331,7 @@ incrementally.
 | Polynomial buffers, 12n | 6,144 | 12,288 |
 | Signature | 666 | 1,280 |
 | Sampler, mu and domain-separated input allowances | 625 | 625 |
-| Provisional stack plus checkpoint frames | 4,496 | 4,496 |
+| Provisional stack plus checkpoint allowance | 4,496 | 4,496 |
 | Additional allowance for scalar and threshold frames | 84 | 84 |
 | Additional observed stack growth with interleaved SHAKE | 152 | 152 |
 | **Modeled signing RAM** | **12,167** | **18,925** |
@@ -341,7 +342,114 @@ sampler and nested frames. The largest measured watermark increase
 was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
-### Keccak and streamed target on 32-bit Arm
+### Scheduled signing on Cortex-M3 and Cortex-M4
+
+The complete fixed-point signer used **9.42–10.41% fewer Thumb instruction
+slots** than `80e7a53`. Both degrees reached the same 2,128-byte stack
+watermark. The measurements use the same public fixture per degree, 64
+Gaussian proposals per scalar and all three (512) or four (1024) attempts.
+
+| Emulated core / degree | Slots before | Slots after | Reduction | Stack bytes before → after | 12n + signature + observed stack |
+|---|---:|---:|---:|---:|---:|
+| M3 / 512 | 525,561,041 | 471,820,310 | 10.23% | 2,592 → 2,128 | 8,938 |
+| M3 / 1024 | 1,598,566,703 | 1,447,920,787 | 9.42% | 2,648 → 2,128 | 15,696 |
+| M4 / 512 | 521,051,720 | 466,787,303 | 10.41% | 2,592 → 2,128 | 8,938 |
+| M4 / 1024 | 1,585,703,539 | 1,433,661,127 | 9.59% | 2,648 → 2,128 | 15,696 |
+
+Run `sh tools/thumb_bench.sh` from this crate with the toolchain listed
+below. Unicorn 2.1.4 counts instruction slots in translated blocks,
+including predicated slots. Device cycles and latency depend on the
+processor and memory system. The stack watermark uses the deepest
+changed byte in an area filled with 0xa5. A separate local run sampled
+SP at translated block entries and agreed with all eight watermarks.
+Either method can miss a transient peak.
+
+Keep the full signing RAM estimates of **12,167 and 18,925 bytes**.
+These include the previous stack and input allowances. They assume
+direct access to the 8,192- and 16,384-byte read-only keys including
+the basis. At degree 1024, 1,075 bytes remain below 20,000 before
+platform services, interrupts or USB. The benchmark ELF text size
+increased by 392 bytes on M3 and 412 bytes on M4.
+
+#### Profile and tradeoffs
+
+| Component, millions of slots | 512 before → after | 1024 before → after |
+|---|---:|---:|
+| Interleaved Keccak including wrapper, either core | 228.21 → 203.44 | 608.53 → 542.47 |
+| Gaussian draw, proposal and threshold, M3 | 142.29 → 115.88 | 379.44 → 309.02 |
+| Gaussian draw, proposal and threshold, M4 | 139.32 → 112.39 | 371.52 → 299.70 |
+| Streamed target, either core | 45.24 → 42.54 | 240.19 → 225.64 |
+
+The Gaussian sum includes the cutoff scan even when the compiler
+emits a separate function. The target includes the dot product and
+both span updates. Shared division by q and SHAKE refill conversion
+are in the full totals. Keccak remains the largest cost at 37–44%.
+The span update alone costs about 181 million slots for 1024.
+
+* **Keccak.** Represent lane j as a stored word rotated by a public
+  angle s[j]. Propagate the angles along the pi cycle by adding the
+  rho rotation modulo 64. The cycle closes with a 40-bit offset at
+  lane 3, absorbed by chi. Thumb-2 shifted operands now align the
+  inputs during theta and chi. Standalone rotations move to the
+  permutation boundaries. The scratch frame stays at 288 bytes.
+* **Gaussian sampling.** Compare the first seven 79-bit cutoffs with
+  a low 64-bit borrow and a 15-bit high part on the compact path. The
+  wide path retains its original full-width comparison. For a scaled
+  probability p in [0, 2^63], adding p to its saturating predecessor
+  computes max(2p − 1, 0) in u64. The Thumb-2 path masks the word
+  choice and shifts by 0–31. The linked proposal and threshold helpers
+  on both cores contain no conditional branches. Register shift counts,
+  predicated instructions, table loads and compiler choices still need
+  device timing and leakage tests.
+* **Tree traversal.** A path with a leading one records right and left
+  descents. While unwinding, each trailing zero completes one parent.
+  The cached walk keeps the two checkpoints (32 and 4 bins) in one
+  392-byte frame on both targets. It retains the original progress
+  calls, visits the right subtree first and wipes the bins on exit.
+* **Streamed target.** Read consecutive 64-bit filter words in pairs
+  and traverse the corresponding signed bytes backwards. The exact
+  dot product costs 24–25% fewer slots. Its frame grows from 32 to
+  40 bytes outside the sampler call chain. The order of rounded
+  updates to each target coefficient is unchanged.
+
+#### Checks
+
+The three host release profiles each passed 37 tests and reproduced
+the same 517 rows as `80e7a53`. Each linked Arm signature also matched
+the baseline byte for byte. The independent Python verifier accepted
+every row and rejected every wrong-message control. Tests compare the
+iterative and recursive outputs before the inverse transform, plus the
+next 32 random bytes, for both root polarities and degrees. They also
+cover all 64 shift counts, cutoff boundaries and rounding ties.
+The direct Thumb-2 SHAKE256 checks against Python hashlib cover 12
+message lengths, three output blocks, register preservation, guard
+bytes, stack restoration and scratch clearing.
+
+A second emulator run exercised the natural first-rejection fixtures
+from `signature_vectors`. Replace the 40 bytes at offset `16n + 64` in
+a copy of each fixture with the little-endian u32 7819 (512) or 306
+(1024) followed by 36 zeros. On each core, the second signature
+matched the Q64 replay and the baseline, passed independent verification
+and failed the wrong-message check. The stack peak stayed at 2,128
+bytes. Total slots differed slightly from the primary fixture despite
+the same attempt count.
+
+For context, the Arm64 Mac uses the portable permutation and eight
+proposals per batch. Two runs per revision, in baseline / revised /
+revised / baseline order, gave these median ranges in microseconds
+(27 prepared signatures per run).
+
+| Host signer | 512 | 1024 |
+|---|---:|---:|
+| Scheduled at `80e7a53` | 13,512–13,639 | 42,570–43,211 |
+| Scheduled after | 13,292–13,358 | 42,542–43,638 |
+| Native binary64 after | 146–148 | 287–295 |
+
+The 1024 host ranges overlap. Binary64 stops at the first successful
+attempt. These host timings provide a reference for the workload and
+cannot predict latency on a microcontroller.
+
+### Previous Keccak and streamed target measurements (80e7a53)
 
 Compared with `3558cab`, the complete scheduled signer used 21.6–25.2%
 fewer Thumb instruction slots on the same public fixture per degree.
@@ -741,8 +849,8 @@ every signature and rejected every wrong-message control.
 
 ### Side-channel assessment for public fixtures
 
-**Keep this experimental.** The native AArch64 and x86-64 shift uses
-a data-dependent count. Validate latency and leakage on each CPU before
+**Keep this experimental.** Thumb-2, AArch64 and x86-64 use shifts
+with data-dependent counts. Validate latency and leakage on each CPU before
 considering protected use. On both Arm microcontroller targets the single-proposal threshold
 helper showed no conditional loop branch in the inspected objects. The proposal
 and batch loops likewise used fixed trip counts. The first build optimized the masked copy into a
@@ -758,6 +866,13 @@ Conditional instructions, checked arithmetic, square root, error paths,
 compiler transformations and operand-dependent power remain concerns.
 The old comparison paths still have variable-time Gaussian and retry loops.
 No physical timing, power, EM, fault or USB analysis was performed.
+
+With the current three- and four-attempt limits, the Arm64 Mac screen
+used eight warm-ups and 128 fixed-versus-varying pairs per degree.
+The mean differences were +2.18 µs (paired t = 0.093) for 512 and
++180.55 µs (paired t = 1.063) for 1024. Neither group had failures.
+The host exercises the wide Gaussian path. This screen cannot assess
+the leakage of the Thumb-2 implementation.
 
 The historical two-attempt host screen used eight warm-ups then 128 pairs per degree. A fixed
 fixture was paired with 16 cycling fixtures at the same addresses, in

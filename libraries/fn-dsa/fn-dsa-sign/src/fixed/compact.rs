@@ -135,9 +135,6 @@ fn butterfly<T: Lane>(t: &mut [T], merge: bool) -> Result<(), Error> {
 }
 
 trait Branch: Copy {
-    fn checkpoint<T: Lane>(self, _s: &mut Sampler, _t: &mut [T]) -> Option<Result<(), Error>> {
-        None
-    }
     fn children(self, h: usize) -> (Self, Self);
     fn pivot(self) -> Result<Q32, Error>;
     fn factor(self, h: usize, j: usize) -> Result<super::Pair, Error>;
@@ -167,7 +164,7 @@ fn adjust<T: Lane>(t: &mut [T], tree: impl Branch, subtract: bool) -> Result<(),
     Ok(())
 }
 
-// Keep pivot arithmetic out of the recursive Arm frame. Sample directly
+// Keep pivot arithmetic out of the Arm traversal frame. Sample directly
 // into the two compact lanes, retaining all 64 fractional bits of the pivot.
 #[inline(never)]
 fn leaf<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
@@ -181,13 +178,10 @@ fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), 
     if t.len() == 2 {
         return leaf(s, t, tree);
     }
-    if let Some(result) = tree.checkpoint(s, t) {
-        return result;
-    }
     walk_inner(s, t, tree)
 }
 
-// A checkpoint restarts here without retaining another recursive frame.
+// The reference layouts recurse once per tree level.
 #[inline(never)]
 fn walk_inner<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
     if t.len() >= 16 {
@@ -295,7 +289,7 @@ fn sample_into_work<T: CompactLane>(
         }
         Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).0),
         Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).0),
-        Source::Cached(key, _) => finish(s, t, regenerate::cached(&key[n..]).0),
+        Source::Cached(key, _) => regenerate::cached(&key[n..]).0.finish(s, t),
     }?;
     for (&x, y) in t.iter().zip(z1.iter_mut()) {
         *y = rounded(x)?;
@@ -315,7 +309,7 @@ fn sample_into_work<T: CompactLane>(
         }
         Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).1),
         Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).1),
-        Source::Cached(key, _) => finish(s, t, regenerate::cached(&key[n..]).1),
+        Source::Cached(key, _) => regenerate::cached(&key[n..]).1.finish(s, t),
     }
 }
 

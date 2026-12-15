@@ -56,10 +56,22 @@ fn coefficient<const FAST: bool>(
         let mut lo = 0i64;
         let mut hi = 0i64;
         let mut sum = 0i32;
-        for (&a, &b) in x.iter().zip(y.iter().rev()) {
+        let mut step = |a: i8, b: i64| {
             lo += i64::from(a) * i64::from((b as i32) ^ i32::MIN);
             hi += i64::from(a) * (b >> 32);
             sum += i32::from(a);
+        };
+        // Read the wider words forward in pairs. Reversing the byte
+        // span instead gives the same exact dot product. For odd spans
+        // the first byte pairs with the last word.
+        let bytes = x.rchunks_exact(2);
+        let words = y.chunks_exact(2);
+        if let ([a], [b]) = (bytes.remainder(), words.remainder()) {
+            step(*a, *b);
+        }
+        for (xs, ys) in bytes.zip(words) {
+            step(xs[1], ys[0]);
+            step(xs[0], ys[1]);
         }
         i128::from(lo + (i64::from(sum) << 31)) + (i128::from(hi) << 32)
     }
@@ -178,7 +190,7 @@ fn size_and_rejection() {
         let arrays = core::mem::size_of_val(&work[..])
             + core::mem::size_of_val(&point[..])
             + core::mem::size_of_val(&z1[..]);
-        // Charge both checkpoint frames separately from the existing stack reserve.
+        // Keep the original checkpoint allowance separate from the existing stack reserve.
         let modeled = arrays + sig.len() + 512 + 64 + 41 + 4096 + 320 + 80;
         assert_eq!(modeled, if n == 512 { 11923 } else { 18681 });
         assert!(modeled < 20_000);
