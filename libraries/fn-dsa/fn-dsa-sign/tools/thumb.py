@@ -19,6 +19,12 @@ def check_keccak(m, functions):
     entry, = [pc for pc, (_, name) in functions.items() if name.endswith("keccak_f1600")]
 
     def split(data):
+        # Only the SHAKE rate is canonical between permutations.
+        if len(data) == 200:
+            lanes = list(struct.unpack("<25Q", data))
+            for i, k in enumerate((4, 19, 48, 58, 36, 51, 56, 38), 17):
+                lanes[i] = ((lanes[i] >> k) | (lanes[i] << (64-k))) & ((1 << 64)-1)
+            data = struct.pack("<25Q", *lanes)
         # Put even and odd bits in separate 32-bit words, independently of Rust.
         return b"".join(
             struct.pack("<I", sum(((x >> (2*i + odd)) & 1) << i for i in range(32)))
@@ -35,7 +41,7 @@ def check_keccak(m, functions):
         constants.extend(struct.pack("<Q", rc))
     rc = split(constants)
     state = RAM + 8
-    table = RAM + 224
+    table = RAM + 320
     m.mem_write(table, rc)
     saved = [getattr(arm, f"UC_ARM_REG_R{i}") for i in range(4, 12)]
     guard = b"\xa5" * 8
@@ -43,8 +49,8 @@ def check_keccak(m, functions):
     def permute():
         m.mem_write(state - 8, guard)
         m.mem_write(state + 200, guard)
-        # Nine saved words, the end pointer and 40 bytes of theta masks.
-        m.mem_write(TOP - 88, b"\xa5" * 96)
+        # Nine saved words and 40 bytes of theta masks.
+        m.mem_write(TOP - 84, b"\xa5" * 92)
         for i, reg in enumerate(saved):
             m.reg_write(reg, 0x87650000 + i)
         for reg, value in [(arm.UC_ARM_REG_SP, TOP), (arm.UC_ARM_REG_LR, STOP | 1),
@@ -55,8 +61,8 @@ def check_keccak(m, functions):
         assert m.reg_read(arm.UC_ARM_REG_SP) == TOP
         assert all(m.reg_read(reg) == 0x87650000 + i for i, reg in enumerate(saved))
         assert m.mem_read(state - 8, 8) == m.mem_read(state + 200, 8) == guard
-        assert m.mem_read(TOP - 88, 8) == m.mem_read(TOP, 8) == guard
-        assert not any(m.mem_read(TOP - 80, 40))
+        assert m.mem_read(TOP - 84, 8) == m.mem_read(TOP, 8) == guard
+        assert not any(m.mem_read(TOP - 76, 40))
         assert m.mem_read(table, 192) == rc
 
     # Compare all 25 lanes, including the hidden capacity. Compute pi by
@@ -109,7 +115,7 @@ def check_keccak(m, functions):
     # Exercise every possible nonempty run of rate lanes plus empty
     # output. A destination offset of four only promises word alignment.
     squeeze, = [pc for pc, (_, name) in functions.items() if name.endswith("7squeeze")]
-    output = RAM + 516
+    output = RAM + 532
     for n in range(18):
         data = hashlib.shake_256(bytes([n])).digest(rate)
         m.mem_write(state, split(data))

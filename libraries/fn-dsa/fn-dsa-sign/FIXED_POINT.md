@@ -335,10 +335,10 @@ incrementally.
 | Provisional stack plus checkpoint allowance | 4,496 | 4,496 |
 | Additional allowance for scalar and threshold frames | 84 | 84 |
 | Additional observed stack growth with interleaved SHAKE | 152 | 152 |
-| Cached factors including frame growth | 1,000 | 1,000 |
+| Cached ratios including frame growth | 264 | 264 |
 | Gaussian arithmetic frame growth (larger of M3 and M4) | 16 | 16 |
-| **Modeled signing RAM** | **13,183** | **19,941** |
-| Headroom below 20,000 | 6,817 | 59 |
+| **Modeled signing RAM** | **12,447** | **19,205** |
+| Headroom below 20,000 | 7,553 | 795 |
 
 The budget keeps the previous 4 KiB reserve and allowances for the
 sampler and nested frames. Interleaved SHAKE previously added
@@ -386,6 +386,72 @@ choose a new directory. Retained files include the following.
   regression data. To repeat the independent verification from this
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
+
+#### Ten stack and division trials after 5c47f9a
+
+Each row builds on the previous trial. Counts are QEMU AN385 timer
+estimates on the primary fixture without SysTick. The final column
+measures bytes changed in the stack fill, which can miss reserved space.
+Both degrees had the same watermark in each trial. All 20 signatures
+matched the previous bytes and passed the independent verifier with
+wrong-message controls.
+
+| Trial | Change | 512 instructions | 1024 instructions | Stack touched |
+|---:|---|---:|---:|---:|
+| 0 | 5c47f9a | 374,519,860 | 1,147,362,005 | 2,776 |
+| 1 | Pack both Q64 components | 374,508,905 | 1,147,333,320 | 2,408 |
+| 2 | Separate component signs | 374,734,120 | 1,147,934,790 | 2,312 |
+| 3 | Cache only the ratio | 375,277,320 | 1,149,480,880 | 2,056 |
+| 4 | Pack 31 signs in one word | 375,287,315 | 1,149,507,580 | 2,040 |
+| 5 | Fold parity into rounding | 375,190,545 | 1,149,102,080 | 2,040 |
+| 6 | Use a 96-bit residual | 374,867,985 | 1,147,750,400 | 2,040 |
+| 7 | Align Keccak round constants | 374,708,940 | 1,147,326,305 | 2,036 |
+| 8 | Bound reads by available rate | 374,538,345 | 1,146,871,400 | 2,036 |
+| 9 | Keep capacity lanes rotated | 373,497,590 | 1,144,095,885 | 2,036 |
+| 10 | Halve inner checkpoint | 376,135,605 | 1,151,130,680 | 2,028 |
+
+Trial 9 is the selected implementation. Trial 10 saved eight more bytes
+of stack fill but increased work by 7,034,795 instructions at 1024.
+The selected build reduced total work by 0.27% at 512 and 0.28% at
+1024. Code size in the full matrix fell from 69,437 to 69,253 bytes,
+excluding the 8 KiB or 16 KiB expanded key. The sampler still completes
+64 proposals per scalar and three or four signing attempts.
+
+The shared traversal previously stored 31 pairs of i128 components
+(992 bytes). Now it stores 31 low u64 words of signed Q64 ratios and
+one u32 sign bitmap (252 bytes). Reconstructing the sign extension and
+repeating the two root products reproduces the exact factors without
+another division. The ratios and the sign word are zeroized on drop.
+The planning model charges 264 bytes including frame overhead, retaining
+the previous reserves and crediting only the 736-byte measured reduction.
+
+The divider corrects a remainder below four times the denominator using
+a low u64 and a high u32. After subtracting twice the divisor the high
+word is in -2..3, so its sign selects the correction. The last comparison
+adds the floor's parity to the residual to implement ties to even. On
+each Arm profile the linked divider passed 65,665 independent integer
+comparisons including 4,166 expected errors.
+
+The Thumb-2 SHAKE256 stream keeps eight capacity lanes in the internal
+orientation after padding. Only rate lanes are exposed to callers.
+The constants occupy the last 192 bytes of a 256-byte aligned object.
+Testing the low pointer byte after each four rounds removes the saved
+end pointer. The M3 profile at 1024 counted 472,031,592 permutation
+slots and 27,033,600 divider slots, previously 475,362,600 and 28,790,784.
+
+Use 2,040 bytes for stack without interrupts. The fill showed 2,036
+at Keccak, but the divider reserved four additional bytes visible in
+both QEMU and Unicorn SP traces. With SysTick the peak fell from 2,808
+to 2,072 bytes. The static allocations include the guard.
+
+| Degree | Static | RAM without IRQ | Peak with IRQ | Margin below 20,000 |
+|---|---:|---:|---:|---:|
+| 512 | 7,008 | 9,048 | 9,080 | 10,920 |
+| 1024 | 13,760 | 15,800 | 15,832 | 4,168 |
+
+The raw runner uses the fill and IRQ depth, so its no-IRQ RAM reading
+is four bytes low on this build. Use the larger SP-based totals above.
+These public-fixture measurements exclude the actual card runtime.
 
 #### Ten Keccak and Gaussian trials after 0bd3b93
 
@@ -468,7 +534,7 @@ Both stack fills and independent block-entry SP sampling measured 2,800
 bytes without SysTick and 2,832 with it. Including static storage, guard
 and interrupt frame, peak QEMU RAM was 9,840 and 16,592 bytes. M3 stack
 grew 8 bytes and M4 stack grew 16 bytes in the bare-metal profiles.
-The model charges both degrees the larger increase, leaving just 59
+The model at that revision charged both degrees the larger increase, leaving 59
 bytes at 1024 before additional platform costs.
 
 #### Five signing optimizations after 790270d

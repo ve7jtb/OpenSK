@@ -740,9 +740,7 @@ impl<const SPLIT: bool> PRNG for BufferedShake<SPLIT> {
         sh.inject(seed);
         sh.flip();
         if SPLIT {
-            for x in &mut sh.state.0 {
-                *x = interleaved::split(*x);
-            }
+            interleaved::prepare(&mut sh.state.0);
         }
         Self { sh, buf: [0u8; 136], ptr: 136 }
     }

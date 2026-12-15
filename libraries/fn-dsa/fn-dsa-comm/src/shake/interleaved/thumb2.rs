@@ -1,13 +1,29 @@
 use super::RC;
 
+pub(super) const CAPACITY_ROTATIONS: [u32; 8] = [4, 19, 48, 58, 36, 51, 56, 38];
+
+// End the public constants on a 256-byte boundary so the loop can
+// test the low address byte without saving another pointer on the stack.
+#[repr(C, align(256))]
+struct Table {
+    pad: [u64; 8],
+    rc: [u64; 24],
+}
+static TABLE: Table = Table {
+    pad: [0; 8],
+    rc: RC,
+};
+const _: () = assert!(core::mem::offset_of!(Table, rc) == 64);
+
 pub(in crate::shake) fn permute(state: &mut [u64; 25]) {
     // SAFETY: The two aligned arrays are disjoint, have the exact lengths
     // read by the routine and remain live for the entire call.
-    unsafe { keccak_f1600(state, &RC) }
+    unsafe { keccak_f1600(state, &TABLE.rc) }
 }
 
-// The leaf routine preserves r4-r11 and sp. Its 80-byte frame contains
-// nine saved registers, five theta masks and a round-constant end pointer.
+// The leaf routine preserves r4-r11 and sp. Its 76-byte frame contains
+// nine saved registers and five theta masks. Constants must start at
+// address 64 mod 256 and span exactly 192 bytes.
 // Each loop runs two round pairs. Each pair restores the lane layout.
 #[unsafe(naked)]
 unsafe extern "C" fn keccak_f1600(state: *mut [u64; 25], constants: *const [u64; 24]) {

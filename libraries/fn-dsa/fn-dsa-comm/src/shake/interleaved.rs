@@ -60,6 +60,17 @@ const RC: [u64; 24] = {
 mod rounds;
 pub(super) use rounds::permute;
 
+// After padding, the last eight lanes never cross the SHAKE256 rate
+// boundary. Keep them in the permutation's internal orientation.
+pub(super) fn prepare(state: &mut [u64; 25]) {
+    for (lane, angle) in state[17..].iter_mut().zip(rounds::CAPACITY_ROTATIONS) {
+        *lane = lane.rotate_right(angle);
+    }
+    for lane in state {
+        *lane = split(*lane);
+    }
+}
+
 /// Squeeze interleaved SHAKE256 lanes directly into the caller's buffer.
 /// The SHAKE instance owns the state, its byte cursor and the zeroizing drop.
 #[derive(Clone)]
@@ -70,9 +81,7 @@ impl PRNG for Stream {
         let mut sh = SHAKE256::new();
         sh.inject(seed);
         sh.flip();
-        for lane in &mut sh.state.0 {
-            *lane = split(*lane);
-        }
+        prepare(&mut sh.state.0);
         Self(sh)
     }
     fn next_u8(&mut self) -> u8 {
@@ -104,9 +113,10 @@ impl PRNG for Stream {
                     permute(&mut sh.state.0);
                     i = 0;
                 }
-                let count = lanes.len().min(SHAKE256::RATE / 8 - i);
+                let available = &sh.state.0[i..SHAKE256::RATE / 8];
+                let count = lanes.len().min(available.len());
                 let (block, rest) = lanes.split_at_mut(count);
-                rounds::emit(block, &sh.state.0[i..i + count]);
+                rounds::emit(block, &available[..count]);
                 lanes = rest;
                 i += count;
             }
@@ -162,10 +172,12 @@ mod tests {
                 x ^= x << 17;
                 x
             }));
-            let mut packed = ordinary.0.map(split);
+            let mut packed = ordinary.0;
+            prepare(&mut packed);
             ordinary.process();
             permute(&mut packed);
-            assert_eq!(packed.map(join), ordinary.0);
+            prepare(&mut ordinary.0);
+            assert_eq!(packed, ordinary.0);
         }
     }
 

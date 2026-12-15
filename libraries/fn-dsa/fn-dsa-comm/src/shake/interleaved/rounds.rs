@@ -1,6 +1,8 @@
 // Portable interleaved permutation for builds without Thumb-2.
 use super::RC;
 
+pub(super) const CAPACITY_ROTATIONS: [u32; 8] = [0; 8];
+
 #[inline(always)]
 fn rot(x: u64, n: u32) -> u64 {
     let (e, o) = (x as u32, (x >> 32) as u32);

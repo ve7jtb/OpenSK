@@ -1,10 +1,8 @@
     // Little-endian Thumb-2, AAPCS. r0 points at 25 even/odd lane pairs.
     // r1 advances through 24 split round constants. Keep only five theta
-    // masks and the public end pointer on the stack.
+    // masks on the stack. The constants end on a 256-byte boundary.
     push.w {r4-r11, lr}
-    sub sp, sp, #44
-    add.w r3, r1, #192
-    str r3, [sp, #40]
+    sub sp, sp, #40
 
     // A[j] = ROTL64(stored[j], s[j]). Follow the 24-lane pi cycle
     // and absorb each rho rotation into the next lane's orientation.
@@ -91,8 +89,11 @@
         rowpair 0,1,2,3,4
         rowpair 5,6,7,8,9
         rowpair 10,11,12,13,14
-        rowpair 15,16,17,18,19
-        rowpair 20,21,22,23,24
+        // Lane 16 has orientation zero. The remaining eight lanes
+        // stay rotated across calls (see CAPACITY_ROTATIONS).
+        ldrd r2, r3, [r12]
+        rotate_pair 15,r2,r3,\direction
+        strd r2, r3, [r12]
         .purgem rowpair
     .endm
 
@@ -286,8 +287,7 @@
         round 0
         round 1
     .endr
-    ldr r2, [sp, #40]
-    cmp r1, r2
+    tst r1, #255
     bne 2b
     orient 1
 
@@ -300,7 +300,7 @@
     movs r6, #0
     stmia r0!, {r2-r6}
     stmia r0!, {r2-r6}
-    add sp, sp, #44
+    add sp, sp, #40
     pop.w {r4-r11, pc}
     .purgem round
     .purgem layout

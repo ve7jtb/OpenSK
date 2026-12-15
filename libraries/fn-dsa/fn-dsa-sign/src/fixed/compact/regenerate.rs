@@ -62,16 +62,29 @@ impl Node<'_, true> {
     fn adjust_cached<T: Lane>(
         self,
         span: &mut [T],
-        factors: &mut [Pair],
+        ratios: &mut [u64],
+        signs: &mut u32,
         descending: bool,
     ) -> Result<(), Error> {
         let count = span.len() / 4;
-        let slot = &mut factors[count - 1..2 * count - 1];
+
+        let slot = &mut ratios[count - 1..2 * count - 1];
+        // The five widths occupy disjoint bit ranges starting at
+        // count - 1. Clear only this width on each fresh descent.
+        if descending {
+            *signs &= !(((1u32 << count) - 1) << (count - 1));
+        }
         adjust_with(span, !descending, true, |h, j| {
-            if descending {
-                slot[j] = self.factor(h, j)?;
-            }
-            Ok(slot[j])
+            let ratio = if descending {
+                let ratio = self.ratio(j)?;
+                slot[j] = ratio as u64;
+                *signs |= u32::from(ratio < 0) << (count - 1 + j);
+                ratio
+            } else {
+                i128::from(slot[j]) - (i128::from((*signs >> (count - 1 + j)) & 1) << 64)
+            };
+            let (r, i) = root(h + j, false);
+            Ok((mul_fraction(ratio, r), mul_fraction(ratio, i)))
         })
     }
 
@@ -84,10 +97,13 @@ impl Node<'_, true> {
         const INNER: usize = 8;
         let mut outer = zeroize::Zeroizing::new([0i64; OUTER / 2]);
         let mut inner = zeroize::Zeroizing::new([0i64; INNER / 2]);
-        // One live right descent per width. Cache its exact Q64 factors
+        // One live right descent per width. Cache its exact Q64 ratios
         // until that child's samples replace the target. Left descents
-        // can reuse the same slots. Widths 4..64 need 1+2+4+8+16 pairs.
-        let mut factors = zeroize::Zeroizing::new([(0i128, 0i128); OUTER / 2 - 1]);
+        // can reuse the same slots. Widths 4..64 need 1+2+4+8+16 ratios.
+        // Each magnitude is below 2^64. Preserve the sign-extension
+        // bit separately and regenerate the root products on return.
+        let mut ratios = zeroize::Zeroizing::new([0u64; OUTER / 2 - 1]);
+        let mut signs = zeroize::Zeroizing::new(0u32);
         let mut descending = true;
         let mut start = 0;
         let mut width = t.len();
@@ -119,7 +135,7 @@ impl Node<'_, true> {
                 // On first arrival add the contribution of t1 and visit
                 // the right half. On return subtract z1 and go left.
                 if width <= OUTER {
-                    node.adjust_cached(span, &mut factors[..], descending)?;
+                    node.adjust_cached(span, &mut ratios[..], &mut signs, descending)?;
                 } else {
                     adjust(span, node, !descending)?;
                 }
@@ -151,6 +167,24 @@ impl Node<'_, true> {
 }
 
 impl<const CACHE: bool> Node<'_, CACHE> {
+    fn ratio(self, j: usize) -> Result<i128, Error> {
+        let x = self.value(2 * j)?;
+        let y = self.value(2 * j + 1)?;
+        let (a, b) = if self.reciprocal { (y, x) } else { (x, y) };
+        let diff = a as i64 - b as i64;
+        let ratio = if CACHE {
+            let magnitude = i128::from(fixed_quotient(
+                u128::from(diff.unsigned_abs()) << 64,
+                x + y,
+            )?);
+            let mask = i128::from(diff >> 63);
+            (magnitude ^ mask) - mask
+        } else {
+            arithmetic::div(i128::from(diff), i128::from(x + y))?
+        };
+        Ok(ratio)
+    }
+
     // Reducing adjacent diagonal entries x,y yields (x+y)/2 and 2xy/(x+y).
     // Reciprocation swaps these means. Follow the complementary path for
     // D11 and reciprocate only at the leaf. This also negates the L ratio.
@@ -251,20 +285,7 @@ impl<const CACHE: bool> Branch for Node<'_, CACHE> {
         Q32::store(i128::from(p) << 24)
     }
     fn factor(self, h: usize, j: usize) -> Result<Pair, Error> {
-        let x = self.value(2 * j)?;
-        let y = self.value(2 * j + 1)?;
-        let (a, b) = if self.reciprocal { (y, x) } else { (x, y) };
-        let diff = a as i64 - b as i64;
-        let ratio = if CACHE {
-            let magnitude = i128::from(fixed_quotient(
-                u128::from(diff.unsigned_abs()) << 64,
-                x + y,
-            )?);
-            let mask = i128::from(diff >> 63);
-            (magnitude ^ mask) - mask
-        } else {
-            arithmetic::div(i128::from(diff), i128::from(x + y))?
-        };
+        let ratio = self.ratio(j)?;
         let (r, i) = root(h + j, false);
         Ok((mul_fraction(ratio, r), mul_fraction(ratio, i)))
     }
@@ -341,16 +362,23 @@ fn fixed_quotient(num: u128, den: u64) -> Result<u64, Error> {
     // shift so no shift count reaches 64, even when den == 1.
     let upper = (w >> 64) as u64;
     let mut q = ((w as u64) >> (63 - shift)) | ((upper << 1) << shift);
-    let mut rem = num - wide(q, den);
-    for step in [2u64, 1] {
-        let trial = wide(den, step);
-        let mask = 0u128.wrapping_sub(u128::from(rem >= trial));
-        rem -= trial & mask;
-        q += step & mask as u64;
-    }
-    debug_assert!(rem < u128::from(den));
-    let rem = rem as u64;
-    let up = (rem > den - rem) | ((rem == den - rem) & (q & 1 != 0));
+    // The estimate is at most three low. The residual is below
+    // 4*den, so 96 bits suffice even for a full-width denominator.
+    let rem = num - wide(q, den);
+    debug_assert!(rem < u128::from(den) << 2);
+    let lo = rem as u64;
+    let hi = (rem >> 64) as u32;
+    let (trial, borrow) = lo.overflowing_sub(den << 1);
+    let top = hi.wrapping_sub((den >> 63) as u32 + u32::from(borrow));
+    let mask = i64::from(top as i32 >> 31) as u64;
+    let lo = (trial & !mask) | (lo & mask);
+    let hi = (top & !(mask as u32)) | (hi & mask as u32);
+    let take = u64::from((hi != 0) | (lo >= den));
+    let rem = lo.wrapping_sub(den & take.wrapping_neg());
+    q += (!mask & 2) + take;
+    // rem < den, so adding one cannot overflow. Only an exact
+    // half changes the comparison when the floor is odd.
+    let up = rem + (q & 1) > den - rem;
     q.checked_add(u64::from(up)).ok_or(Error::Overflow)
 }
 
