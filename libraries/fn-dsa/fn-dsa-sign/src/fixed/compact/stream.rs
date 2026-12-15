@@ -86,10 +86,15 @@ pub(super) fn target<T: Lane, const FAST: bool>(
         }
         let a = coefficient::<FAST>(f, big_f, l, i)?;
         let b = i128::from(l[i]) << 8;
-        for j in 0..n {
-            let k = (i + j) & (n - 1);
-            let p = i128::from(hm[j]) * a - i128::from(z1[j]) * b;
-            t[k] = T::store(t[k].raw() + if i + j < n { p } else { -p })?;
+        // For fixed i the output index wraps exactly once. Switch
+        // signs on both factors at that public boundary and visit each
+        // output once, preserving the per-output accumulation order.
+        let (head, tail) = t.split_at_mut(i);
+        for (span, offset, a, b) in [(tail, 0, a, b), (head, n - i, -a, -b)] {
+            for ((dst, &h), &z) in span.iter_mut().zip(&hm[offset..]).zip(&z1[offset..]) {
+                let p = i128::from(h) * a - i128::from(z) * b;
+                *dst = T::store(dst.raw() + p)?;
+            }
         }
     }
     Ok(())
@@ -190,5 +195,41 @@ fn constant_modulus_oracle() {
         -6145,
     ] {
         assert_eq!(div_q(v), arithmetic::div(v, 12289i128 << 64).unwrap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn split_target_matches_wrapped_indices() {
+    use alloc::vec;
+    for n in [512usize, 1024] {
+        let mut f = vec![0i8; n];
+        let mut big_f = vec![0i8; n];
+        let mut l = vec![0i64; n];
+        let mut hm = vec![0u16; n];
+        let mut z1 = vec![0i16; n];
+        for j in 0..n {
+            f[j] = (j % 13) as i8 - 6;
+            big_f[j] = (j % 23) as i8 - 11;
+            l[j] = ((j % 31) as i64 - 15) * 0x105b_8127_9fe1;
+            hm[j] = ((7919 * j) % 12289) as u16;
+            z1[j] = (j % 91) as i16 - 45;
+        }
+        let mut expected = vec![Word::default(); n];
+        for i in 0..n {
+            let a = coefficient::<true>(&f, &big_f, &l, i).unwrap();
+            let b = i128::from(l[i]) << 8;
+            for j in 0..n {
+                let k = (i + j) & (n - 1);
+                let p = i128::from(hm[j]) * a - i128::from(z1[j]) * b;
+                expected[k] =
+                    Word::store(expected[k].raw() + if i + j < n { p } else { -p }).unwrap();
+            }
+        }
+        let mut actual = vec![Limbs::default(); n];
+        target::<_, true>(&f, &big_f, &l, &hm, &z1, &mut actual).unwrap();
+        for (x, y) in actual.iter().zip(expected) {
+            assert_eq!(x.raw(), y.raw());
+        }
     }
 }

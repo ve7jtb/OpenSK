@@ -10,6 +10,7 @@
 //! from AVX2 optimizations on x86 CPUs that support these opcodes.
 
 use super::PRNG;
+mod interleaved;
 
 // Keccak state (25*8 = 200 bytes).
 #[derive(Copy, Clone, Debug)]
@@ -686,8 +687,14 @@ impl<const SZ: usize> SHAKE<SZ> {
 /// This is just a wrapper SHAKE256 itself, with an extra buffer to speed
 /// up common usage. 16-bit and 64-bit words are obtained from the
 /// corresponding number of bytes, interpreted in little-endian order.
+pub type SHAKE256_PRNG = BufferedShake<false>;
+
+/// Experimental bit-interleaved stream for 32-bit fixed-point fixtures.
+pub type SHAKE256_PRNG32 = BufferedShake<true>;
+
+#[doc(hidden)]
 #[derive(Clone)]
-pub struct SHAKE256_PRNG {
+pub struct BufferedShake<const SPLIT: bool> {
     sh: SHAKE256,
     buf: [u8; SHAKE256::RATE],
     ptr: usize,
@@ -700,33 +707,43 @@ impl<const SZ: usize> Drop for SHAKE<SZ> {
     }
 }
 
-impl Drop for SHAKE256_PRNG {
+impl<const SPLIT: bool> Drop for BufferedShake<SPLIT> {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.buf.zeroize();
     }
 }
 
-impl SHAKE256_PRNG {
+impl<const SPLIT: bool> BufferedShake<SPLIT> {
 
     fn refill(&mut self) {
         // The PRNG consumes only whole SHAKE256 rate blocks. After flip
         // and after each full block the sponge pointer stays at RATE.
         debug_assert!(self.sh.flipped && self.sh.ptr == SHAKE256::RATE);
-        self.sh.state.process();
+        if SPLIT {
+            interleaved::permute(&mut self.sh.state.0);
+        } else {
+            self.sh.state.process();
+        }
         for (dst, lane) in self.buf.chunks_exact_mut(8).zip(&self.sh.state.0) {
-            dst.copy_from_slice(&lane.to_le_bytes());
+            let v = if SPLIT { interleaved::join(*lane) } else { *lane };
+            dst.copy_from_slice(&v.to_le_bytes());
         }
         self.ptr = 0;
     }
 }
 
-impl PRNG for SHAKE256_PRNG {
+impl<const SPLIT: bool> PRNG for BufferedShake<SPLIT> {
 
     fn new(seed: &[u8]) -> Self {
         let mut sh = SHAKE256::new();
         sh.inject(seed);
         sh.flip();
+        if SPLIT {
+            for x in &mut sh.state.0 {
+                *x = interleaved::split(*x);
+            }
+        }
         Self { sh, buf: [0u8; 136], ptr: 136 }
     }
 

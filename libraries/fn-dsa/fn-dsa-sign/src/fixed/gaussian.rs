@@ -1,7 +1,10 @@
 //! Public test streams only. The original sampler retains its variable-time loop.
 //! The scheduled experiment uses a distinct domain and fixed proposal count.
 use super::{arithmetic::sqrt, mul, scale_down, Error, Lane};
+#[cfg(not(target_arch = "arm"))]
 use fn_dsa_comm::shake::SHAKE256_PRNG;
+#[cfg(target_arch = "arm")]
+use fn_dsa_comm::shake::SHAKE256_PRNG32 as SHAKE256_PRNG;
 
 mod scheduled;
 

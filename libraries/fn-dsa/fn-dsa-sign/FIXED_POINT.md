@@ -294,8 +294,10 @@ The wide path keeps acceptance words in the block and stores signed
 proposals in i8 (range -18 through 19). The scalar oracle checks all
 cutoffs in each batch against individual wide calculations. The sampler computes the rounded fractional square
 once per scalar. The remaining terms in the expanded square are even
-integers in Q64 units, preserving ties to even. The shared SHAKE256 PRNG
-serializes 17 little-endian lanes per refill. The generic SHAKE extractor
+integers in Q64 units, preserving ties to even. On 32-bit Arm the experimental fixed sampler uses
+the bit-interleaved SHAKE256 stream. The ordinary PRNG used by the
+floating-point signer is still the default. Both serialize 17 little-endian
+lanes per refill. The generic SHAKE extractor
 remains the test oracle for mixed reads across rate boundaries.
 
 For valid inputs, run three complete attempts for 512 (counters 0–2)
@@ -330,33 +332,59 @@ incrementally.
 | Sampler, mu and domain-separated input allowances | 625 | 625 |
 | Provisional stack plus checkpoint frames | 4,496 | 4,496 |
 | Additional allowance for scalar and threshold frames | 84 | 84 |
-| **Modeled signing RAM** | **12,015** | **18,773** |
-| Headroom below 20,000 | 7,985 | 1,227 |
+| Additional observed stack growth with interleaved SHAKE | 152 | 152 |
+| **Modeled signing RAM** | **12,167** | **18,925** |
+| Headroom below 20,000 | 7,833 | 1,075 |
 
-Both Thumb builds use 584 bytes in the attempt frame. The nested
-scalar and threshold frames fell from 288 + 176 to 248 + 96 bytes
-on thumbv7m and from 280 + 176 to 248 + 100 bytes on thumbv7em.
-Keep the 4 KiB stack reserve and charge 84 bytes above the original
-176 + 88. Frame sizes alone cannot establish a stack high-water mark.
+The budget keeps the previous 4 KiB reserve and allowances for the
+sampler and nested frames. The largest measured watermark increase
+was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
+increase. The expanded key stays in read-only storage.
 
 ### Linked 32-bit Arm benchmark
 
-One deterministic public key and prepared input per degree, signed by the
-linked Thumb code with unchanged three/four attempts and 64 proposals.
-Compare b6b0b24 with the current build under Unicorn 2.1.4. The counter
-sums Thumb instruction slots in executed translated blocks, including
-predicated slots. These are approximations to instruction volume, not
-cycle counts. Gaussian counts cover draw and evaluate only, excluding
-SHAKE and other callees. Stack is the deepest observed write into an
-0xa5-filled region. It includes the wrapper and may miss untouched
-reservation space or matching bytes.
+Compare 460be59 and this build on the same deterministic public fixture
+for each degree using Unicorn 2.1.4. Each run executes a complete
+signature with 64 proposals per scalar and three or four full attempts.
+The counter sums Thumb instruction slots in translated blocks including
+predicated slots. This approximates instruction volume. Hardware cycles
+and wall time can differ. Stack is the deepest observed write into an
+0xa5-filled region, including the wrapper. It can miss untouched space
+and writes matching that byte.
 
-| Core / degree | Gaussian M slots before → after | Full M slots before → after | Stack bytes before → after | Buffers + stack after |
-|---|---:|---:|---:|---:|
-| M3 / 512 | 145.96 → 139.93 | 855.48 → 846.99 | 3,124 → 3,084 | 9,894 |
-| M3 / 1024 | 389.22 → 373.14 | 2,793.45 → 2,770.81 | 3,204 → 3,164 | 16,732 |
-| M4 / 512 | 139.25 → 136.96 | 846.17 → 841.42 | 3,124 → 3,092 | 9,902 |
-| M4 / 1024 | 371.33 → 365.22 | 2,764.08 → 2,751.41 | 3,204 → 3,172 | 16,740 |
+| Core / degree | M slots before | M slots after | Reduction | Stack bytes before → after | Buffers + stack after |
+|---|---:|---:|---:|---:|---:|
+| M3 / 512 | 846.99 | 743.55 | 12.21% | 3,084 → 3,236 | 10,046 |
+| M3 / 1024 | 2,770.81 | 2,447.79 | 11.66% | 3,164 → 3,316 | 16,884 |
+| M4 / 512 | 841.42 | 740.13 | 12.04% | 3,092 → 3,236 | 10,046 |
+| M4 / 1024 | 2,751.41 | 2,439.88 | 11.32% | 3,172 → 3,316 | 16,884 |
+
+#### Function profile
+
+Exclusive M3 slots in millions. Inlined work is attributed to its caller.
+The two permutation implementations run different work at their boundaries.
+The new column below counts the interleaved permutation only. Output
+conversion and ordinary hash-to-point SHAKE are included in the full totals.
+
+| Routine | 512 before → after | 1024 before → after |
+|---|---:|---:|
+| Keccak permutation | 421.98 → 313.99 | 1,125.15 → 837.26 |
+| Streamed polynomial target | 116.80 → 99.22 | 622.38 → 528.29 |
+| Gaussian draw and evaluation | 139.93 → 142.29 | 373.14 → 379.44 |
+| Fixed division | 59.78 → 59.78 | 233.01 → 233.01 |
+| Reconstruction inner loop | 33.23 → 33.23 | 176.68 → 176.68 |
+
+The permutation separates even and odd bits once after absorbing the seed.
+A rotation of a lane becomes two 32-bit rotations and an optional swap
+determined by the public rotation distance. The state stays interleaved
+between refills. Unit tests cover all single-bit rotations, 128 differential
+permutations and mixed byte reads spanning rate boundaries.
+
+The target convolution now walks two contiguous ranges per filter tap.
+Their signs switch at the public wrap point, preserving each coefficient's
+rounding order. A direct wrapped-index oracle checks both degrees.
+Keccak and the streamed target remain the largest costs. A different
+restoring division increased instruction counts and was discarded.
 
 The emulator places the expanded key and 104 prepared input bytes
 in read-only memory. The budget above conservatively includes input
@@ -368,11 +396,13 @@ nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
 and pyelftools==0.33. The optional runner uses Unicorn's Python binding
 internals to install a native block counter, so keep the pinned version.
 It prints a private temporary directory containing the generated test
-fixtures and linked ELFs. It checks workspace clearing, matches every
+fixtures, linked ELFs and one CSV per image and degree. Each CSV has
+exclusive slots, percent of total, address and the ELF symbol. Aliases
+at the same address share one entry. It checks workspace clearing, matches every
 signature against host vectors and runs the independent Python verifier.
 Use only the deterministic test fixtures. No device is flashed.
 
-### Current host reference
+### Previous host reference (460be59)
 
 Arm64 Mac release build, median / p95 in microseconds across 27 prepared
 signatures. Floating point stops on success. The wider scheduled host

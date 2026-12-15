@@ -1,6 +1,7 @@
 """Execute linked bare-metal public fixtures. Wall time measures the emulator."""
 from pathlib import Path
 import sys
+import csv
 import time
 from elftools.elf.elffile import ELFFile
 import unicorn as uc
@@ -50,6 +51,23 @@ def run(image, cpu, n, fixture):
     assert 0 < stack < len(gap) and 12*n+size+stack+104 < 20_000
     with image.open("rb") as f:
         syms = ELFFile(f).get_section_by_name(".symtab")
+        # Group ELF aliases by start address, keeping the largest extent.
+        functions = {}
+        for sym in syms.iter_symbols():
+            if sym["st_info"]["type"] != "STT_FUNC" or not sym["st_size"]:
+                continue
+            pc = sym["st_value"] & ~1
+            functions[pc] = max(functions.get(pc, (0, "")), (sym["st_size"], sym.name))
+        rows = []
+        total = lib.total(FLASH, DATA)
+        for pc, (length, name) in functions.items():
+            slots = lib.total(pc, pc + length)
+            if slots:
+                rows.append((slots, round(100 * slots / total, 3), hex(pc), name))
+        with image.with_suffix(f".{n}.csv").open("w", newline="") as profile:
+            writer = csv.writer(profile)
+            writer.writerow(["slots", "percent", "address", "symbol"])
+            writer.writerows(sorted(rows, reverse=True))
         gaussian = sum(lib.total(sym["st_value"] & ~1, (sym["st_value"] & ~1)+sym["st_size"])
                        for sym in syms.iter_symbols() if "8gaussian9scheduled" in sym.name and ("4draw" in sym.name or "8evaluate" in sym.name))
     print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval", gaussian)
