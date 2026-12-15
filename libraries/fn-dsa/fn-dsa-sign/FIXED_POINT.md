@@ -280,8 +280,13 @@ six power-of-two shifts implement the saturated exponent adjustment.
 The proposal loop keeps drawing after success. If none succeeded, carry
 a placeholder through the remaining work and reject the entire candidate.
 The scalar oracle compares the arithmetic, first success and exact stream
-position after 1,152 bytes per draw. Reads are grouped into 16 batches
-of four proposals. The sampler computes the rounded fractional square
+position after 1,152 bytes per draw. Reads are grouped into eight batches
+of eight proposals. Evaluate the same Horner polynomial across eight
+independent remainders at each coefficient. The final masked selection
+visits proposals in stream order, including those after the first success.
+Keep the random acceptance words in the input block and store the signed
+proposals in i8 (range -18 through 19). The scalar oracle checks all
+eight cutoffs in each batch against individual wide calculations. The sampler computes the rounded fractional square
 once per scalar. The remaining terms in the expanded square are even
 integers in Q64 units, preserving ties to even. The shared SHAKE256 PRNG
 serializes 17 little-endian lanes per refill. The generic SHAKE extractor
@@ -318,15 +323,19 @@ incrementally.
 | Signature | 666 | 1,280 |
 | Sampler, mu and domain-separated input allowances | 625 | 625 |
 | Provisional stack plus checkpoint frames | 4,496 | 4,496 |
-| Additional allowance for scalar frame growth | 80 | 80 |
-| **Modeled signing RAM** | **12,011** | **18,769** |
-| Headroom below 20,000 | 7,989 | 1,231 |
+| Additional allowance for scalar and threshold frames | 512 | 512 |
+| **Modeled signing RAM** | **12,443** | **19,201** |
+| Headroom below 20,000 | 7,557 | 799 |
 
 The 952-byte attempt frame includes sampler storage. The model also
 charges the sampler allowance separately for conservatism. The recursive
-walk frame was 80 bytes. The scheduled scalar frame grew from 176 bytes to
-256 on thumbv7m and 248 on thumbv7em. Charge the larger increase
-separately while retaining the 4 KiB general stack allowance. The threshold helper used 88 bytes. No device high-water measurement is available.
+walk frame was 80 bytes. The nested scalar and threshold frames used 472 + 304
+bytes on thumbv7m and 464 + 296 bytes on thumbv7em. The model charges
+the larger increase over the original 176 + 88 bytes separately, retaining
+the 4 KiB general stack allowance. This adds 432 bytes over b3b806c.
+The streamed target frame was 160 bytes, outside the scalar call chain.
+These per-function measurements cannot establish a peak for the linked
+firmware. Validate stack and interrupt headroom on the physical target.
 
 ### Prepared signing benchmark
 
@@ -341,25 +350,34 @@ rows use the native build. Host results do not predict SC300 latency.
 
 | Backend | 512 | 1024 |
 |---|---:|---:|
-| Native binary64 | 151 / 170 | 301 / 335 |
-| Emulated binary64 | 1,679 / 1,758 | 3,660 / 3,806 |
-| Q64.64 | 2,926 / 3,103 | 7,083 / 9,792 |
-| Q32.64 | 2,987 / 3,127 | 7,136 / 11,819 |
-| Compact | 1,621 / 1,696 | 5,055 / 5,293 |
-| Compact with reuse | 1,580 / 1,659 | 4,988 / 5,282 |
-| Regenerated tree | 6,784 / 6,928 | 23,332 / 23,855 |
-| Streamed filter | 7,275 / 7,521 | 24,868 / 25,336 |
-| Cached streamed filter | 3,690 / 3,808 | 11,608 / 11,861 |
-| Scheduled baseline (97e167c, rerun) | 25,417 / 25,873 | 86,503 / 88,352 |
-| Scheduled optimized | 22,822 / 23,132 | 77,978 / 79,701 |
+| Native binary64 | 145 / 162 | 285 / 414 |
+| Emulated binary64 | 1,612 / 1,789 | 3,420 / 3,653 |
+| Q64.64 | 2,765 / 2,892 | 6,570 / 6,808 |
+| Q32.64 | 2,767 / 2,857 | 6,717 / 7,151 |
+| Compact | 1,460 / 1,571 | 4,754 / 5,037 |
+| Compact with reuse | 1,510 / 1,629 | 4,783 / 4,977 |
+| Regenerated tree | 6,377 / 6,626 | 21,761 / 22,303 |
+| Streamed filter | 6,685 / 6,918 | 22,610 / 23,244 |
+| Cached streamed filter | 3,290 / 3,396 | 10,338 / 10,569 |
+| Scheduled baseline (b3b806c, rerun) | 22,260 / 23,191 | 76,423 / 78,469 |
+| Scheduled optimized | 18,699 / 19,097 | 64,570 / 65,887 |
 
-Median scheduled signing time dropped 10.2% for 512 and 9.9% for 1024.
-Both scheduled rows use the same three or four full attempts. The
-comparison backends have variable work and stop on success. The
-floating-point rows include the shared PRNG refill change. Timings are
-individual host runs and will vary.
+Median scheduled signing time fell 16.0% for 512 and 15.5% for 1024.
+Both scheduled rows use the same three or four full attempts. Other
+backends stop on success. These are separate host runs subject to
+timing variation. An earlier optimized run gave 19,659 and 68,746 µs.
 
-The compact first target and reconstruction split negacyclic products
+The Gaussian benchmark times 27 groups of 2n scalar calls after one
+warm-up group, including SHAKE draws and all 64 proposals. Values are
+nanoseconds per scalar (median / p95 of group averages). The baseline
+uses the same benchmark added to b3b806c.
+
+| Gaussian sampling | 512 | 1024 |
+|---|---:|---:|
+| Scalar threshold evaluation | 3,895 / 4,049 | 3,904 / 3,998 |
+| Eight parallel threshold evaluations | 2,923 / 3,082 | 2,952 / 3,044 |
+
+The streamed filter, first compact target and reconstruction split negacyclic products
 at the public wrap index. Reconstruction multiplies widened i32 inputs
 and accumulates each pair in i64. Tests compare direct convolution,
 including rejection, and exercise exact packing capacity and one-bit
@@ -449,9 +467,9 @@ every signature and rejected every wrong-message control.
 
 ### Side-channel assessment for public fixtures
 
-**Keep this experimental.** The Arm release objects for both targets had
-no conditional jump in the new threshold helper. The inner proposal loop
-had a fixed back edge. The first build optimized the masked copy into a
+**Keep this experimental.** On both Arm targets the batched threshold
+helper had two conditional back edges for fixed loop bounds. The proposal
+and batch loops likewise used fixed trip counts. The first build optimized the masked copy into a
 skip on rejection. After making the mask opaque with core::hint::black_box,
 both objects performed masked byte updates. This is a compiler-specific
 observation. The [Rust documentation](https://doc.rust-lang.org/std/hint/fn.black_box.html)
@@ -485,6 +503,7 @@ for stable Cargo, as the binary64 CI jobs do. Run from this crate.
 
 ```sh
 python3 tools/fixed_roots.py --check
+cargo +1.99.1 test --locked --release --lib --features experimental_fixed prepared_gaussian -- --ignored --nocapture --test-threads=1
 cargo +1.99.1 test --locked --release --lib --features experimental_fixed scheduled_timing_screen -- --ignored --nocapture --test-threads=1
 for features in experimental_fixed experimental_fixed,float_emu; do
     cargo +1.99.1 test --locked --release --lib --features "$features" prepared_signing -- --ignored --nocapture --test-threads=1

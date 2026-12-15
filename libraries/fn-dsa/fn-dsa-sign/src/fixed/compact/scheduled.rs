@@ -200,9 +200,9 @@ mod tests {
             let arrays = n * (core::mem::size_of::<Limbs>() + 4);
             // 512 sampler allowance, mu, seed with domain/counter, 4 KiB
             // general stack, checkpoint frames and the measured worst-case
-            // scalar frame increase (176 to 256 bytes) for batched draws.
-            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 80;
-            assert_eq!(budget, if n == 512 { 12011 } else { 18769 });
+            // combined scalar and threshold frame growth (264 to 776 bytes).
+            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 512;
+            assert_eq!(budget, if n == 512 { 12443 } else { 19201 });
             assert!(budget < 20000);
             let mut reference = vec![0; size];
             for i in 0..8 {

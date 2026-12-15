@@ -48,11 +48,17 @@ fn coefficient<const FAST: bool>(
     l: &[i64],
     i: usize,
 ) -> Result<i128, Error> {
-    let mut v = -(i128::from(big_f[i]) << 56);
-    for (j, &x) in f.iter().enumerate() {
-        let p = i128::from(x) * i128::from(l[i.wrapping_sub(j) & (l.len() - 1)]);
-        v += if j > i { -p } else { p };
-    }
+    // Split at the public wrap point. Within each half both slices
+    // are contiguous and the sign is constant.
+    let dot = |x: &[i8], y: &[i64]| {
+        x.iter()
+            .zip(y.iter().rev())
+            .map(|(&a, &b)| i128::from(a) * i128::from(b))
+            .sum::<i128>()
+    };
+    let (f0, f1) = f.split_at(i + 1);
+    let (l0, l1) = l.split_at(i + 1);
+    let v = dot(f0, l0) - dot(f1, l1) - (i128::from(big_f[i]) << 56);
     if FAST {
         Ok(div_q(v << 8))
     } else {
