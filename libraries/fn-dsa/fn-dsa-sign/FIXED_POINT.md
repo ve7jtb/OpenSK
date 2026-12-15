@@ -1,4 +1,4 @@
-# Experimental fixed-point FN-DSA polynomial arithmetic and sampling
+# Experimental fixed-point FN-DSA signing experiments
 
 Enable `experimental_fixed` on `fn-dsa-sign` for public-input experiments.
 The feature exposes `fixed::Q64` and `fixed::Q32` alongside the existing
@@ -69,10 +69,10 @@ of 352 B for Q32 and 384 B for Q64, and 136 B for complex multiplication.
 These exclude callers, deeper calls, interrupts and caller-owned data.
 Measure the integrated signer on hardware before choosing a layout.
 
-### Sampling phase alone
+### Fixed signing workspace
 
-The table above models a direct nine-polynomial replacement. The new
-sampling phase needs 7n - 4 elements including targets, Gram and scratch.
+The table above models a direct nine-polynomial replacement. The test
+signer reuses its basis and target slots and needs 7n - 4 elements including targets, Gram and scratch.
 
 | Degree | Scratch elements | Q32 total bytes | Q64 total bytes |
 |---|---:|---:|---:|
@@ -80,12 +80,45 @@ sampling phase needs 7n - 4 elements including targets, Gram and scratch.
 | 1024 | 2,044 | 85,968 | 114,624 |
 
 The binary64 sampler currently uses 73,728 bytes at degree 1024. The
-packed layout adds 12,240 bytes for that phase. The other signing phases
-still need their own lifetime analysis before shrinking the full workspace.
+packed layout adds 12,240 bytes for that phase. The test harness also holds 14n bytes for the decoded basis, decode scratch,
+rounded samples and s2 during sampling. This excludes encodings, hashes,
+allocator overhead and call frames. It is not a firmware memory measurement.
 The Cortex-M4 compiler reports 152 B per recursive Q32 frame and 176 B
 per Q64 frame, up to ten frames at degree 1024. The Gaussian scalar frame
 is 264 B. These are object-file estimates for individual functions.
 The fixed-point sampler has not been measured on a live board.
+
+## Signature tests and constrained reconstruction
+
+Only test builds include the end-to-end fixed signer. It uses the existing
+key decoder, raw-message transcript, nonce derivation, 27-attempt limit
+and compression. Five spectra become three Gram entries and two targets
+in place. After sampling, both inverse transforms round to nearest with
+ties to even. Samples outside i16 cause an error. This bound is checked
+per input and has no general proof yet.
+
+The experimental feature exposes `fixed::reconstruct` independently.
+For each coefficient it computes s1 = hm - z0 g - z1 G and
+s2 = z0 f + z1 F in Z[X]/(X^n + 1) with i64 accumulators. It checks both
+infinity bounds before narrowing, checks the joint squared norm and
+retains only s2. This quadratic implementation favors small working
+storage and a simple oracle over throughput.
+
+[Infineon lists](https://www.infineon.com/part/SLC38DUL800A8) a 32-bit
+SC300, 24 kB RAM and 800 kB NVM. For an isolated reconstruction test,
+four i8 basis polynomials, two i16 samples, a u16 point and an i16 result
+total 12n bytes (6 or 12 KiB). A separate encoded signature adds 666 or
+1,280 bytes. The compiler reported an 88-byte reconstruction frame on
+both thumbv7m-none-eabi and thumbv7em-none-eabi with the nightly below
+(use -Zbuild-std=core,alloc for thumbv7m). This excludes callees, platform
+services, USB buffers, interrupts and application stack. No vendor SDK,
+linker map or device measurements were used.
+
+Replay public fixtures only on the controller and compare the returned
+s2 with the host result. Never export actual signing intermediates.
+Even the smallest full sampling workspace exceeds total chip RAM.
+Full on-chip signing needs a different sampling schedule or representation.
+NVM is not counted as scratch RAM.
 
 ## Reproduction
 
@@ -95,7 +128,9 @@ for stable Cargo, as the binary64 CI jobs do. Run from this crate.
 ```sh
 python3 tools/fixed_roots.py --check
 for profile in small_context div_emu,sqrt_emu float_emu; do
-    cargo +stable test --locked --release --lib --features "$profile,experimental_fixed"
+    vectors=$(mktemp)
+    FN_DSA_FIXED_VECTORS="$vectors" cargo +stable test --locked --release --lib --features "$profile,experimental_fixed"
+    python3 ../../opensk/tools/check_fndsa.py vectors < "$vectors"
 done
 cargo +nightly-2026-06-03 rustc --locked --release --lib \
     --target thumbv7em-none-eabi --features experimental_fixed,div_emu,sqrt_emu,stack_scratch \
@@ -116,11 +151,15 @@ for bit. Tests require absolute error below 1e-8 against each binary64
 spectral component, matching rounded coefficients and matching subsequent
 32 PRNG bytes. These checks do not validate a signature distribution.
 
+The signature test compares complete encodings against binary64 for
+32 public keys per degree and layout in release mode. The 128 rows
+represent 64 distinct inputs. The independent Python verifier checks
+each row against the original message and a wrong message.
+
 ## Next steps
 
-1. Integrate basis preparation and signature reconstruction in a test-only
-   signer. Track intermediate ranges, including the unnormalized targets,
-   which currently use wide registers in the differential harness.
+1. Establish intermediate bounds for the packed targets and i16 samples.
+   Add deterministic fixtures that exercise retries and exhaustion.
 2. Reconcile rounding and key eligibility with the selected specification.
    Keep v1 expansion stable. A new acceptance procedure needs a distinct
    credential version. Do not silently reinterpret legacy keys.

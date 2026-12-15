@@ -158,7 +158,7 @@ impl crate::RngCore for Fixture {
         unreachable!()
     }
     fn fill_bytes(&mut self, dst: &mut [u8]) {
-        assert_eq!(dst.len(), 32);
+        assert!(matches!(dst.len(), 32 | 40));
         dst.fill(self.0);
     }
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), crate::RngError> {
@@ -226,44 +226,18 @@ fn fixed_tree<T: Lane + Default>(
     seed: &[u8],
 ) -> (Vec<i128>, [u8; 32]) {
     let n = hm.len();
-    let fft = |src: &[i8], sign: i128| {
-        let mut f: Vec<_> = src[..n]
-            .iter()
-            .map(|&x| T::store(sign * i128::from(x) * ONE).unwrap())
-            .collect();
-        transform(&mut f, false).unwrap();
-        f
-    };
-    let (x, y, u, v) = (fft(&sk.g, 1), fft(&sk.f, -1), fft(&sk.G, 1), fft(&sk.F, -1));
-    let mut t0: Vec<_> = hm
-        .iter()
-        .map(|&w| T::store(i128::from(w) * ONE).unwrap())
-        .collect();
-    transform(&mut t0, false).unwrap();
-    let mut t1 = t0.clone();
     let mut a = vec![T::default(); n];
     let mut b = a.clone();
     let mut c = a.clone();
-    for j in 0..n / 2 {
-        let (x, y, u, v) = (load(&x, j), load(&y, j), load(&u, j), load(&v, j));
-        let adj = |(r, i): Pair| (r, -i);
-        let dot =
-            |x, y, u, v| add(complex(x, adj(u)).unwrap(), complex(y, adj(v)).unwrap()).unwrap();
-        save(&mut a, j, dot(x, y, x, y)).unwrap();
-        save(&mut b, j, dot(x, y, u, v)).unwrap();
-        save(&mut c, j, dot(u, v, u, v)).unwrap();
-        // Normalize in wide registers before narrowing to packed storage.
-        let h = load(&t0, j);
-        let target = |p, q| {
-            let (r, i) = complex(h, p).unwrap();
-            (
-                arithmetic::div(r, q).unwrap(),
-                arithmetic::div(i, q).unwrap(),
-            )
-        };
-        save(&mut t0, j, target(v, 12289 * ONE)).unwrap();
-        save(&mut t1, j, target(y, -12289 * ONE)).unwrap();
-    }
+    let mut t0 = a.clone();
+    let mut t1 = a.clone();
+    signing::prepare(
+        [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]],
+        hm,
+        [&mut a, &mut b, &mut c],
+        [&mut t0, &mut t1],
+    )
+    .unwrap();
     let mut s = Sampler::new(n, seed).unwrap();
     s.next_bytes(&mut [0; 40]);
     let mut tmp = vec![T::default(); s.scratch_len()];
@@ -353,4 +327,95 @@ fn division_and_sqrt_oracle() {
     let mut got = [0; 32];
     digest.extract(&mut got);
     assert_eq!(got, include!("../division.rs"));
+}
+
+#[test]
+fn signature_vectors() {
+    extern crate std;
+    use std::io::Write;
+    let mut vectors =
+        std::env::var_os("FN_DSA_FIXED_VECTORS").map(|path| std::fs::File::create(path).unwrap());
+    let ctx = crate::DomainContext(b"kat");
+    let msg = b"OpenSK probe";
+    for logn in [9, 10] {
+        let n = 1 << logn;
+        let len = 7 * n - 4;
+        for i in 1..=if cfg!(debug_assertions) { 4 } else { 32 } {
+            let mut key = vec![0; crate::sign_key_size(logn)];
+            let mut pk = vec![0; crate::vrfy_key_size(logn)];
+            fn_dsa_kgen::keygen_with_alloc(logn, &mut Fixture(i), &mut key, &mut pk);
+            let mut reference = vec![0; crate::signature_size(logn)];
+            let r = 255 - i;
+            crate::sign_with_alloc(
+                &key,
+                &mut Fixture(r),
+                &ctx,
+                &crate::HASH_ID_RAW,
+                msg,
+                &mut reference,
+            )
+            .unwrap();
+            macro_rules! compare {
+                ($t:ty) => {{
+                    let mut sig = vec![0; reference.len()];
+                    let mut work = vec![<$t>::default(); len];
+                    if i == 1 {
+                        assert_eq!(
+                            signing::sign(
+                                &key,
+                                &[r; 40],
+                                &ctx,
+                                msg,
+                                &mut sig,
+                                &mut work[..len - 1]
+                            ),
+                            Err(Error::ScratchTooSmall)
+                        );
+                    }
+                    let counter =
+                        signing::sign(&key, &[r; 40], &ctx, msg, &mut sig, &mut work).unwrap();
+                    assert!(
+                        sig == reference,
+                        "{} logn={logn} key={i} attempt={counter}",
+                        stringify!($t)
+                    );
+                    if let Some(file) = vectors.as_mut() {
+                        writeln!(file, "{}{}", hex::encode(&pk), hex::encode(&sig)).unwrap();
+                    }
+                    counter
+                }};
+            }
+            assert_eq!(compare!(Q32), compare!(Q64));
+        }
+    }
+}
+
+#[test]
+fn reconstruction_checks() {
+    for (v, want) in [(1, 0), (3, 2), (-1, 0), (-3, -2), (5, 2)] {
+        assert_eq!(scale_down(v * (ONE / 2), 64), Ok(want));
+    }
+    for n in [512, 1024] {
+        let mut f = vec![0i8; n];
+        let zero = vec![0i8; n];
+        let mut z = vec![0i16; n];
+        let mut out = vec![0i16; n];
+        let mut hm = vec![0u16; n];
+        f[n - 1] = 1;
+        z[1] = 840;
+        let basis = [&f[..], &zero, &zero, &zero];
+        assert_eq!(reconstruct(basis, [&z, &z], &hm, &mut out), Ok(true));
+        assert_eq!(out[0], -840);
+        assert_eq!(
+            reconstruct(basis, [&z, &z[1..]], &hm, &mut out),
+            Err(Error::Degree)
+        );
+        z[1] = 841;
+        assert_eq!(reconstruct(basis, [&z, &z], &hm, &mut out), Ok(false));
+        z.fill(0);
+        hm[0] = 841;
+        assert_eq!(reconstruct(basis, [&z, &z], &hm, &mut out), Ok(false));
+        hm.fill(500);
+        assert_eq!(reconstruct(basis, [&z, &z], &hm, &mut out), Ok(false));
+    }
 }

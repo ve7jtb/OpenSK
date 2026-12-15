@@ -6,7 +6,11 @@
 mod arithmetic;
 mod gaussian;
 pub use gaussian::Sampler;
+mod reconstruct;
+pub use reconstruct::reconstruct;
 mod roots;
+#[cfg(test)]
+mod signing;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -153,7 +157,7 @@ fn signed(mag: u128, neg: bool) -> Result<i128, Error> {
 fn scale_down(x: i128, shift: u32) -> Result<i128, Error> {
     let mag = x.unsigned_abs();
     let q = mag >> shift;
-    let rem = mag as u64 & ((1u64 << shift) - 1);
+    let rem = mag as u64 & (u64::MAX >> (64 - shift));
     signed(q + increment(q, rem, 1 << (shift - 1)), x < 0)
 }
 
