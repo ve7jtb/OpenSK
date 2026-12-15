@@ -114,7 +114,7 @@ impl Sampler {
         Err(Error::RetryLimit)
     }
 
-    pub(super) fn pair<T: Lane>(&mut self, t: &mut [T], pivot: T) -> Result<(), Error> {
+    pub(super) fn pair<T: Lane>(&mut self, t: &mut [T], pivot: impl Lane) -> Result<(), Error> {
         let inv = mul(sqrt(pivot.raw())?, self.inv_sigma)?;
         for x in t {
             let v = if self.scheduled {

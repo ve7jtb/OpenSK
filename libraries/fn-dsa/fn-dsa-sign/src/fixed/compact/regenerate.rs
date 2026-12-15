@@ -28,7 +28,8 @@ fn quotient(num: u128, den: u128) -> Result<u64, Error> {
 pub(super) struct Node<'a, const CACHE: bool = false> {
     diagonal: &'a [i64],
     // Leading 1 followed by path bits. A right step selects the harmonic mean.
-    path: usize,
+    // The deepest node has nine path bits after the leading one.
+    path: u16,
     reciprocal: bool,
 }
 
@@ -176,26 +177,56 @@ pub(super) fn cached(d: &[i64]) -> (Node<'_, true>, Node<'_, true>) {
     )
 }
 
-// 128/64 with a 64-bit result. One restoring step per output bit,
-// including leading zeroes. No native integer division or remainder.
-// The extra bit of the shifted remainder is represented by carry.
+// Divide 128/64, with a 64-bit result rounded to nearest, ties to even.
+// Normalize the divisor, then multiply by a lower bound on its reciprocal.
+// The number of refinements and final corrections is independent of the inputs.
 #[inline(never)]
 fn fixed_quotient(num: u128, den: u64) -> Result<u64, Error> {
-    let mut rem = (num >> 64) as u64;
     if den == 0 {
         return Err(Error::NonPositivePivot);
     }
-    if rem >= den {
+    if (num >> 64) as u64 >= den {
         return Err(Error::Overflow);
     }
-    let mut q = num as u64;
-    for _ in 0..64 {
-        let carry = rem >> 63;
-        rem = (rem << 1) | (q >> 63);
-        let take = carry | u64::from(rem >= den);
-        rem = rem.wrapping_sub(den & 0u64.wrapping_sub(take));
-        q = (q << 1) | take;
+    let shift = den.leading_zeros();
+    let d = den << shift;
+
+    // D = d / 2^64 in [1/2, 1). Approximate 1/(2D) in Q0.32, starting
+    // just below 3/2 - D. Rounding D*X up and the result down makes
+    // every Newton iterate after the seed a strict underestimate.
+    let h = (d >> 32) as u32;
+    let mut x = 0x7fff_ffffu32.wrapping_sub(h);
+    for _ in 0..3 {
+        // h omits the low half of d. Two ulps cover this and truncation.
+        let t = ((u64::from(h) * u64::from(x)) >> 32) as u32 + 2;
+        x = ((u64::from(x) * u64::from(t.wrapping_neg())) >> 31) as u32;
     }
+    // One Q0.64 step, then retain 32 extra fractional bits of the
+    // residual for the last correction. See FIXED_POINT.md for bounds.
+    let wide = |a: u64, b: u64| u128::from(a) * u128::from(b);
+    let x = u64::from(x) << 32;
+    let t = (wide(d, x) >> 64) as u64 + 1;
+    let x = (wide(x, t.wrapping_neg()) >> 63) as u64;
+    let residual = (1u128 << 127) - wide(d, x);
+    debug_assert!(residual < 1u128 << 82);
+    let x = x + (wide(x, (residual >> 32) as u64) >> 95) as u64;
+
+    // Top 128 bits of the 192-bit product. The estimate is at most
+    // three units below floor(num/den). Correct in the original scale.
+    let w = wide((num >> 64) as u64, x) + (wide(num as u64, x) >> 64);
+    // Take w >> (63 - shift) in 64-bit halves. Split the upper
+    // shift so no shift count reaches 64, even when den == 1.
+    let upper = (w >> 64) as u64;
+    let mut q = ((w as u64) >> (63 - shift)) | ((upper << 1) << shift);
+    let mut rem = num - wide(q, den);
+    for step in [2u64, 1] {
+        let trial = wide(den, step);
+        let mask = 0u128.wrapping_sub(u128::from(rem >= trial));
+        rem -= trial & mask;
+        q += step & mask as u64;
+    }
+    debug_assert!(rem < u128::from(den));
+    let rem = rem as u64;
     let up = (rem > den - rem) | ((rem == den - rem) & (q & 1 != 0));
     q.checked_add(u64::from(up)).ok_or(Error::Overflow)
 }
@@ -278,16 +309,54 @@ fn fixed_division_oracle() {
         fixed_quotient((u64::MAX as u128) * 2 + 1, 2),
         Err(Error::Overflow)
     );
+    fn check(n: u128, den: u64) {
+        let d = u128::from(den);
+        let q = n / d;
+        let twice = (n % d) * 2;
+        let want = u64::try_from(q + u128::from(twice > d || (twice == d && q & 1 != 0)))
+            .map_err(|_| Error::Overflow);
+        assert_eq!(fixed_quotient(n, den), want, "{n}/{den}");
+    }
     for den in [1u64, 2, 3, 12289, 1 << 63, (1 << 63) + 1, u64::MAX] {
         let d = u128::from(den);
         for k in [0, 1, 2, 3, u64::MAX - 1, u64::MAX] {
             for r in [0, d / 2, d - 1] {
-                let x = u128::from(k) * d + r;
-                let expected =
-                    u64::try_from(x / d + u128::from(2 * r > d || (2 * r == d && k & 1 == 1)))
-                        .map_err(|_| Error::Overflow);
-                assert_eq!(fixed_quotient(x, den), expected);
+                check(u128::from(k) * d + r, den);
             }
+        }
+    }
+    // Every normalization shift, including exact powers of two, top-of-bin
+    // denominators, halfway remainders and rounding past u64::MAX.
+    let mut state = 0x328b_4f31_2847_117au64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for bit in 0..64 {
+        let top = 1u64 << bit;
+        for i in 0..1024 {
+            let den = match i % 8 {
+                0 => top,
+                1 => top | (top - 1),
+                2 => top | (top >> 1),
+                _ => top | (next() & (top - 1)),
+            };
+            let k = match i / 8 % 4 {
+                0 => u64::MAX,
+                1 => u64::MAX - 1,
+                _ => next(),
+            };
+            let r = match i / 32 % 8 {
+                0 => 0,
+                1 => den - 1,
+                2 => den / 2,
+                3 => den - 1 - den / 2,
+                4 => (den / 2 + 1).min(den - 1),
+                _ => next() % den,
+            };
+            check(u128::from(k) * u128::from(den) + u128::from(r), den);
         }
     }
 }

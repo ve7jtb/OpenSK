@@ -341,16 +341,122 @@ sampler and nested frames. The largest measured watermark increase
 was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
-### Linked 32-bit Arm benchmark
+### Division and reconstruction on 32-bit Arm
 
-Compare 460be59 and this build on the same deterministic public fixture
-for each degree using Unicorn 2.1.4. Each run executes a complete
-signature with 64 proposals per scalar and three or four full attempts.
-The counter sums Thumb instruction slots in translated blocks including
-predicated slots. This approximates instruction volume. Hardware cycles
-and wall time can differ. Stack is the deepest observed write into an
-0xa5-filled region, including the wrapper. It can miss untouched space
-and writes matching that byte.
+The scheduled path still uses three complete attempts at 512 and four
+at 1024, with 64 proposals per scalar. The read-only payloads remain
+8,192 and 16,384 bytes. Retain all previous RAM allowances, including
+the 152 bytes for SHAKE, even though the observed stack has fallen.
+
+The table compares the linked signer at `48993a9` with this revision.
+Each cell uses the same prepared public fixture per degree in Unicorn
+2.1.4. The counter sums Thumb instruction slots in translated blocks,
+including predicated slots. Stack is the deepest observed write into
+an 0xa5-filled region including the wrapper. It can miss untouched
+space and matching bytes. The last column adds the 12n workspace and
+signature to that watermark. The conservative budget above also
+reserves room for inputs, sampler state and additional stack use.
+
+| Core / degree | M slots before → after | Reduction | Stack bytes before → after | Buffers + stack after |
+|---|---:|---:|---:|---:|
+| M3 / 512 | 743.55 → 670.23 | 9.86% | 3,236 → 2,908 | 9,718 |
+| M3 / 1024 | 2,447.79 → 2,128.52 | 13.04% | 3,316 → 2,964 | 16,532 |
+| M4 / 512 | 740.13 → 666.30 | 9.97% | 3,236 → 2,908 | 9,718 |
+| M4 / 1024 | 2,439.88 → 2,118.78 | 13.16% | 3,316 → 2,964 | 16,532 |
+
+Exclusive slots in millions. Reconstruction includes its old inner
+closure or the new i16 product loop. The u16 loop belongs to the first
+target and is excluded from these rows.
+
+| Routine | 512 before → after | 1024 before → after |
+|---|---:|---:|
+| Cached tree division, M3 | 59.78 → 8.51 | 233.01 → 33.15 |
+| Cached tree division, M4 | 59.78 → 8.27 | 233.01 → 32.22 |
+| Reconstruction, either core | 33.37 → 12.74 | 177.06 → 65.27 |
+
+The recursive walk passes one target slice to the adjustment helper.
+A u16 holds the path marker and at most nine branch bits. Leaves sample
+in place with the full Q32.64 pivot. The first target finishes before
+recursion starts. Arm frame sizes for the cached limb path fell from
+80 to 56 bytes per walk, 96 to 72 per leaf, and 288 to 184 for the
+sampling driver. The division frame grew from 48 to 56 bytes on M3
+and stayed at 48 on M4. The full watermark fell by 328 or 352 bytes.
+
+The convolutions split at the public wrap index. The first target
+and reconstruction share a reversed dot product that
+widens once per 256 terms. Even the absolute worst u16 by i8 block
+is bounded by 256 × 65,535 × 128 = 2,147,450,880. All block sums fit
+in i32. Halves and polynomials combine in i64. Tests cover signed
+minima, unsigned maxima, cancellation, block tails and rejection when
+a wrapped 32-bit sum would incorrectly pass a coefficient bound.
+
+#### Exact cached tree division
+
+Only the cached 128/64 quotient changed. The wide reference and the
+floating-point signer are unchanged. Reject zero divisors and a high
+numerator word at least as large as the divisor before normalizing.
+Let `s = clz(den)`, `d = den << s`, `D = d / 2^64` and `e = 1 - 2DX`.
+Here `1/2 ≤ D < 1` and X approximates `1/(2D)`.
+
+1. The Q0.32 seed is at most one unit below `3/2 - D`, so
+   `|e| ≤ 1/8`. Each update rounds `DX` upwards to T and truncates
+   `2X(1 - T)` downwards. With B equal to the scale, truncation by
+   `ρ < 1/B` gives `e' = e² + 4DX(T - DX) + 2Dρ`. The first three
+   steps use the top divisor word and add two units to the truncated
+   product. Thus `0 < T - DX ≤ 2/2^32` and `DX ≤ 9/16`, giving
+   `0 < e' < e² + 7/2^32`. After three steps `e < 2^-23`.
+2. One Q0.64 step with the full divisor has product error at most
+   `2^-64` and leaves `e < 2^-45`. For the scaled integer `x = X·2^64`,
+   `r = 2^127 - d·x = 2^127·e < 2^82`. The last update adds
+   `floor(x·floor(r/2^32)/2^95)`. Both factors fit u64. Dropping
+   the low 32 residual bits costs less than `2^-31` of one integer
+   unit in x. Including final truncation gives
+   `0 < e' < 2^-90 + 2(1 + 2^-31)/2^64 < 3/2^64`.
+3. The high 128 bits of `num·x` shifted right by `63 - s` give
+   `floor((num/den)·(1 - e'))`. Since the quotient is below `2^64`,
+   the integer estimate is exact or at most three low. Masked trials
+   of twice the divisor and then the divisor recover the exact floor
+   and remainder. Round once to nearest, ties to even, checking overflow.
+
+#### Validation and host timing
+
+The host test adds 65,536 cases spanning all normalization shifts.
+A separate check of the linked routines against Python integers passed
+65,665 cases per core, including both error exits and rounding overflow.
+The measured builds use CLZ, shifts, integer products and predicated
+instructions. The only conditional jumps in the divider handle errors.
+Instruction counts cannot establish constant time, hardware cycles or
+latency on an Infineon device. The emulator excludes interrupts, USB and
+platform services. Continue to use public fixtures only.
+
+The three host release profiles each reproduced all 517 baseline rows.
+The four emulated signatures also matched byte for byte. The independent
+Python verifier accepted each signature and rejected the wrong message.
+On the Arm64 Mac, 27 prepared signatures per degree gave these median
+and p95 times in microseconds. The host uses wider Gaussian batches.
+Binary64 stops on success and serves as a reference.
+
+| Backend | 512 median / p95 | 1024 median / p95 |
+|---|---:|---:|
+| Scheduled at `48993a9` | 18,777 / 19,323 | 65,258 / 66,013 |
+| Scheduled after | 13,869 / 14,350 | 44,115 / 48,572 |
+| Native binary64 | 147 / 162 | 289 / 320 |
+| Emulated binary64 | 1,679 / 1,757 | 3,593 / 3,735 |
+
+Run `sh tools/thumb_bench.sh` from this crate with Rust 1.99.1,
+nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
+and pyelftools==0.33. The optional runner uses Unicorn's Python binding
+internals to install a native block counter, so keep the pinned version.
+It prints a private temporary directory containing the generated test
+fixtures, linked ELFs and one CSV per image and degree. Each CSV has
+exclusive slots, percent of total, address and the ELF symbol. Aliases
+at the same address share one entry. It checks workspace clearing, matches every
+signature against host vectors and runs the independent Python verifier.
+Use only the deterministic test fixtures. No device is flashed.
+
+### Previous linked 32-bit Arm benchmark (48993a9)
+
+Using the same runner and prepared inputs, the table below compares `460be59` with `48993a9`.
 
 | Core / degree | M slots before | M slots after | Reduction | Stack bytes before → after | Buffers + stack after |
 |---|---:|---:|---:|---:|---:|
@@ -390,17 +496,6 @@ The emulator places the expanded key and 104 prepared input bytes
 in read-only memory. The budget above conservatively includes input
 and sampler allowances. No operating system, interrupts or USB stack
 run in this harness. Validate on the physical target before deployment.
-
-Run `sh tools/thumb_bench.sh` from this crate with Rust 1.99.1,
-nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
-and pyelftools==0.33. The optional runner uses Unicorn's Python binding
-internals to install a native block counter, so keep the pinned version.
-It prints a private temporary directory containing the generated test
-fixtures, linked ELFs and one CSV per image and degree. Each CSV has
-exclusive slots, percent of total, address and the ELF symbol. Aliases
-at the same address share one entry. It checks workspace clearing, matches every
-signature against host vectors and runs the independent Python verifier.
-Use only the deterministic test fixtures. No device is flashed.
 
 ### Previous host reference (460be59)
 
@@ -457,9 +552,10 @@ nanoseconds per scalar (median / p95 of group averages).
 | Eight per batch | 2,706 / 2,849 | 2,755 / 2,813 |
 | Four per batch forced on Mac | 3,295 / 3,524 | 3,157 / 3,292 |
 
-The streamed filter, first compact target and reconstruction split negacyclic products
-at the public wrap index. Reconstruction multiplies widened i32 inputs
-and accumulates each pair in i64. Tests compare direct convolution,
+The streamed filter, first compact target and reconstruction split
+negacyclic products at the public wrap index. At that revision
+reconstruction multiplied widened i32 inputs and accumulated each
+pair in i64. Tests compare direct convolution,
 including rejection, and exercise exact packing capacity and one-bit
 overflow. All 517 vectors retained the baseline bytes across all three
 release profiles and the forced four-proposal build, including late selections.

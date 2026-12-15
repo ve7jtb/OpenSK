@@ -137,7 +137,8 @@ impl Branch for &[Q32] {
 }
 
 #[inline(never)]
-fn adjust<T: Lane>(a: &mut [T], b: &[T], tree: impl Branch, subtract: bool) -> Result<(), Error> {
+fn adjust<T: Lane>(t: &mut [T], tree: impl Branch, subtract: bool) -> Result<(), Error> {
+    let (a, b) = t.split_at_mut(t.len() / 2);
     for j in 0..a.len() / 2 {
         let p = complex(load(b, j), tree.factor(a.len(), j)?)?;
         let x = load(a, j);
@@ -146,20 +147,20 @@ fn adjust<T: Lane>(a: &mut [T], b: &[T], tree: impl Branch, subtract: bool) -> R
     Ok(())
 }
 
-// Keep wide leaf temporaries out of the recursive Arm frame.
+// Keep pivot arithmetic out of the recursive Arm frame. Sample directly
+// into the two compact lanes, retaining all 64 fractional bits of the pivot.
 #[inline(never)]
 fn leaf<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
-    let mut pair = [Q32::store(t[0].raw())?, Q32::store(t[1].raw())?];
-    s.pair(&mut pair, tree.pivot()?)?;
-    t[0] = T::store(pair[0].raw())?;
-    t[1] = T::store(pair[1].raw())?;
-    Ok(())
+    s.pair(t, tree.pivot()?)
 }
 
 // Preorder layout: L10, right subtree, left subtree. Each leaf is one pivot.
 // Distribute (t1-z1)*L across the recursion to discard t1 immediately.
 #[inline(always)]
 fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
+    if t.len() == 2 {
+        return leaf(s, t, tree);
+    }
     if let Some(result) = tree.checkpoint(s, t) {
         return result;
     }
@@ -173,19 +174,13 @@ fn walk_inner<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Resul
         fn_dsa_comm::progress();
     }
     butterfly(t, false)?;
-    let (a, b) = t.split_at_mut(t.len() / 2);
-    let (right, left) = tree.children(a.len());
-    adjust(a, b, tree, false)?;
-    // Dispatch the final two leaves directly, without another walk frame.
-    if a.len() == 2 {
-        leaf(s, b, right)?;
-        adjust(a, b, tree, true)?;
-        leaf(s, a, left)?;
-    } else {
-        walk(s, b, right)?;
-        adjust(a, b, tree, true)?;
-        walk(s, a, left)?;
-    }
+    // Let adjust split the target so only one slice crosses the call.
+    let h = t.len() / 2;
+    let (right, left) = tree.children(h);
+    adjust(t, tree, false)?;
+    walk(s, &mut t[h..], right)?;
+    adjust(t, tree, true)?;
+    walk(s, &mut t[..h], left)?;
     butterfly(t, true)
 }
 
@@ -241,6 +236,25 @@ enum Source<'a> {
     Cached(&'a [i64], &'a [i8]),
 }
 
+// Keep the convolution and scaling temporaries off the recursive path.
+#[inline(never)]
+fn first_target<T: Lane>(f: &[i8], hm: &[u16], t: &mut [T], cached: bool) -> Result<(), Error> {
+    let n = t.len();
+    // t1 = hm*f/q. Compute one negacyclic coefficient at a time.
+    for k in 0..n {
+        if k % 16 == 0 {
+            fn_dsa_comm::progress();
+        }
+        let scaled = i128::from(super::reconstruct::negacyclic(hm, f, k)) << 64;
+        t[k] = T::store(if cached {
+            stream::div_q(scaled)
+        } else {
+            arithmetic::div(scaled, 12289i128 << 64)?
+        })?;
+    }
+    Ok(())
+}
+
 // All lengths checked by the public entry points. Leave the final inverse
 // transform in t so each layout can choose where to narrow its coefficients.
 fn sample_into_work<T: Lane>(
@@ -253,28 +267,7 @@ fn sample_into_work<T: Lane>(
 ) -> Result<(), Error> {
     let n = t.len();
 
-    // t1 = hm*f/q. Compute one negacyclic coefficient at a time.
-    for k in 0..n {
-        if k % 16 == 0 {
-            fn_dsa_comm::progress();
-        }
-        // The two contiguous halves have opposite negacyclic signs.
-        let dot = |h: &[u16], a: &[i8]| {
-            h.iter()
-                .zip(a.iter().rev())
-                .map(|(&x, &y)| i64::from(i32::from(x) * i32::from(y)))
-                .sum::<i64>()
-        };
-        let (h0, h1) = hm.split_at(k + 1);
-        let (f0, f1) = f.split_at(k + 1);
-        let sum = dot(h0, f0) - dot(h1, f1);
-        let scaled = i128::from(sum) << 64;
-        t[k] = T::store(if matches!(expanded, Source::Cached(..)) {
-            stream::div_q(scaled)
-        } else {
-            arithmetic::div(scaled, 12289i128 << 64)?
-        })?;
-    }
+    first_target(f, hm, t, matches!(expanded, Source::Cached(..)))?;
     match expanded {
         Source::Full(key) => {
             let trees = &key[2 * n..];

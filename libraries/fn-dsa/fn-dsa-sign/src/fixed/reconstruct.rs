@@ -1,6 +1,33 @@
 use super::Error;
 use crate::{codec::B_INF, mq};
 
+// i16 samples or u16 hash coefficients, paired with signed basis bytes.
+// Even 256 * 65535 * 128 fits in i32. Widen between blocks and before
+// subtracting the wrapped half. All boundaries depend only on n and k.
+#[inline(never)]
+fn products<T: Copy + Into<i32>>(z: &[T], p: &[i8]) -> i64 {
+    const { assert!(core::mem::size_of::<T>() <= 2) };
+    debug_assert_eq!(z.len(), p.len());
+    z.chunks(256)
+        .zip(p.rchunks(256))
+        .map(|(v, w)| {
+            i64::from(
+                v.iter()
+                    .zip(w.iter().rev())
+                    .map(|(&a, &b)| a.into() * i32::from(b))
+                    .sum::<i32>(),
+            )
+        })
+        .sum()
+}
+
+#[inline]
+pub(super) fn negacyclic<T: Copy + Into<i32>>(z: &[T], p: &[i8], k: usize) -> i64 {
+    let (a, b) = z.split_at(k + 1);
+    let (c, d) = p.split_at(k + 1);
+    products(a, c) - products(b, d)
+}
+
 /// Exact, allocation-free negacyclic reconstruction for public fixtures.
 /// Basis order is [f, g, F, G]. Both sample vectors are in coefficient order.
 /// Returns false on a norm rejection. Discard s2 unless the result is Ok(true).
@@ -27,25 +54,8 @@ pub fn reconstruct(
         if k % 16 == 0 {
             fn_dsa_comm::progress();
         }
-        // Split at the public wrap point. Each product pair fits in
-        // i32 (at most 2^23 in magnitude). Accumulate in i64 before
-        // applying the sign of the negacyclic half.
-        let dot = |lo: usize, hi: usize| {
-            let mut x = 0i64;
-            let mut y = 0i64;
-            for j in lo..hi {
-                let i = hi - 1 - (j - lo);
-                let a = i32::from(z0[j]);
-                let b = i32::from(z1[j]);
-                x += i64::from(a * i32::from(g[i]) + b * i32::from(big_g[i]));
-                y += i64::from(a * i32::from(f[i]) + b * i32::from(big_f[i]));
-            }
-            (x, y)
-        };
-        let (gx, fx) = dot(0, k + 1);
-        let (gy, fy) = dot(k + 1, n);
-        let x = i64::from(hm[k]) - gx + gy;
-        let y = fx - fy;
+        let x = i64::from(hm[k]) - negacyclic(z0, g, k) - negacyclic(z1, big_g, k);
+        let y = negacyclic(z0, f, k) + negacyclic(z1, big_f, k);
         // Scan every coefficient even after rejection. Mask before squaring
         // so malformed public fixtures cannot overflow the accumulator.
         let bounded = (x.abs() <= i64::from(B_INF)) & (y.abs() <= i64::from(B_INF));
@@ -113,5 +123,48 @@ fn split_convolution_matches_direct() {
         assert!(biased || valid);
         assert_eq!(reconstruct(b, samples, &hm, &mut actual), Ok(valid));
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn full_range_products_and_rejection() {
+    use alloc::vec;
+    for n in [512usize, 1024] {
+        let min = vec![i8::MIN; n];
+        let samples = vec![i16::MIN; n];
+        let hash = vec![u16::MAX; n];
+        // Include a full block and both one-element and partial tails.
+        for k in [0, 254, 255, 256, n - 2, n - 1] {
+            let balance = 2 * (k as i64 + 1) - n as i64;
+            assert_eq!(negacyclic(&samples, &min, k), balance * (1 << 22));
+            assert_eq!(negacyclic(&hash, &min, k), -balance * 65535 * 128);
+        }
+
+        let mut z = samples.clone();
+        z[n - 1] += 1;
+        let zero = vec![0i8; n];
+        let hm = vec![0u16; n];
+        let mut s2 = vec![0i16; n];
+        // Large sums cancel down to a single shifted coefficient.
+        let f = vec![127i8; n];
+        let big_f = vec![-127i8; n];
+        assert_eq!(
+            reconstruct([&f, &zero, &big_f, &zero], [&z, &samples], &hm, &mut s2),
+            Ok(true)
+        );
+        assert!(s2[..n - 1].iter().all(|&v| v == -127));
+        assert_eq!(s2[n - 1], 127);
+
+        // At k=n-1, y=1 and |x|=n*2^23-128. A wrapping i32 sum
+        // would yield x=128 and expose y instead of masking it.
+        let mut f = zero.clone();
+        f[0] = 1;
+        f[1] = -1;
+        assert_eq!(
+            reconstruct([&f, &min, &zero, &min], [&z, &samples], &hm, &mut s2),
+            Ok(false)
+        );
+        assert_eq!(s2[n - 1], 0);
     }
 }
