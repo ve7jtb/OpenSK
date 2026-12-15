@@ -57,6 +57,7 @@ pub(super) enum Backend<'a, T> {
     Full(&'a mut [T]),
     Compact(&'a mut [compact::Word]),
     Reused(&'a mut [compact::Limbs]),
+    Roots(&'a mut [compact::Limbs]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,9 +122,15 @@ pub(super) fn sign<T: Lane>(
     let hm = &mut tmp[..n];
     let expanded = match &backend {
         Backend::Compact(_) | Backend::Reused(_) => expand(basis)?,
-        Backend::Full(_) => vec![],
+        Backend::Full(_) | Backend::Roots(_) => vec![],
     };
-    let separate = if matches!(&backend, Backend::Reused(_)) {
+    let regenerate = matches!(&backend, Backend::Roots(_));
+    let roots = if regenerate {
+        expand_roots(basis)?
+    } else {
+        vec![]
+    };
+    let separate = if matches!(&backend, Backend::Reused(_) | Backend::Roots(_)) {
         0
     } else {
         n
@@ -135,19 +142,17 @@ pub(super) fn sign<T: Lane>(
         seed[40] = counter;
         let mut s = Sampler::new(n, &seed)?;
         let accepted = match &mut backend {
-            Backend::Reused(work) => {
-                let ok = compact::reused_candidate(
-                    &mut s,
-                    basis,
-                    &expanded,
-                    &mu,
-                    sig,
-                    compact::Reused {
-                        work,
-                        point: hm,
-                        z1: &mut z1,
-                    },
-                )?;
+            Backend::Roots(work) | Backend::Reused(work) => {
+                let buffers = compact::Reused {
+                    work,
+                    point: hm,
+                    z1: &mut z1,
+                };
+                let ok = if regenerate {
+                    compact::regenerate::candidate(&mut s, basis, &roots, &mu, sig, buffers)?
+                } else {
+                    compact::reused_candidate(&mut s, basis, &expanded, &mu, sig, buffers)?
+                };
                 // Copy for the host trace only after the attempt has completed.
                 if ok {
                     z0.extend_from_slice(&work.as_flattened()[..n]);
@@ -226,9 +231,10 @@ fn expand_branch(d: &[Q32], out: &mut alloc::vec::Vec<Q32>) -> Result<(), Error>
     expand_branch(a, out)
 }
 
-pub(super) fn expand(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<Q32>, Error> {
+type Polynomial = alloc::vec::Vec<Q32>;
+fn root_parts(basis: [&[i8]; 4]) -> Result<[Polynomial; 4], Error> {
     let n = basis[0].len();
-    let mut out = alloc::vec::Vec::with_capacity(compact::expanded_len(n)?);
+    compact::expanded_len(n)?;
     let mut unit = vec![0; n];
     unit[0] = 1;
     let mut a = vec![Q32::default(); n];
@@ -244,6 +250,29 @@ pub(super) fn expand(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<Q32>, Error> {
     }
     Q32::ifft(&mut t0)?;
     Q32::ifft(&mut b)?;
+    Ok([t0, b, c, a])
+}
+
+pub(super) fn expand_roots(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<i64>, Error> {
+    let n = basis[0].len();
+    let [filter, l, _, d] = root_parts(basis)?;
+    let mut out = alloc::vec::Vec::with_capacity(compact::regenerate::words(n)?);
+    for x in filter.iter().chain(&l) {
+        out.push(i64::try_from(scale_down(x.raw(), 8)?).map_err(|_| Error::Overflow)?);
+    }
+    for x in &d[..n / 2] {
+        let v = i64::try_from(scale_down(x.raw(), 24)?).map_err(|_| Error::Overflow)?;
+        if v <= 0 {
+            return Err(Error::NonPositivePivot);
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+pub(super) fn expand(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<Q32>, Error> {
+    let [t0, b, c, a] = root_parts(basis)?;
+    let mut out = alloc::vec::Vec::with_capacity(compact::expanded_len(t0.len())?);
     out.extend_from_slice(&t0);
     out.extend_from_slice(&b);
     expand_branch(&c, &mut out)?;

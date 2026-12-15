@@ -159,9 +159,10 @@ with a fresh sampler and overwrites the work area.
 | Read-only basis | 2,048 | 4,096 |
 
 Tests require less than 20,000 bytes with reuse, and compilation limits
-sampler state to 512 bytes. Compiler frame sizes for reused_candidate
-were 248 bytes on thumbv7m-none-eabi and 256 on thumbv7em-none-eabi.
-Both reported 80 bytes per recursive walk (up to ten levels). These are
+sampler state to 512 bytes. For the regenerated tree the compiler reports
+80 bytes per recursive walk (up to ten levels) and 224 bytes for the
+separate leaf on both thumbv7m-none-eabi and thumbv7em-none-eabi.
+The shared attempt body uses 232 and 240 bytes respectively. These are
 individual frames. The 4 KiB reserve is an assumption pending a high-water
 measurement. Direct reads from protected NVM are essential. The model
 excludes host decoding and expansion, application state, interrupts and
@@ -169,6 +170,44 @@ USB services. The host harness retains additional allocations for the
 reference comparisons. A vendor linker map, stack watermark and latency
 measurements are required before treating this as a device fit.
 Never export actual signing intermediates or expanded credentials.
+
+### Regenerating the LDL tree from one diagonal
+
+`compact::regenerate::candidate` uses the same 12n bytes of polynomial
+RAM and the same signature, state and provisional stack allowances.
+It reads 5n/2 signed 64-bit words directly from protected storage.
+The first two n-word polynomials are the root filters (-F+fL)/q and L
+in Q8.56. The remaining n/2 words hold the real spectrum D00 in Q24.40.
+Host expansion rounds ties to even and rejects out-of-range entries.
+This is a test representation for trusted public fixtures. It has no
+persistent credential format, authentication or migration support.
+
+| Bytes per credential | 512 | 1024 |
+|---|---:|---:|
+| Two root filters | 8,192 | 16,384 |
+| D00 | 2,048 | 4,096 |
+| Four byte-coefficient basis polynomials | 2,048 | 4,096 |
+| **Total with regeneration** | **12,288** | **24,576** |
+| Prior total with stored trees | 69,632 | 151,552 |
+| **Modeled signing RAM** | **11,523** | **18,281** |
+
+These storage counts exclude container headers, integrity protection and
+alignment between records. A valid basis obeys fG-gF=q, so the Gram
+determinant is q² and D11=q²/D00. For adjacent bins x,y, splitting a
+self-adjoint diagonal gives a pivot (x+y)/2 and a second pivot 2xy/(x+y).
+The LDL multiplier is the forward twiddle times (x-y)/(x+y). Taking
+reciprocals exchanges the means and reverses the multiplier sign.
+The right subtree therefore follows the complementary path through
+D00, applying the scaled reciprocal at the leaf. A ten-word reduction
+stack handles degrees through 1024. No tree is materialized during signing.
+
+This trades storage for repeated reductions, including variable-time
+wide integer division. Work to regenerate the tree is quadratic in n.
+Provisioning still uses host memory. Measure device latency, power,
+stack high water and progress callback intervals before considering
+integration. Rounded means and reciprocal paths can differ from direct
+LDL. Fixture tests compare every factor component and leaf pivot against
+the stored Q32 tree with absolute tolerances of 1e-10 and 1e-7 respectively.
 
 ## Reproduction
 
@@ -202,9 +241,10 @@ spectral component, matching rounded coefficients and matching subsequent
 32 PRNG bytes. These checks do not validate a signature distribution.
 
 The signature test compares complete encodings against binary64 for
-32 public keys per degree in release mode. Q32, Q64 and both compact layouts must
+32 public keys per degree in release mode. Q32, Q64, compact, compact with reuse
+and the regenerated tree must
 match both sampled vectors, the successful attempt counter and the next
-32 stream bytes. Each also matches binary64 signature bytes. The 256 rows
+32 stream bytes. Each also matches binary64 signature bytes. The 320 rows
 represent 64 distinct inputs. The independent Python verifier checks
 each row against the original message and a wrong message.
 

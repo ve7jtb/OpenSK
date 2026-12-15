@@ -256,6 +256,10 @@ fn recursive_sampler_matches_reference() {
             let mut pk = vec![0; crate::vrfy_key_size(logn)];
             fn_dsa_kgen::keygen_with_alloc(logn, &mut Fixture(i), &mut key, &mut pk);
             let sk = SigningKeyStandard::decode(&key).unwrap();
+            let basis = [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]];
+            let roots = signing::expand_roots(basis).unwrap();
+            assert_eq!(roots.len() * 8 + 4 * n, 24 * n);
+            compact::regenerate::compare(&roots, &signing::expand(basis).unwrap(), n);
             let seed = [i; 41];
             let mut rng = Sampler::new(n, &seed).unwrap();
             let mut nonce = [0; 40];
@@ -355,7 +359,7 @@ fn signature_vectors() {
                 &mut reference,
             )
             .unwrap();
-            use signing::Backend::{Compact, Full, Reused};
+            use signing::Backend::{Compact, Full, Reused, Roots};
             macro_rules! compare {
                 ($t:ty,$variant:ident,$len:expr,$lane:ty) => {{
                     let mut sig = vec![0; reference.len()];
@@ -393,6 +397,7 @@ fn signature_vectors() {
             assert_eq!(packed, compare!(Q64, Full, len, Q64));
             assert_eq!(packed, compare!(compact::Word, Compact, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Reused, n, Q32));
+            assert_eq!(packed, compare!(compact::Limbs, Roots, n, Q32));
         }
     }
 }

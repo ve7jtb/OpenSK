@@ -1,5 +1,6 @@
 //! Public fixtures only. The caller supplies a trusted read-only expanded key.
 //! The expansion is key-dependent and must never be exported for real credentials.
+pub mod regenerate;
 use super::{
     add, arithmetic, complex, load, root, save, scale_down, sub, transform, Error, Lane, Sampler,
     Q32,
@@ -106,42 +107,66 @@ fn butterfly<T: Lane>(t: &mut [T], merge: bool) -> Result<(), Error> {
     Ok(())
 }
 
+trait Branch: Copy {
+    fn children(self, h: usize) -> (Self, Self);
+    fn pivot(self) -> Result<Q32, Error>;
+    fn factor(self, h: usize, j: usize) -> Result<super::Pair, Error>;
+}
+
+impl Branch for &[Q32] {
+    fn children(self, h: usize) -> (Self, Self) {
+        let c = &self[h..];
+        c.split_at(c.len() / 2)
+    }
+    fn pivot(self) -> Result<Q32, Error> {
+        Ok(self[0])
+    }
+    fn factor(self, h: usize, j: usize) -> Result<super::Pair, Error> {
+        Ok(load(&self[..h], j))
+    }
+}
+
 #[inline(never)]
-fn adjust<T: Lane>(a: &mut [T], b: &[T], l: &[Q32], subtract: bool) -> Result<(), Error> {
+fn adjust<T: Lane>(a: &mut [T], b: &[T], tree: impl Branch, subtract: bool) -> Result<(), Error> {
     for j in 0..a.len() / 2 {
-        let p = complex(load(b, j), load(l, j))?;
+        let p = complex(load(b, j), tree.factor(a.len(), j)?)?;
         let x = load(a, j);
         save(a, j, if subtract { sub(x, p)? } else { add(x, p)? })?;
     }
     Ok(())
 }
 
+// Keep wide leaf temporaries out of the recursive Arm frame.
+#[inline(never)]
+fn leaf<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
+    let mut pair = [Q32::store(t[0].raw())?, Q32::store(t[1].raw())?];
+    s.pair(&mut pair, tree.pivot()?)?;
+    t[0] = T::store(pair[0].raw())?;
+    t[1] = T::store(pair[1].raw())?;
+    Ok(())
+}
+
 // Preorder layout: L10, right subtree, left subtree. Each leaf is one pivot.
 // Distribute (t1-z1)*L across the recursion to discard t1 immediately.
 #[inline(never)]
-fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: &[Q32]) -> Result<(), Error> {
+fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
     if t.len() == 2 {
-        let mut pair = [Q32::store(t[0].raw())?, Q32::store(t[1].raw())?];
-        s.pair(&mut pair, tree[0])?;
-        t[0] = T::store(pair[0].raw())?;
-        t[1] = T::store(pair[1].raw())?;
-        return Ok(());
+        return leaf(s, t, tree);
     }
     if t.len() >= 16 {
         fn_dsa_comm::progress();
     }
     butterfly(t, false)?;
     let (a, b) = t.split_at_mut(t.len() / 2);
-    let (l, children) = tree.split_at(a.len());
-    let (right, left) = children.split_at(children.len() / 2);
-    adjust(a, b, l, false)?;
+    let (right, left) = tree.children(a.len());
+    adjust(a, b, tree, false)?;
     walk(s, b, right)?;
-    adjust(a, b, l, true)?;
+    adjust(a, b, tree, true)?;
     walk(s, a, left)?;
     butterfly(t, true)
 }
 
-fn finish<T: Lane>(s: &mut Sampler, t: &mut [T], tree: &[Q32]) -> Result<(), Error> {
+fn finish<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
     transform(t, false)?;
     walk(s, t, tree)?;
     transform(t, true)
@@ -178,11 +203,17 @@ pub fn sample(
         return Err(Error::ScratchTooSmall);
     }
     let t = &mut work[..n];
-    sample_into_work(s, f, expanded, hm, z1, t)?;
+    sample_into_work(s, f, Source::Full(expanded), hm, z1, t)?;
     for (&x, y) in t.iter().zip(z0) {
         *y = rounded(x)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Full(&'a [Q32]),
+    Roots(&'a [i64]),
 }
 
 // All lengths checked by the public entry points. Leave the final inverse
@@ -190,15 +221,13 @@ pub fn sample(
 fn sample_into_work<T: Lane>(
     s: &mut Sampler,
     f: &[i8],
-    expanded: &[Q32],
+    expanded: Source,
     hm: &[u16],
     z1: &mut [i16],
     t: &mut [T],
 ) -> Result<(), Error> {
     let n = t.len();
-    let (filter, rest) = expanded.split_at(n);
-    let (l, trees) = rest.split_at(n);
-    let (right, left) = trees.split_at(trees.len() / 2);
+
     // t1 = hm*f/q. Compute one negacyclic coefficient at a time.
     for k in 0..n {
         if k % 16 == 0 {
@@ -211,7 +240,13 @@ fn sample_into_work<T: Lane>(
         }
         t[k] = T::store(arithmetic::div(i128::from(sum) << 64, 12289i128 << 64)?)?;
     }
-    finish(s, t, right)?;
+    match expanded {
+        Source::Full(key) => {
+            let trees = &key[2 * n..];
+            finish(s, t, trees.split_at(trees.len() / 2).0)
+        }
+        Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).0),
+    }?;
     for (&x, y) in t.iter().zip(z1.iter_mut()) {
         *y = rounded(x)?;
     }
@@ -224,12 +259,22 @@ fn sample_into_work<T: Lane>(
         let mut sum = 0i128;
         for j in 0..n {
             let i = k.wrapping_sub(j) & (n - 1);
-            let p = i128::from(hm[j]) * filter[i].raw() - i128::from(z1[j]) * l[i].raw();
+            let (filter, l) = match expanded {
+                Source::Full(key) => (key[i].raw(), key[n + i].raw()),
+                Source::Roots(key) => (i128::from(key[i]) << 8, i128::from(key[n + i]) << 8),
+            };
+            let p = i128::from(hm[j]) * filter - i128::from(z1[j]) * l;
             sum += if j > k { -p } else { p };
         }
         t[k] = T::store(sum)?;
     }
-    finish(s, t, left)
+    match expanded {
+        Source::Full(key) => {
+            let trees = &key[2 * n..];
+            finish(s, t, trees.split_at(trees.len() / 2).1)
+        }
+        Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).1),
+    }
 }
 
 /// Caller-owned buffers for one attempt. Each slice has n elements.
@@ -329,13 +374,27 @@ pub fn reused_candidate(
     sig: &mut [u8],
     buf: Reused<'_>,
 ) -> Result<bool, Error> {
+    if expanded.len() != expanded_len(s.n)? {
+        return Err(Error::Degree);
+    }
+    reused_inner(s, basis, Source::Full(expanded), mu, sig, buf)
+}
+
+#[inline(never)]
+fn reused_inner(
+    s: &mut Sampler,
+    basis: [&[i8]; 4],
+    expanded: Source,
+    mu: &[u8; 64],
+    sig: &mut [u8],
+    buf: Reused<'_>,
+) -> Result<bool, Error> {
     let n = s.n;
     let Reused { work, point, z1 } = buf;
     if sig.len() != crate::signature_size(n.trailing_zeros())
         || point.len() != n
         || z1.len() != n
         || basis.iter().any(|p| p.len() != n)
-        || expanded.len() != expanded_len(n)?
     {
         return Err(Error::Degree);
     }
