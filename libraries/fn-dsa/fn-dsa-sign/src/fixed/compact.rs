@@ -302,6 +302,7 @@ fn first_target<T: Lane>(f: &[i8], hm: &[u16], t: &mut [T], cached: bool) -> Res
 
 // All lengths checked by the public entry points. Leave the final inverse
 // transform in t so each layout can choose where to narrow its coefficients.
+#[inline(always)]
 fn sample_into_work<T: CompactLane>(
     s: &mut Sampler,
     f: &[i8],

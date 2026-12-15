@@ -28,6 +28,51 @@ pub(super) fn negacyclic<T: Copy + Into<i32>>(z: &[T], p: &[i8], k: usize) -> i6
     products(a, c) - products(b, d)
 }
 
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    target_endian = "little",
+    target_feature = "thumb2",
+    target_feature = "mclass"
+))]
+// Four reversed samples advance the basis window by four bytes.
+// Keep its three overlapping bytes in registers across iterations.
+#[unsafe(naked)]
+unsafe extern "C" fn span4(end: *const i16, basis: *const i8, groups: usize, out: *mut [i32; 4]) {
+    core::arch::naked_asm!(
+        "push.w {{r4-r11,lr}}",
+        "movs r4, #0",
+        "movs r5, #0",
+        "movs r6, #0",
+        "movs r7, #0",
+        "cmp r2, #0",
+        "beq 3f",
+        "ldrsb r9, [r1]",
+        "ldrsb r10, [r1, #1]",
+        "ldrsb r11, [r1, #2]",
+        ".macro step a,b,c,d,offset",
+        "ldrsh r8, [r0, #-2]!",
+        "ldrsb \\d, [r1, #\\offset]",
+        "mla r4, r8, \\a, r4",
+        "mla r5, r8, \\b, r5",
+        "mla r6, r8, \\c, r6",
+        "mla r7, r8, \\d, r7",
+        ".endm",
+        "2:",
+        "step r9,r10,r11,r12,3",
+        "step r10,r11,r12,r9,4",
+        "step r11,r12,r9,r10,5",
+        "step r12,r9,r10,r11,6",
+        ".purgem step",
+        "adds r1, #4",
+        "subs r2, #1",
+        "bne 2b",
+        "3:",
+        "stmia r3!, {{r4-r7}}",
+        "pop.w {{r4-r11,pc}}",
+    )
+}
+
 // Four consecutive output coefficients share every sample load.
 // Samples k+1 through k+3 straddle the negacyclic sign change.
 #[inline(never)]
@@ -36,12 +81,32 @@ fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
     fn span(z: &[i16], p: &[i8]) -> [i64; 4] {
         debug_assert_eq!(p.len(), z.len() + 3);
         let mut sum = [0i64; 4];
-        // 256 * 32768 * 128 fits in i32.
-        for (block, zs) in z.rchunks(256).enumerate() {
-            let ps = &p[block * 256..];
+        // 508 * 32768 * 128 fits in i32.
+        for (block, zs) in z.rchunks(508).enumerate() {
+            let ps = &p[block * 508..];
             let mut acc = [0i32; 4];
-            let chunks = zs.rchunks_exact(4);
-            for (i, samples) in chunks.enumerate() {
+            #[cfg(all(
+                target_arch = "arm",
+                target_os = "none",
+                target_endian = "little",
+                target_feature = "thumb2",
+                target_feature = "mclass"
+            ))]
+            {
+                // SAFETY: each group reads four halfwords backward and
+                // four bytes forward with three lookahead bytes. The
+                // four aligned output words are disjoint from both.
+                assert!(ps.len() >= zs.len() + 3);
+                unsafe { span4(zs.as_ptr_range().end, ps.as_ptr(), zs.len() / 4, &mut acc) };
+            }
+            #[cfg(not(all(
+                target_arch = "arm",
+                target_os = "none",
+                target_endian = "little",
+                target_feature = "thumb2",
+                target_feature = "mclass"
+            )))]
+            for (i, samples) in zs.rchunks_exact(4).enumerate() {
                 let b = &ps[4 * i..4 * i + 7];
                 for j in 0..4 {
                     for t in 0..4 {

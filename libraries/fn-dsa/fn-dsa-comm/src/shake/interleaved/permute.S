@@ -76,7 +76,7 @@
     .endm
 
     .macro orient direction
-        mov r12, r0
+        add.w r12, r0, #8
         .macro rowpair a,b,c,d,e
             ldmia.w r12, {r2-r11}
             rotate_pair \a,r2,r3,\direction
@@ -86,14 +86,11 @@
             rotate_pair \e,r10,r11,\direction
             stmia.w r12!, {r2-r11}
         .endm
-        rowpair 0,1,2,3,4
-        rowpair 5,6,7,8,9
-        rowpair 10,11,12,13,14
-        // Lane 16 has orientation zero. The remaining eight lanes
-        // stay rotated across calls (see CAPACITY_ROTATIONS).
-        ldrd r2, r3, [r12]
-        rotate_pair 15,r2,r3,\direction
-        strd r2, r3, [r12]
+        // Lanes 0 and 16 have orientation zero. Keep the eight
+        // capacity lanes rotated between calls (CAPACITY_ROTATIONS).
+        rowpair 1,2,3,4,5
+        rowpair 6,7,8,9,10
+        rowpair 11,12,13,14,15
         .purgem rowpair
     .endm
 

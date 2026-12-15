@@ -387,6 +387,74 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
+#### Twenty Cortex-M3 trials after b75ccf9
+
+Trial 20 is selected. The table uses QEMU 11.1.4 AN385 with SysTick
+off and the same first-accept fixture for every trial. Counts are
+estimated guest instructions per complete signing schedule. The parent
+column identifies the starting build. Both degrees have the same stack
+fill watermark and loaded code size in bytes. Code includes read-only
+data and excludes the key. All 40 trial signatures matched the baseline
+bytes and passed independent Python verification with wrong-message
+controls.
+
+| Trial | Parent | Change | 512 | 1024 | Stack touched | Code |
+|---:|---:|---|---:|---:|---:|---:|
+| 0 |  | b75ccf9 | 369,248,160 | 1,118,871,520 | 1,812 | 70,533 |
+| 1 | 0 | cache through width 4 | 369,371,895 | 1,119,201,490 | 1,796 | 70,277 |
+| 2 | 0 | disable ratio caching | 369,990,145 | 1,120,850,145 | 1,780 | 68,741 |
+| 3 | 0 | outer checkpoint at width 32 | 373,003,425 | 1,143,254,920 | 1,692 | 71,045 |
+| 4 | 0 | inline sample | 369,254,125 | 1,118,887,660 | 1,620 | 55,941 |
+| 5 | 0 | outline sample | 369,292,680 | 1,118,990,270 | 1,812 | 69,253 |
+| 6 | 0 | inline finish | 369,249,690 | 1,118,875,610 | 1,812 | 70,533 |
+| 7 | 4 | orient lanes 1-15 | 369,150,025 | 1,118,610,080 | 1,620 | 55,941 |
+| 8 | 7 | flag dispatch | 369,089,295 | 1,118,448,170 | 1,620 | 55,685 |
+| 9 | 8 | 12 rounds per loop | 368,881,095 | 1,117,893,000 | 1,620 | 64,645 |
+| 10 | 8 | 24 rounds per loop | 368,776,995 | 1,117,615,420 | 1,620 | 78,213 |
+| 11 | 8 | 2 rounds per loop | 369,401,595 | 1,119,280,920 | 1,620 | 53,637 |
+| 12 | 8 | paired limb load | 368,302,865 | 1,114,253,865 | 1,620 | 55,685 |
+| 13 | 12 | 16-term dot product | 368,259,570 | 1,113,876,395 | 1,620 | 55,941 |
+| 14 | 12 | 32-term dot product | 368,320,720 | 1,113,908,650 | 1,620 | 56,197 |
+| 15 | 12 | table dispatch for 8 updates | 368,282,165 | 1,114,198,620 | 1,620 | 55,685 |
+| 16 | 12 | table dispatch for 16 updates | 368,134,995 | 1,113,412,955 | 1,620 | 56,709 |
+| 17 | 16 | combine with 16-term dot product | 368,091,700 | 1,113,035,480 | 1,620 | 56,709 |
+| 18 | 17 | 508-sample blocks | 368,010,365 | 1,112,547,900 | 1,620 | 56,709 |
+| 19 | 17 | rolling reconstruction | 364,373,140 | 1,093,182,395 | 1,620 | 56,709 |
+| 20 | 19 | rolling with 508-sample blocks | 364,274,970 | 1,092,608,680 | 1,620 | 56,709 |
+
+Inlining `sample_into_work` let the compiler specialize the sampling
+path. This accounted for the stack reduction and most of the code
+savings. The selected permutation still executes 24 rounds in groups
+of four. Orienting lanes 1 through 15 skips two unchanged rate lanes.
+The squeeze routine uses the byte count flags to dispatch its short
+transfers. Fully unrolling Keccak saved less than 0.08% of 1024 work
+over trial 8 and added 22,528 bytes.
+
+On the M3 at 1024, the permutation and squeeze together saved 439,492
+instruction slots. Stream updates saved 5,035,216 by pairing the old
+limb loads and using a 16-element loop with public-length dispatch.
+The reconstruction span fell from 49,937,072 to 29,510,272 slots
+including the new helper. Four adjacent outputs share a rotating
+window of signed bytes. Each 508-term block has magnitude at most
+508 × 32768 × 128 = 2,130,706,432, below the signed 32-bit limit.
+The scalar convolution retains its 256-term blocks for unsigned inputs.
+Direct M3 and M4 tests cover every group count from 0 to 127, extremes,
+unaligned basis bytes, register preservation and output guards.
+
+| Degree | Work saved | Static with guard | RAM without IRQ | RAM with SysTick | Modeled RAM |
+|---|---:|---:|---:|---:|---:|
+| 512 | 1.35% | 7,008 | 8,632 | 8,664 | 12,223 |
+| 1024 | 2.35% | 13,760 | 15,384 | 15,416 | 18,981 |
+
+The stack pointer reached 1,624 bytes without interrupts, four beyond
+the fill watermark. With SysTick the peak fell from 1,848 to 1,656.
+The model retains all previous reserves. The read-only keys are 8,192
+and 16,384 bytes. Both degrees keep 64 proposals per scalar and run
+their full three or four signing attempts. The QEMU matrix exercises
+first and second acceptance with two fill patterns and interrupts off
+and on. Guest instruction counts do not establish physical card timing,
+whole-device RAM consumption or side-channel resistance.
+
 #### Twenty Cortex-M3 trials after 8377a35
 
 Trial 0 is the previous build. Each parent identifies the starting
