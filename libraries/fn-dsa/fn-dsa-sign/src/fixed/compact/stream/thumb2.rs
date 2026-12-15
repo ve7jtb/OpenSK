@@ -43,7 +43,26 @@ unsafe extern "C" fn update_span(
 ) -> u32 {
     core::arch::naked_asm!(
         "push.w {{r4-r11,lr}}",
-        "2:",
+        // Enter the unrolled loop at the public remainder. The
+        // common end test then runs once per complete block.
+        "ldr r4, [sp, #36]",
+        "sub r4, r4, r0",
+        "and r4, r4, #56",
+        "cmp r4, #8",
+        "beq 4f",
+        "cmp r4, #16",
+        "beq 5f",
+        "cmp r4, #24",
+        "beq 6f",
+        "cmp r4, #32",
+        "beq 7f",
+        "cmp r4, #40",
+        "beq 8f",
+        "cmp r4, #48",
+        "beq 9f",
+        "cmp r4, #56",
+        "beq 10f",
+        ".macro update_one",
         "ldmia.w r3, {{r4-r9}}",
         "ldrh r10, [r1], #2",
         "ldrsh r11, [r2], #2",
@@ -75,6 +94,24 @@ unsafe extern "C" fn update_span(
         "cmp r7, r6, asr #31",
         "bne 3f",
         "stmia r0!, {{r5,r6}}",
+        ".endm",
+        "2:",
+        "update_one",
+        "10:",
+        "update_one",
+        "9:",
+        "update_one",
+        "8:",
+        "update_one",
+        "7:",
+        "update_one",
+        "6:",
+        "update_one",
+        "5:",
+        "update_one",
+        "4:",
+        "update_one",
+        ".purgem update_one",
         "ldr r4, [sp, #36]",
         "cmp r0, r4",
         "bne 2b",
@@ -82,6 +119,62 @@ unsafe extern "C" fn update_span(
         "pop.w {{r4-r11,pc}}",
         "3:",
         "movs r0, #0",
+        "pop.w {{r4-r11,pc}}",
+    )
+}
+
+// Restore the low-word bias once after the entire reversed dot product.
+pub(super) fn dot(x: &[i8], y: &[i64]) -> i128 {
+    assert_eq!(x.len(), y.len());
+    let mut sums = [0i64; 2];
+    // SAFETY: equal input counts. The byte cursor starts one past the
+    // last element and decrements before each load. The aligned word
+    // cursor advances by one i64 per byte. Both sums fit in i64.
+    unsafe { accumulate(x.as_ptr_range().end, y.as_ptr(), x.len(), &mut sums) };
+    i128::from(sums[0]) + (i128::from(sums[1]) << 32)
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn accumulate(end: *const i8, words: *const i64, len: usize, out: *mut [i64; 2]) {
+    core::arch::naked_asm!(
+        "push.w {{r4-r11,lr}}",
+        "movs r4, #0",
+        "movs r5, #0",
+        "movs r6, #0",
+        "movs r7, #0",
+        "mov.w r8, #0",
+        ".macro term lo,hi",
+        "ldrsb lr, [r0, #-1]!",
+        "eor \\lo, \\lo, #0x80000000",
+        "smlal r4, r5, lr, \\lo",
+        "smlal r6, r7, lr, \\hi",
+        "add r8, r8, lr",
+        ".endm",
+        "cmp r2, #0",
+        "beq 3f",
+        "tst r2, #7",
+        "beq 2f",
+        "4:",
+        "ldmia.w r1!, {{r9,r10}}",
+        "term r9,r10",
+        "subs r2, #1",
+        "beq 3f",
+        "tst r2, #7",
+        "bne 4b",
+        "2:",
+        ".rept 4",
+        "ldmia.w r1!, {{r9-r12}}",
+        "term r9,r10",
+        "term r11,r12",
+        ".endr",
+        "subs r2, #8",
+        "bne 2b",
+        ".purgem term",
+        "3:",
+        // Add the signed sum of bytes shifted left by 31.
+        "adds r4, r4, r8, lsl #31",
+        "adc r5, r5, r8, asr #1",
+        "stmia r3!, {{r4-r7}}",
         "pop.w {{r4-r11,pc}}",
     )
 }

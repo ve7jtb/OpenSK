@@ -114,9 +114,14 @@ impl PRNG for Stream {
                     i = 0;
                 }
                 let available = &sh.state.0[i..SHAKE256::RATE / 8];
-                let count = lanes.len().min(available.len());
+                if lanes.len() <= available.len() {
+                    rounds::emit(lanes, &available[..lanes.len()]);
+                    sh.ptr = (i + lanes.len()) * 8;
+                    return;
+                }
+                let count = available.len();
                 let (block, rest) = lanes.split_at_mut(count);
-                rounds::emit(block, &available[..count]);
+                rounds::emit(block, available);
                 lanes = rest;
                 i += count;
             }

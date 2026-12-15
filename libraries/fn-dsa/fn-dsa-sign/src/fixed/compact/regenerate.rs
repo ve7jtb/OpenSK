@@ -10,6 +10,12 @@ pub fn words(n: usize) -> Result<usize, Error> {
     Ok(2 * n + n / 2)
 }
 
+// Cache only the two smallest non-leaf levels. Each width w uses
+// w/4 entries, and the larger widths recompute their ratios on return.
+const CACHE_WIDTH: usize = 8;
+pub(super) const RATIO_COUNT: usize = CACHE_WIDTH / 2 - 1;
+const _: () = assert!(RATIO_COUNT <= u32::BITS as usize);
+
 // Nearest-even positive quotient. All denominators here fit in 64 bits.
 fn quotient(num: u128, den: u128) -> Result<u64, Error> {
     if den == 0 {
@@ -69,7 +75,7 @@ impl Node<'_, true> {
         let count = span.len() / 4;
 
         let slot = &mut ratios[count - 1..2 * count - 1];
-        // The five widths occupy disjoint bit ranges starting at
+        // Cached widths occupy disjoint bit ranges starting at
         // count - 1. Clear only this width on each fresh descent.
         if descending {
             *signs &= !(((1u32 << count) - 1) << (count - 1));
@@ -99,10 +105,10 @@ impl Node<'_, true> {
         let mut inner = zeroize::Zeroizing::new([0i64; INNER / 2]);
         // One live right descent per width. Cache its exact Q64 ratios
         // until that child's samples replace the target. Left descents
-        // can reuse the same slots. Widths 4..64 need 1+2+4+8+16 ratios.
+        // can reuse the same slots. Widths 4 and 8 need three ratios.
         // Each magnitude is below 2^64. Preserve the sign-extension
         // bit separately and regenerate the root products on return.
-        let mut ratios = zeroize::Zeroizing::new([0u64; OUTER / 2 - 1]);
+        let mut ratios = zeroize::Zeroizing::new([0u64; RATIO_COUNT]);
         let mut signs = zeroize::Zeroizing::new(0u32);
         let mut descending = true;
         let mut start = 0;
@@ -134,7 +140,7 @@ impl Node<'_, true> {
                 }
                 // On first arrival add the contribution of t1 and visit
                 // the right half. On return subtract z1 and go left.
-                if width <= OUTER {
+                if width <= CACHE_WIDTH {
                     node.adjust_cached(span, &mut ratios[..], &mut signs, descending)?;
                 } else {
                     adjust(span, node, !descending)?;

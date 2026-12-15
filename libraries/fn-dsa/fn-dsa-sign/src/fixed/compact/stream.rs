@@ -59,6 +59,21 @@ fn coefficient<const FAST: bool>(
     // Split at the public wrap point. Bias each low word by -2^31
     // so both partial products are signed 32x32. Restore the bias once
     // per span. Each accumulator is bounded by 1024 * 128 * 2^31.
+    #[cfg(all(
+        target_arch = "arm",
+        target_os = "none",
+        target_endian = "little",
+        target_feature = "thumb2",
+        target_feature = "mclass"
+    ))]
+    use thumb2::dot;
+    #[cfg(not(all(
+        target_arch = "arm",
+        target_os = "none",
+        target_endian = "little",
+        target_feature = "thumb2",
+        target_feature = "mclass"
+    )))]
     #[inline(never)]
     fn dot(x: &[i8], y: &[i64]) -> i128 {
         let mut lo = 0i64;

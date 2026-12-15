@@ -163,6 +163,27 @@ def check_fixed_kernels(m, functions):
         assert all(m.reg_read(reg) == 0x87650000 + i for i, reg in enumerate(saved))
         return m.reg_read(args[0]), m.reg_read(args[1])
 
+    # Compare the two partial accumulators and the combined dot product
+    # with exact integers. Include all short tails and both full degrees.
+    dots = random.Random(0xD07)
+    for n in [*range(34), 63, 64, 255, 256, 511, 512, 1023, 1024]:
+        for extreme in (False, True):
+            xs = [-128 if extreme else dots.randrange(-128, 128) for _ in range(n)]
+            ys = [-(1 << 63) + 0xffffffff if extreme else
+                  dots.randrange(-(1 << 63), 1 << 63) for _ in range(n)]
+            xp, yp, dst = RAM + 1, RAM + 2048, RAM + 11264
+            if n:
+                m.mem_write(xp, struct.pack(f"<{n}b", *xs))
+                m.mem_write(yp, struct.pack(f"<{n}q", *ys))
+            guard = b"\xa5" * 8
+            m.mem_write(dst - 8, guard * 4)
+            invoke("10accumulate", xp + n, yp, n, dst)
+            lo = sum(a * (b & 0xffffffff) for a, b in zip(reversed(xs), ys))
+            hi = sum(a * (b >> 32) for a, b in zip(reversed(xs), ys))
+            assert m.mem_read(dst - 8, 32) == guard + struct.pack("<qq", lo, hi) + guard
+            assert lo + (hi << 32) == sum(a*b for a, b in zip(reversed(xs), ys))
+    print("Thumb-2 reversed dot products passed 84 exact comparisons")
+
     # Sample 96x64 products at carry boundaries,
     # halfway products of both parities, and deterministic random pairs.
     def check_product(a, b):
@@ -238,6 +259,12 @@ def check_fixed_kernels(m, functions):
         a, b = (rng.randrange(1-(1 << bits), 1 << bits) for _ in range(2))
         update(a, b, [(rng.randrange(-(1 << 63), 1 << 63), rng.getrandbits(16),
                         rng.randrange(-32768, 32768)) for _ in range(16)])
+    # Every entry point in the unrolled span, including a final
+    # overflow after successful stores, on both sides of a block boundary.
+    for n in range(1, 26):
+        rows = [(i - 12, 1, -2) for i in range(n)]
+        update(1 << 23, 0, rows)
+        update(1 << 24, 0, rows[:-1] + [((1 << 63)-1, 1, 0)])
     print("Thumb-2 Gaussian scan, Horner thresholds and span arithmetic passed")
 
 

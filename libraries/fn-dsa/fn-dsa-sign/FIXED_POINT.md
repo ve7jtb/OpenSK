@@ -335,10 +335,10 @@ incrementally.
 | Provisional stack plus checkpoint allowance | 4,496 | 4,496 |
 | Additional allowance for scalar and threshold frames | 84 | 84 |
 | Additional observed stack growth with interleaved SHAKE | 152 | 152 |
-| Cached ratios including frame growth | 264 | 264 |
+| Cached ratios including frame growth | 40 | 40 |
 | Gaussian arithmetic frame growth (larger of M3 and M4) | 16 | 16 |
-| **Modeled signing RAM** | **12,447** | **19,205** |
-| Headroom below 20,000 | 7,553 | 795 |
+| **Modeled signing RAM** | **12,223** | **18,981** |
+| Headroom below 20,000 | 7,777 | 1,019 |
 
 The budget keeps the previous 4 KiB reserve and allowances for the
 sampler and nested frames. Interleaved SHAKE previously added
@@ -387,6 +387,75 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
+#### Twenty Cortex-M3 trials after 8377a35
+
+Trial 0 is the previous build. Each parent identifies the starting
+build for a trial. Counts are estimated guest instructions on QEMU
+11.1.4 AN385 with the primary fixture and SysTick off. The stack
+column shows the fill watermark in bytes for both degrees. All 40
+signatures reproduced the previous bytes and passed the independent
+Python verifier and wrong-message controls.
+
+| Trial | Parent | Change | 512 | 1024 | Stack touched |
+|---:|---:|---|---:|---:|---:|
+| 0 | | 8377a35 | 373,497,590 | 1,144,095,885 | 2,036 |
+| 1 | 0 | Cache ratios through width 32 | 373,793,705 | 1,144,886,030 | 1,908 |
+| 2 | 0 | Cache ratios through width 16 | 374,333,320 | 1,146,325,260 | 1,844 |
+| 3 | 0 | 32 and 8 checkpoints | 378,105,035 | 1,170,752,230 | 1,788 |
+| 4 | 0 | 32 and 4 checkpoints | 378,982,835 | 1,173,093,060 | 1,772 |
+| 5 | 0 | 16 and 4 checkpoints | 387,129,680 | 1,221,057,480 | 1,636 |
+| 6 | 2 | Two updates per span loop | 373,171,320 | 1,140,080,890 | 1,844 |
+| 7 | 2 | Four updates per span loop | 372,590,315 | 1,136,958,700 | 1,844 |
+| 8 | 2 | Eight updates per span loop | 372,309,015 | 1,135,422,155 | 1,844 |
+| 9 | 8 | Eight terms per dot loop | 372,997,860 | 1,139,094,410 | 1,844 |
+| 10 | 8 | Sixteen terms per dot loop | 372,785,040 | 1,137,872,535 | 1,844 |
+| 11 | 8 | Six Keccak rounds per loop | 372,204,915 | 1,135,144,570 | 1,844 |
+| 12 | 8 | Eight Keccak rounds per loop | 372,152,865 | 1,135,005,780 | 1,844 |
+| 13 | 8 | Fuse SHAKE length and empty check | 372,236,730 | 1,135,229,400 | 1,844 |
+| 14 | 13 | Convert SHAKE lanes in groups of four | 372,066,145 | 1,134,774,480 | 1,844 |
+| 15 | 13 | Single rate SHAKE fast path | 371,716,290 | 1,133,841,575 | 1,844 |
+| 16 | 15 | Single term Thumb dot | 370,211,610 | 1,126,158,795 | 1,844 |
+| 17 | 15 | Paired Thumb dot | 369,043,465 | 1,119,898,035 | 1,844 |
+| 18 | 15 | Four term Thumb dot | 368,663,280 | 1,117,835,665 | 1,844 |
+| 19 | 18 | Cache ratios through width 8 | 369,631,505 | 1,120,418,025 | 1,812 |
+| 20 | 19 | Eight-term dot and four-lane SHAKE with short cache | 369,248,160 | 1,118,871,520 | 1,812 |
+
+Trial 20 combines the smaller cache in trial 19 with eight terms per
+dot loop and four-lane SHAKE extraction from trial 14. It saves 32 bytes
+of stack fill against the fastest 1024 trial (18) at a cost of 0.09%
+more instructions. Trial 5 touched fewer stack bytes but raised 1024
+work by 6.7% over baseline. The selected configuration keeps the outer
+and inner checkpoints at widths 64 and 8. It retains one ratio at width
+4 and two at width 8. Wider nodes recompute their factors on return.
+The 28-byte cache plus 12 bytes of allowance costs 40 bytes in the RAM
+model. The fixed budget test now derives this cost from the cache count.
+
+The Keccak permutation still runs 24 rounds in groups of four. The
+larger permutation loops in trials 11 and 12 delivered little benefit
+for the extra code. The selected SHAKE path handles requests within
+one rate block directly and converts up to four lanes per transfer.
+On M3 at 1024, next_bytes and squeeze together fell from 51,697,268
+to 49,546,120 instruction slots. The permutation stayed at 472,031,592.
+The largest gains came from the reversed dot product and eight updates
+per streamed target loop. Entry into the unrolled span depends only on
+public length. Each store retains the previous rounding and overflow
+checks. The direct arithmetic tests cover all eight remainders, partial
+writes before overflow and 84 exact reversed products per core.
+
+| Degree | Estimated work saved | Static with guard | RAM without IRQ | RAM with SysTick | Modeled RAM |
+|---|---:|---:|---:|---:|---:|
+| 512 | 1.14% | 7,008 | 8,824 | 8,856 | 12,223 |
+| 1024 | 2.20% | 13,760 | 15,576 | 15,608 | 18,981 |
+
+The stack pointer reached 1,816 bytes in the divider and 1,804 in
+Keccak on the M3. Both QEMU and Unicorn confirmed the overall depth.
+The fill missed four reserved bytes without interrupts. With SysTick
+the peak fell from 2,072 to 1,848 bytes. The image grew by 1,280 bytes
+to 70,533 excluding the read-only 8,192 or 16,384 byte key. The scalar
+schedule still uses 64 proposals and signing completes three attempts
+at 512 or four at 1024. The emulator does not measure physical card
+latency, platform RAM use or resistance to side channels.
+
 #### Ten stack and division trials after 5c47f9a
 
 Each row builds on the previous trial. Counts are QEMU AN385 timer
@@ -418,11 +487,11 @@ excluding the 8 KiB or 16 KiB expanded key. The sampler still completes
 64 proposals per scalar and three or four signing attempts.
 
 The shared traversal previously stored 31 pairs of i128 components
-(992 bytes). Now it stores 31 low u64 words of signed Q64 ratios and
+(992 bytes). Trial 9 stored 31 low u64 words of signed Q64 ratios and
 one u32 sign bitmap (252 bytes). Reconstructing the sign extension and
 repeating the two root products reproduces the exact factors without
 another division. The ratios and the sign word are zeroized on drop.
-The planning model charges 264 bytes including frame overhead, retaining
+The planning model at that revision charged 264 bytes including frame overhead, retaining
 the previous reserves and crediting only the 736-byte measured reduction.
 
 The divider corrects a remainder below four times the denominator using
