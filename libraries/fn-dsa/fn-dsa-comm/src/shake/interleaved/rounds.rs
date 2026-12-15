@@ -68,3 +68,10 @@ fn rotation() {
         }
     }
 }
+
+pub(super) fn emit(block: &mut [[u32; 2]], input: &[u64]) {
+    for (dst, &src) in block.iter_mut().zip(input) {
+        let lane = super::join(src);
+        *dst = [(lane as u32).to_le(), ((lane >> 32) as u32).to_le()];
+    }
+}

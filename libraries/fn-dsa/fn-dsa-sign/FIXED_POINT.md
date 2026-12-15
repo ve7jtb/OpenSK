@@ -387,6 +387,55 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
+#### Ten Keccak and Gaussian trials after 0bd3b93
+
+The parent column names the trial used as the starting point. Trial 0
+is the previous build. Each run signed the same primary fixture on QEMU
+11.1.4 AN385 with SysTick off. The two instruction columns are timer
+estimates. Stack is the observed peak in bytes for either degree.
+All 20 trial signatures matched the baseline and passed independent
+verification with wrong-message controls.
+
+| Trial | Parent | Change | 512 | 1024 | Stack | Decision |
+|---:|---:|---|---:|---:|---:|---|
+| 0 | | 0bd3b93 | 385,011,835 | 1,175,340,370 | 2,800 | Baseline |
+| 1 | 0 | Separate mixed SHAKE reads | 384,864,370 | 1,174,947,140 | 2,784 | Keep |
+| 2 | 1 | Group whole lanes by rate | 383,985,390 | 1,172,603,190 | 2,808 | Keep |
+| 3 | 2 | Separate Rust conversion | 384,699,560 | 1,174,507,620 | 2,784 | Drop |
+| 4 | 2 | Move Rust product out of line | 384,627,435 | 1,174,315,320 | 2,816 | Drop |
+| 5 | 2 | Thumb-2 rounded product | 378,394,350 | 1,157,693,750 | 2,792 | Keep |
+| 6 | 5 | Center fractional input | 379,577,070 | 1,160,847,670 | 2,800 | Drop |
+| 7 | 5 | Four Keccak rounds per loop | 377,925,900 | 1,156,444,620 | 2,792 | Keep |
+| 8 | 7 | Thumb-2 lane conversion | 375,482,675 | 1,149,929,500 | 2,776 | Keep |
+| 9 | 8 | Convert lanes in pairs | 374,913,075 | 1,148,410,580 | 2,776 | Keep |
+| 10 | 9 | Fold two Gaussian masks into shifts | 374,519,860 | 1,147,362,005 | 2,776 | Keep |
+
+Trial 3 recovered stack at the cost of work. Trial 8 superseded it.
+Trials 4 and 6 increased both work and stack relative to their parents.
+The selected build lowers estimated work 2.73% at 512 and 2.38% at 1024.
+The fresh matrix build grew from 67,189 to 69,437 bytes excluding the
+read-only 8 KiB and 16 KiB keys. Four rounds per loop still execute all
+24 Keccak rounds. No random bytes, cutoffs or proposals are skipped.
+The schedule remains three attempts at 512 and four at 1024.
+
+At 1024 the M3 profile counted 475,362,600 Keccak slots, 52,021,100
+for SHAKE extraction including the new lane kernel, and 216,465,408
+for Gaussian drawing including multiplication, cutoff scan and Horner
+evaluation. The new product retains both discarded words for exact
+ties-to-even rounding. The direct M3 and M4 tests compare it with Python
+integers on 4,292 inputs per target and test extraction for 0..17 lanes
+with output guards. Emulator instruction counts alone cannot establish
+physical timing or side-channel resistance.
+
+M3 stack fell 24 bytes to 2,776 without interrupts and 2,808 with
+SysTick. Independent block-entry SP sampling agreed. Static costs
+including guards stayed at 7,008 and 13,760 bytes, giving interrupt
+peaks of 9,816 and 16,568 bytes. The bare-metal M4 profile fell from
+2,808 to 2,776 bytes. Keep the previous conservative allowances above
+pending measurements with the card runtime. At 1024 the Keccak and
+fixed_quotient paths now reach the same M3 peak, so further stack
+savings require addressing both paths or a shared caller.
+
 #### Keccak and Gaussian sampling after abb0b3a
 
 QEMU 11.1.4 AN385, primary fixture, SysTick off. Changes accumulate down

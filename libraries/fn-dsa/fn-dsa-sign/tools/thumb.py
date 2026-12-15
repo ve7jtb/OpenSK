@@ -106,6 +106,26 @@ def check_keccak(m, functions):
             if off:
                 permute()
             assert m.mem_read(state, rate) == split(expected[off:off+rate])
+    # Exercise every possible nonempty run of rate lanes plus empty
+    # output. A destination offset of four only promises word alignment.
+    squeeze, = [pc for pc, (_, name) in functions.items() if name.endswith("7squeeze")]
+    output = RAM + 516
+    for n in range(18):
+        data = hashlib.shake_256(bytes([n])).digest(rate)
+        m.mem_write(state, split(data))
+        m.mem_write(output - 8, guard * 19)
+        for i, reg in enumerate(saved):
+            m.reg_write(reg, 0x87650000 + i)
+        for reg, value in [(arm.UC_ARM_REG_SP, TOP), (arm.UC_ARM_REG_LR, STOP | 1),
+                           (arm.UC_ARM_REG_R0, output), (arm.UC_ARM_REG_R1, state),
+                           (arm.UC_ARM_REG_R2, output + 8*n)]:
+            m.reg_write(reg, value)
+        m.emu_start(squeeze | 1, STOP, count=2000)
+        assert m.reg_read(arm.UC_ARM_REG_PC) == STOP
+        assert m.reg_read(arm.UC_ARM_REG_SP) == TOP
+        assert all(m.reg_read(reg) == 0x87650000 + i for i, reg in enumerate(saved))
+        assert m.mem_read(state, rate) == split(data)
+        assert m.mem_read(output - 8, 152) == guard + data[:8*n] + guard * (18-n)
     print("Thumb-2 Keccak-f[1600], SHAKE256, register preservation and scratch checks passed")
 
 
@@ -136,6 +156,25 @@ def check_fixed_kernels(m, functions):
         assert m.reg_read(arm.UC_ARM_REG_SP) == sp
         assert all(m.reg_read(reg) == 0x87650000 + i for i, reg in enumerate(saved))
         return m.reg_read(args[0]), m.reg_read(args[1])
+
+    # Sample 96x64 products at carry boundaries,
+    # halfway products of both parities, and deterministic random pairs.
+    def check_product(a, b):
+        q, rem = divmod(a * b, 1 << 64)
+        q += rem > 1 << 63 or (rem == 1 << 63 and q & 1)
+        guard = b"\xa5" * 4
+        m.mem_write(RAM, guard * 5)
+        invoke("7rounded", RAM + 4, a, a >> 32, a >> 64, b, b >> 32)
+        assert m.mem_read(RAM, 20) == guard + q.to_bytes(12, "little") + guard
+
+    for high in (0, 1, 361, 0xffffffff):
+        for low in (0, 1, 3, 0xffffffff, 1 << 32, mask - 1, mask):
+            for factor in (0, 1, 0xffffffff, (1 << 63) - 1, 1 << 63, (1 << 63) + 1, mask):
+                check_product((high << 64) | low, factor)
+    products = random.Random(0x96_64)
+    for _ in range(4096):
+        check_product(products.getrandbits(96), products.getrandbits(64))
+    print("Thumb-2 rounded product passed 4292 exact comparisons")
 
     src = Path(__file__).resolve().parents[1] / "src"
     table = (src / "sampler.rs").read_text().split("const GAUSS0:")[1].split("= [")[1].split("];")[0]
@@ -261,9 +300,10 @@ def run(image, cpu, n, fixture):
             writer.writerows(sorted(rows, reverse=True))
         # Count each linked symbol once, including the cutoff scan when
         # the compiler outlines it. SHAKE refill is profiled separately.
+        kernels = ("4draw", "8evaluate", "8proposal", "4scan", "6horner", "7rounded")
         gaussian = sum(slots for slots, _, _, name, _ in rows
                        if "8gaussian9scheduled" in name
-                       and any(part in name for part in ("4draw", "8evaluate", "8proposal", "4scan", "6horner")))
+                       and any(part in name for part in kernels))
     print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval/proposal", gaussian)
     print(image.name, n, f"{elapsed:.3f}s", "stack touched", stack, "buffers+stack", 12*n+size+stack)
     result = fixture[16*n+104:] + m.mem_read(RAM+12*n, size)

@@ -90,27 +90,36 @@ impl PRNG for Stream {
         self.next_bytes(&mut b);
         u64::from_le_bytes(b)
     }
-    fn next_bytes(&mut self, mut out: &mut [u8]) {
+    fn next_bytes(&mut self, out: &mut [u8]) {
         let sh = &mut self.0;
         // Scheduled nonce and proposal reads are whole lanes. Use
         // the sponge cursor directly, leaving the state interleaved.
         if (sh.ptr | out.len()) & 7 == 0 && out.as_ptr().cast::<u32>().is_aligned() {
             // SAFETY: the slice is word-aligned with a whole number of
             // lane pairs. All bit patterns are valid, including on entry.
-            let (_, lanes, _) = unsafe { out.align_to_mut::<[u32; 2]>() };
+            let (_, mut lanes, _) = unsafe { out.align_to_mut::<[u32; 2]>() };
             let mut i = sh.ptr >> 3;
-            for dst in lanes {
+            while !lanes.is_empty() {
                 if i == SHAKE256::RATE / 8 {
                     permute(&mut sh.state.0);
                     i = 0;
                 }
-                let lane = join(sh.state.0[i]);
-                *dst = [(lane as u32).to_le(), ((lane >> 32) as u32).to_le()];
-                i += 1;
+                let count = lanes.len().min(SHAKE256::RATE / 8 - i);
+                let (block, rest) = lanes.split_at_mut(count);
+                rounds::emit(block, &sh.state.0[i..i + count]);
+                lanes = rest;
+                i += count;
             }
             sh.ptr = i * 8;
             return;
         }
+        Self::mixed(sh, out);
+    }
+}
+
+impl Stream {
+    #[inline(never)]
+    fn mixed(sh: &mut SHAKE256, mut out: &mut [u8]) {
         // Mixed reads can straddle both lane and rate boundaries.
         // Preserve unconsumed bytes by advancing only the cursor.
         while !out.is_empty() {

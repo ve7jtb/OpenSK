@@ -14,9 +14,25 @@ const PROPOSALS: usize = 64;
 const WIDE: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 const BATCH: usize = if WIDE { 8 } else { 4 };
 
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    target_endian = "little",
+    target_feature = "thumb2",
+    target_feature = "mclass"
+))]
+use thumb2::product;
+
 // Round a*b / 2^64 to nearest, ties to even. The widest left
 // operand is a squared distance of at most 19^2 in Q64, so a single
 // u32 holds its integer part. Include it before testing parity.
+#[cfg(not(all(
+    target_arch = "arm",
+    target_os = "none",
+    target_endian = "little",
+    target_feature = "thumb2",
+    target_feature = "mclass"
+)))]
 fn product(a: u128, b: u64) -> u128 {
     debug_assert!(a >> 96 == 0);
     let p = u128::from(a as u64) * u128::from(b);

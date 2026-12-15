@@ -75,8 +75,8 @@ unsafe extern "C" fn scan(low: u64, top: u32, cuts: *const [u32; 43]) -> i32 {
         ".endr",
         ".purgem narrow",
         "subs r2, #1",
-        "sbc r2, r2, r2",
-        "and r7, r4, r2",
+        // top is 15 bits, so top - 1 is negative only for zero.
+        "and r7, r4, r2, asr #31",
         "add r7, r7, r12",
         "rsbs r0, r7, #0",
         "pop.w {{r4-r11,pc}}",
@@ -148,9 +148,9 @@ unsafe extern "C" fn horner(
         // p + saturating_sub(p,1), including p=0 and p=2^63.
         "subs r0, r5, #1",
         "sbcs r1, r6, #0",
-        "sbc r2, r12, r12",
-        "bic r0, r0, r2",
-        "bic r1, r1, r2",
+        // p <= 2^63, so the sign of p - 1 identifies p == 0.
+        "bic r0, r0, r1, asr #31",
+        "bic r1, r1, r1, asr #31",
         "adds r0, r0, r5",
         "adcs r1, r1, r6",
         // Register shifts of 32..255 yield zero. Negative differences
@@ -165,5 +165,48 @@ unsafe extern "C" fn horner(
         "orr r0, r0, r5",
         "lsr r1, r1, r3",
         "pop {{r3-r11,pc}}",
+    )
+}
+
+pub(super) fn product(a: u128, b: u64) -> u128 {
+    debug_assert!(a >> 96 == 0);
+    let mut dst = [0u32; 3];
+    // SAFETY: rounded writes three aligned words to a live local array.
+    unsafe { rounded(&mut dst, a as u32, (a >> 32) as u32, (a >> 64) as u32, b) };
+    u128::from(dst[0]) | (u128::from(dst[1]) << 32) | (u128::from(dst[2]) << 64)
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn rounded(out: *mut [u32; 3], a: u32, b: u32, c: u32, factor: u64) {
+    core::arch::naked_asm!(
+        "push.w {{r4-r9,lr}}",
+        "ldrd r4, r5, [sp, #28]",
+        "mov.w r12, #0",
+        // Keep both low words for rounding. Sum the two cross carries
+        // before accumulating the upper product into r9:r8.
+        "umull r6, r7, r1, r4",
+        "movs r8, #0",
+        "umlal r7, r8, r1, r5",
+        "movs r9, #0",
+        "umlal r7, r9, r2, r4",
+        "adds r8, r8, r9",
+        "adc r9, r12, r12",
+        "umlal r8, r9, r2, r5",
+        // Add the integer limb times the factor at bit 64.
+        "umull r1, r2, r3, r4",
+        "adds r8, r8, r1",
+        "adcs r9, r9, r2",
+        "adc lr, r12, r12",
+        "umlal r9, lr, r3, r5",
+        // Increment iff the discarded pair exceeds half or ties at odd.
+        "and r1, r8, #1",
+        "orrs r6, r1",
+        "cmp r6, #1",
+        "sbcs r7, r7, #0x80000000",
+        "adcs r8, r8, #0",
+        "adcs r9, r9, #0",
+        "adc lr, lr, #0",
+        "stmia.w r0, {{r8,r9,lr}}",
+        "pop.w {{r4-r9,pc}}",
     )
 }

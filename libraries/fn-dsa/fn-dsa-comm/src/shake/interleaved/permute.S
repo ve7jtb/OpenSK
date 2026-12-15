@@ -282,8 +282,10 @@
 
     orient -1
 2:
-    round 0
-    round 1
+    .rept 2
+        round 0
+        round 1
+    .endr
     ldr r2, [sp, #40]
     cmp r1, r2
     bne 2b
