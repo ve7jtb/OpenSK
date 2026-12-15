@@ -48,14 +48,21 @@ fn coefficient<const FAST: bool>(
     l: &[i64],
     i: usize,
 ) -> Result<i128, Error> {
-    // Split at the public wrap point. Within each half both slices
-    // are contiguous and the sign is constant.
-    let dot = |x: &[i8], y: &[i64]| {
-        x.iter()
-            .zip(y.iter().rev())
-            .map(|(&a, &b)| i128::from(a) * i128::from(b))
-            .sum::<i128>()
-    };
+    // Split at the public wrap point. Bias each low word by -2^31
+    // so both partial products are signed 32x32. Restore the bias once
+    // per span. Each accumulator is bounded by 1024 * 128 * 2^31.
+    #[inline(never)]
+    fn dot(x: &[i8], y: &[i64]) -> i128 {
+        let mut lo = 0i64;
+        let mut hi = 0i64;
+        let mut sum = 0i32;
+        for (&a, &b) in x.iter().zip(y.iter().rev()) {
+            lo += i64::from(a) * i64::from((b as i32) ^ i32::MIN);
+            hi += i64::from(a) * (b >> 32);
+            sum += i32::from(a);
+        }
+        i128::from(lo + (i64::from(sum) << 31)) + (i128::from(hi) << 32)
+    }
     let (f0, f1) = f.split_at(i + 1);
     let (l0, l1) = l.split_at(i + 1);
     let v = dot(f0, l0) - dot(f1, l1) - (i128::from(big_f[i]) << 56);
@@ -66,11 +73,65 @@ fn coefficient<const FAST: bool>(
     }
 }
 
+// Exact decomposition of a Q64-scaled factor into the 24 bits that
+// will be rounded away, a signed middle word and a signed high word.
+// Even at the input type limits |a| < 2^75 and |b| <= 2^71.
+#[derive(Clone, Copy)]
+struct Factor {
+    frac: i32,
+    mid: i32,
+    high: i32,
+}
+
+impl Factor {
+    #[inline(always)]
+    fn new(x: i128) -> Self {
+        debug_assert!(x.unsigned_abs() < (1u128 << 75));
+        let frac = (x & 0xff_ffff) as i32;
+        let x = x >> 24;
+        let mid = x as i32;
+        let high = ((x - i128::from(mid)) >> 32) as i32;
+        Self { frac, mid, high }
+    }
+}
+
+// All three pairs of products fit in i64. Include the old low word
+// before testing parity, then check the high word after the rounding
+// carry. This preserves nearest-even rounding of every partial sum.
+#[inline(always)]
+fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> {
+    let mul = |u: i32, v: i32| i64::from(h) * i64::from(u) + i64::from(z) * i64::from(v);
+    let frac = mul(a.frac, b.frac);
+    let mid = mul(a.mid, b.mid) + (frac >> 24) + i64::from(old as u32);
+    let carry = ((frac as u32 & 0xff_ffff) + 0x7f_ffff + (mid as u32 & 1)) >> 24;
+    let mid = mid + i64::from(carry);
+    let high = mul(a.high, b.high) + (old >> 32) + (mid >> 32);
+    let high = i32::try_from(high).map_err(|_| Error::Overflow)?;
+    Ok((i64::from(high) << 32) | i64::from(mid as u32))
+}
+
+// Split the factors once per contiguous span. Share one update loop
+// across both signs and keep its temporaries out of the caller.
+#[inline(never)]
+fn apply<T: CompactLane>(
+    span: &mut [T],
+    hm: &[u16],
+    z1: &[i16],
+    a: i128,
+    b: i128,
+) -> Result<(), Error> {
+    let (a, b) = (Factor::new(a), Factor::new(b));
+    for ((dst, &h), &z) in span.iter_mut().zip(hm).zip(z1) {
+        *dst = T::from_bits(update(dst.bits(), a, b, h, z)?);
+    }
+    Ok(())
+}
+
 // Visit the negacyclic product by filter coefficient instead of output
 // coefficient. This consumes each regenerated value immediately. Each
 // partial sum is rounded back to Q24.40, unlike the full filter path.
 #[inline(never)]
-pub(super) fn target<T: Lane, const FAST: bool>(
+pub(super) fn target<T: CompactLane, const FAST: bool>(
     f: &[i8],
     big_f: &[i8],
     l: &[i64],
@@ -79,23 +140,19 @@ pub(super) fn target<T: Lane, const FAST: bool>(
     t: &mut [T],
 ) -> Result<(), Error> {
     let n = t.len();
-    t.fill(T::store(0)?);
+    t.fill(T::from_bits(0));
     for i in 0..n {
         if i % 4 == 0 {
             fn_dsa_comm::progress();
         }
         let a = coefficient::<FAST>(f, big_f, l, i)?;
-        let b = i128::from(l[i]) << 8;
+        let b = -(i128::from(l[i]) << 8);
         // For fixed i the output index wraps exactly once. Switch
         // signs on both factors at that public boundary and visit each
         // output once, preserving the per-output accumulation order.
         let (head, tail) = t.split_at_mut(i);
-        for (span, offset, a, b) in [(tail, 0, a, b), (head, n - i, -a, -b)] {
-            for ((dst, &h), &z) in span.iter_mut().zip(&hm[offset..]).zip(&z1[offset..]) {
-                let p = i128::from(h) * a - i128::from(z) * b;
-                *dst = T::store(dst.raw() + p)?;
-            }
-        }
+        apply(tail, &hm[..n - i], &z1[..n - i], a, b)?;
+        apply(head, &hm[n - i..], &z1[n - i..], -a, -b)?;
     }
     Ok(())
 }
@@ -231,5 +288,83 @@ fn split_target_matches_wrapped_indices() {
         for (x, y) in actual.iter().zip(expected) {
             assert_eq!(x.raw(), y.raw());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn coefficient_matches_wide_products() {
+    use alloc::vec;
+    for n in [512usize, 1024] {
+        let mut f = vec![i8::MIN; n];
+        let big_f = vec![i8::MAX; n];
+        let mut l = vec![i64::MIN; n];
+        for extremes in [true, false] {
+            if !extremes {
+                for j in 0..n {
+                    f[j] = j.wrapping_mul(91) as i8;
+                    l[j] = [i64::MIN, i64::MAX, -1, 0, 1 << 31, -(1 << 32), 123][j % 7];
+                }
+            }
+            for i in 0..n {
+                let mut v = -(i128::from(big_f[i]) << 56);
+                for (j, &x) in f.iter().enumerate() {
+                    let p = i128::from(x) * i128::from(l[(i + n - j) % n]);
+                    v += if j <= i { p } else { -p };
+                }
+                let v = v << 8;
+                let expected = v / 12289 + v.signum() * i128::from((v % 12289).abs() > 6144);
+                assert_eq!(coefficient::<true>(&f, &big_f, &l, i), Ok(expected));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_sum_matches_wide_rounding() {
+    fn check(old: i64, a: i128, b: i128, h: u16, z: i16) {
+        let exact = Word(old).raw() + i128::from(h) * a + i128::from(z) * b;
+        assert_eq!(
+            update(old, Factor::new(a), Factor::new(b), h, z),
+            Word::store(exact).map(|x| x.0),
+            "old={old} a={a} b={b} h={h} z={z}"
+        );
+    }
+    // Ties of both signs, low-word carry and overflow after rounding.
+    for old in [
+        i64::MIN,
+        i64::MIN + 1,
+        -1,
+        0,
+        1,
+        0xffff_ffff,
+        i64::MAX - 1,
+        i64::MAX,
+    ] {
+        for n in [-1, 1] {
+            for delta in [-1, 0, 1] {
+                check(old, n * ((1 << 23) + delta), 0, 1, 0);
+                check(old, 0, n * ((1 << 23) + delta), 0, -1);
+            }
+        }
+    }
+    let mut state = 0x8ea3_13f7_45d8_780du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as i64
+    };
+    for i in 0..65536 {
+        let old = next();
+        let a = (i128::from(next()) << 12) + i128::from(next() & 4095);
+        let b = i128::from(next()) << 8;
+        let (h, z) = if i % 8 == 0 {
+            (u16::MAX, i16::MIN)
+        } else {
+            (next() as u16, next() as i16)
+        };
+        check(old, a >> (i % 16), b, h, z);
     }
 }

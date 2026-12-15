@@ -341,14 +341,123 @@ sampler and nested frames. The largest measured watermark increase
 was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
-### Division and reconstruction on 32-bit Arm
+### Keccak and streamed target on 32-bit Arm
+
+Compared with `3558cab`, the complete scheduled signer used 21.6–25.2%
+fewer Thumb instruction slots on the same public fixture per degree.
+Each run uses 64 proposals per scalar and all three or four attempts.
+The read-only expanded keys remain 8,192 and 16,384 bytes. Keep the
+full RAM allowances above, including the earlier 152-byte margin.
+
+| Core / degree | M slots before → after | Reduction | Stack bytes before → after | Workspace + signature + stack |
+|---|---:|---:|---:|---:|
+| M3 / 512 | 670.23 → 525.56 | 21.58% | 2,908 → 2,592 | 9,402 |
+| M3 / 1024 | 2,128.52 → 1,598.57 | 24.90% | 2,964 → 2,648 | 16,216 |
+| M4 / 512 | 666.30 → 521.05 | 21.80% | 2,908 → 2,592 | 9,402 |
+| M4 / 1024 | 2,118.78 → 1,585.70 | 25.16% | 2,964 → 2,648 | 16,216 |
+
+Unicorn 2.1.4 counts translated Thumb instruction slots including
+predicated slots. The stack watermark tracks the deepest changed byte
+in an 0xa5-filled region and can miss untouched space or identical
+writes. The last column counts the 12n workspace, output signature and
+observed stack. The signing RAM model separately allows for inputs,
+sampler state and a larger stack reserve. It leaves 1,075 bytes at
+1024 before platform services, interrupts and USB. Physical latency,
+stack use and side-channel behavior still require device measurements.
+
+| Routine, M slots | 512 before → after | 1024 before → after |
+|---|---:|---:|
+| Interleaved permutation, either core | 313.99 → 228.21 | 837.26 → 608.53 |
+| Streamed target, M3 | 99.22 → 45.24 | 528.29 → 240.19 |
+| Streamed target, M4 | 99.80 → 45.24 | 531.42 → 240.19 |
+
+The permutation includes its wrapper. The target includes the dot
+product and both span updates. Shared division by q and SHAKE refill
+conversion are in the full totals. The benchmark ELF text sizes from
+`llvm-size` fell from 72,247 to 62,659 bytes on M3 and from 71,087 to
+62,043 on M4.
+
+#### Interleaved permutation
+
+Only the experimental split SHAKE stream selects the assembly. The
+compiler must report little-endian bare-metal Arm with both `mclass`
+and `thumb2`. Other builds use portable Rust, including compilers
+that omit these target features. The ordinary SHAKE and floating-point
+signer paths are unchanged.
+
+The Thumb-2 routine reads the 24 round constants directly. It visits
+columns in steps of two to compute the five theta masks, then rotates
+and mixes one row at a time. The ten even/odd words stay in registers
+until all five chi outputs have been written. Alternating the source
+and destination each round leaves the final state in the caller's
+array. The assembly frame is 288 bytes including saved registers.
+It clears its 200-byte temporary state and 40-byte mask area on return.
+The old linked Rust permutation used a 568-byte frame.
+
+#### Streamed target arithmetic
+
+For a signed Q8.56 word L, write `L = 2^32 H + U + 2^31`, where H
+is the signed high word and U is the unsigned low word minus `2^31`.
+Both dot products with signed bytes fit i64 since their magnitudes
+are at most `1024 × 128 × 2^31`. Restore the bias once per span and
+combine in i128 before scaling and dividing by q.
+
+For either sign of each filter factor X, store
+`X = frac + 2^24 mid + 2^56 high`. The low part is unsigned and
+the middle word signed. The two filter magnitudes are bounded by
+`(2^80 + 2^63) × 2^8 / 12289 + 1 < 2^75` and `2^71`.
+This leaves at most 20 magnitude bits in the high word. Each pair
+of products with u16 and i16 inputs fits i64. Include the old low
+word in the parity test, propagate the rounding carry and check the
+final signed high word. Every output sees the original filter order,
+nearest-even rounding and overflow checks. The linked target frame
+fell from 224 bytes on M3 and 240 on M4 to 192 on both. Its new
+32-byte dot and 64-byte span helpers run separately.
+
+#### Verification
+
+The direct coefficient oracle includes extreme signed inputs for both
+degrees. The update oracle compares against the wide implementation at
+ties, carries and overflow boundaries and on 65,536 pseudorandom cases.
+Each of the three host release profiles passed 35 tests and reproduced
+the same 517 rows as `3558cab`. The independent Python verifier checked
+these rows and all four Arm signatures with wrong-message controls.
+
+After collecting the profile, the harness calls the linked Thumb-2
+routine directly on each core. It checks three SHAKE256 output blocks
+against Python hashlib for 12 message lengths from 0 through 1024,
+including rate boundaries. It also checks r4–r11, stack restoration,
+guard bytes, scratch clearing and the round constants.
+
+On the Arm64 Mac, 27 prepared signatures per degree gave the following
+times in microseconds. The host uses the portable permutation and wider
+Gaussian batches. Binary64 stops at the first successful attempt.
+
+| Backend | 512 median / p95 | 1024 median / p95 |
+|---|---:|---:|
+| Scheduled fixed point | 13,322 / 13,498 | 41,978 / 42,472 |
+| Native binary64 | 141 / 154 | 279 / 293 |
+| Emulated binary64 | 1,611 / 1,649 | 3,510 / 3,583 |
+
+Run `sh tools/thumb_bench.sh` from this crate with Rust 1.99.1,
+nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
+and pyelftools==0.33. The optional runner uses Unicorn's Python binding
+internals to install a native block counter, so keep the pinned version.
+It prints a private temporary directory containing the generated test
+fixtures, linked ELFs and one CSV per image and degree. Each CSV has
+exclusive slots, percent of total, address and the ELF symbol. Aliases
+at the same address share one entry. It checks workspace clearing, matches every
+signature against host vectors and runs the independent Python verifier.
+Use only the deterministic test fixtures. No device is flashed.
+
+### Previous division and reconstruction benchmark (3558cab)
 
 The scheduled path still uses three complete attempts at 512 and four
 at 1024, with 64 proposals per scalar. The read-only payloads remain
 8,192 and 16,384 bytes. Retain all previous RAM allowances, including
 the 152 bytes for SHAKE, even though the observed stack has fallen.
 
-The table compares the linked signer at `48993a9` with this revision.
+The table compares the linked signer at `48993a9` with `3558cab`.
 Each cell uses the same prepared public fixture per degree in Unicorn
 2.1.4. The counter sums Thumb instruction slots in translated blocks,
 including predicated slots. Stack is the deepest observed write into
@@ -442,17 +551,6 @@ Binary64 stops on success and serves as a reference.
 | Scheduled after | 13,869 / 14,350 | 44,115 / 48,572 |
 | Native binary64 | 147 / 162 | 289 / 320 |
 | Emulated binary64 | 1,679 / 1,757 | 3,593 / 3,735 |
-
-Run `sh tools/thumb_bench.sh` from this crate with Rust 1.99.1,
-nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
-and pyelftools==0.33. The optional runner uses Unicorn's Python binding
-internals to install a native block counter, so keep the pinned version.
-It prints a private temporary directory containing the generated test
-fixtures, linked ELFs and one CSV per image and degree. Each CSV has
-exclusive slots, percent of total, address and the ELF symbol. Aliases
-at the same address share one entry. It checks workspace clearing, matches every
-signature against host vectors and runs the independent Python verifier.
-Use only the deterministic test fixtures. No device is flashed.
 
 ### Previous linked 32-bit Arm benchmark (48993a9)
 

@@ -8,7 +8,7 @@ use super::{
     Q32,
 };
 
-/// Signed Q24.40 storage. Arithmetic still uses the wide checked operators.
+/// Signed Q24.40 storage.
 #[derive(Default, Clone, Copy)]
 #[repr(transparent)]
 pub struct Word(i64);
@@ -36,25 +36,45 @@ impl Lane for Word {
 /// the caller can safely flatten this storage into i16 coefficients.
 pub type Limbs = [i16; 4];
 
-impl Lane for Limbs {
-    fn raw(self) -> i128 {
-        let [a, b, c, d] = self;
-        Word(
-            i64::from(a as u16)
-                | (i64::from(b as u16) << 16)
-                | (i64::from(c as u16) << 32)
-                | (i64::from(d) << 48),
-        )
-        .raw()
+// The streamed target updates the Q24.40 accumulator in its stored scale.
+trait CompactLane: Lane {
+    fn bits(self) -> i64;
+    fn from_bits(v: i64) -> Self;
+}
+
+impl CompactLane for Word {
+    fn bits(self) -> i64 {
+        self.0
     }
-    fn store(x: i128) -> Result<Self, Error> {
-        let v = Word::store(x)?.0;
-        Ok([
+    fn from_bits(v: i64) -> Self {
+        Self(v)
+    }
+}
+
+impl CompactLane for Limbs {
+    fn bits(self) -> i64 {
+        let [a, b, c, d] = self;
+        i64::from(a as u16)
+            | (i64::from(b as u16) << 16)
+            | (i64::from(c as u16) << 32)
+            | (i64::from(d) << 48)
+    }
+    fn from_bits(v: i64) -> Self {
+        [
             v as i16,
             (v >> 16) as i16,
             (v >> 32) as i16,
             (v >> 48) as i16,
-        ])
+        ]
+    }
+}
+
+impl Lane for Limbs {
+    fn raw(self) -> i128 {
+        Word(self.bits()).raw()
+    }
+    fn store(x: i128) -> Result<Self, Error> {
+        Ok(Self::from_bits(Word::store(x)?.0))
     }
 }
 
@@ -257,7 +277,7 @@ fn first_target<T: Lane>(f: &[i8], hm: &[u16], t: &mut [T], cached: bool) -> Res
 
 // All lengths checked by the public entry points. Leave the final inverse
 // transform in t so each layout can choose where to narrow its coefficients.
-fn sample_into_work<T: Lane>(
+fn sample_into_work<T: CompactLane>(
     s: &mut Sampler,
     f: &[i8],
     expanded: Source,

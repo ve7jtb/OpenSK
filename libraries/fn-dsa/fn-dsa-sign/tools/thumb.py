@@ -12,6 +12,70 @@ RAM = 0x20000000
 TOP = RAM + 20_000
 
 
+def check_keccak(m, functions):
+    """Call the linked Thumb-2 permutation after collecting signing measurements."""
+    import hashlib
+    import struct
+    entry, = [pc for pc, (_, name) in functions.items() if name.endswith("keccak_f1600")]
+
+    def split(data):
+        # Put even and odd bits in separate 32-bit words, independently of Rust.
+        return b"".join(
+            struct.pack("<I", sum(((x >> (2*i + odd)) & 1) << i for i in range(32)))
+            for (x,) in struct.iter_unpack("<Q", data) for odd in range(2)
+        )
+
+    lfsr = 1
+    constants = bytearray()
+    for _ in range(24):
+        rc = 0
+        for j in range(7):
+            rc |= (lfsr & 1) << ((1 << j) - 1)
+            lfsr = ((lfsr << 1) ^ (0x71 if lfsr & 0x80 else 0)) & 255
+        constants.extend(struct.pack("<Q", rc))
+    rc = split(constants)
+    state = RAM + 8
+    table = RAM + 224
+    m.mem_write(table, rc)
+    saved = [getattr(arm, f"UC_ARM_REG_R{i}") for i in range(4, 12)]
+    guard = b"\xa5" * 8
+
+    def permute():
+        m.mem_write(state - 8, guard)
+        m.mem_write(state + 200, guard)
+        m.mem_write(TOP - 296, b"\xa5" * 304)
+        for i, reg in enumerate(saved):
+            m.reg_write(reg, 0x87650000 + i)
+        for reg, value in [(arm.UC_ARM_REG_SP, TOP), (arm.UC_ARM_REG_LR, STOP | 1),
+                           (arm.UC_ARM_REG_R0, state), (arm.UC_ARM_REG_R1, table)]:
+            m.reg_write(reg, value)
+        m.emu_start(entry | 1, STOP, count=20_000)
+        assert m.reg_read(arm.UC_ARM_REG_PC) == STOP
+        assert m.reg_read(arm.UC_ARM_REG_SP) == TOP
+        assert all(m.reg_read(reg) == 0x87650000 + i for i, reg in enumerate(saved))
+        assert m.mem_read(state - 8, 8) == m.mem_read(state + 200, 8) == guard
+        assert m.mem_read(TOP - 296, 8) == m.mem_read(TOP, 8) == guard
+        assert not any(m.mem_read(TOP - 288, 240))
+        assert m.mem_read(table, 192) == rc
+
+    rate = 136
+    for length in [0, 1, 40, 49, 134, 135, 136, 137, 271, 272, 273, 1024]:
+        msg = bytes(i & 255 for i in range(length))
+        padded = bytearray(msg + b"\x1f" + bytes((-length - 1) % rate))
+        padded[-1] ^= 0x80
+        m.mem_write(state, bytes(200))
+        for off in range(0, len(padded), rate):
+            block = split(padded[off:off+rate])
+            m.mem_write(state, bytes(x ^ y for x, y in zip(m.mem_read(state, rate), block)))
+            permute()
+        expected = hashlib.shake_256(msg).digest(rate * 3)
+        for off in range(0, len(expected), rate):
+            if off:
+                permute()
+            assert m.mem_read(state, rate) == split(expected[off:off+rate])
+    print("Thumb-2 SHAKE256, register preservation and scratch checks passed")
+
+
 def run(image, cpu, n, fixture):
     m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB | uc.UC_MODE_MCLASS)
     m.ctl_set_cpu_model(cpu)
@@ -72,7 +136,10 @@ def run(image, cpu, n, fixture):
                        for sym in syms.iter_symbols() if "8gaussian9scheduled" in sym.name and ("4draw" in sym.name or "8evaluate" in sym.name))
     print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval", gaussian)
     print(image.name, n, f"{elapsed:.3f}s", "stack touched", stack, "buffers+stack", 12*n+size+stack)
-    return fixture[16*n+104:] + m.mem_read(RAM+12*n, size)
+    result = fixture[16*n+104:] + m.mem_read(RAM+12*n, size)
+    if n == 512:
+        check_keccak(m, functions)
+    return result
 
 
 if __name__ == "__main__":
