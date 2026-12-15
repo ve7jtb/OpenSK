@@ -336,8 +336,9 @@ incrementally.
 | Additional allowance for scalar and threshold frames | 84 | 84 |
 | Additional observed stack growth with interleaved SHAKE | 152 | 152 |
 | Cached factors including frame growth | 1,000 | 1,000 |
-| **Modeled signing RAM** | **13,167** | **19,925** |
-| Headroom below 20,000 | 6,833 | 75 |
+| Gaussian arithmetic frame growth (larger of M3 and M4) | 16 | 16 |
+| **Modeled signing RAM** | **13,183** | **19,941** |
+| Headroom below 20,000 | 6,817 | 59 |
 
 The budget keeps the previous 4 KiB reserve and allowances for the
 sampler and nested frames. Interleaved SHAKE previously added
@@ -386,6 +387,41 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
+#### Keccak and Gaussian sampling after abb0b3a
+
+QEMU 11.1.4 AN385, primary fixture, SysTick off. Changes accumulate down
+the table. Each pair passed independent verification with wrong-message
+controls and matched the previous Q64 signature bytes.
+
+| Change | 512 instructions | 1024 instructions | 1024 saved per step |
+|---|---:|---:|---:|
+| abb0b3a | 391,458,740 | 1,192,531,635 | |
+| Store the five theta masks together | 388,960,340 | 1,185,869,620 | 6,662,015 |
+| Reuse live masks for the first row | 388,335,740 | 1,184,204,115 | 1,665,505 |
+| Share cutoff loads and initialize counts from borrows | 387,745,915 | 1,182,631,250 | 1,572,865 |
+| Compute the provisional remainder modulo 2^64 | 386,569,340 | 1,179,493,715 | 3,137,535 |
+| Use the 32-bit bound on the squared proposal base | 385,011,835 | 1,175,340,370 | 4,153,345 |
+
+The estimated work fell 1.65% and 1.44% respectively. At 1024 the
+Unicorn M3 profile attributed 476,611,728 slots to Keccak and 232,423,424
+to Gaussian draws, cutoff scans and Horner evaluation. The scan checks
+all 18 cutoffs. The schedule remains 64 proposals per scalar and three
+or four signing attempts. These are public-fixture engineering results.
+Instruction counts cannot establish device latency or side-channel safety.
+
+The 24-bit truncated input to range reduction determines the initial
+quotient. A separate host check compared both ends of all 2^24 input
+intervals with exact division and remainder. The unit test also checks
+every exact quotient transition within the 72-bit domain.
+
+The 67,189-byte image excludes the 8,192 or 16,384 byte read-only key.
+Both stack fills and independent block-entry SP sampling measured 2,800
+bytes without SysTick and 2,832 with it. Including static storage, guard
+and interrupt frame, peak QEMU RAM was 9,840 and 16,592 bytes. M3 stack
+grew 8 bytes and M4 stack grew 16 bytes in the bare-metal profiles.
+The model charges both degrees the larger increase, leaving just 59
+bytes at 1024 before additional platform costs.
+
 #### Five signing optimizations after 790270d
 
 Each row includes all preceding changes. Counts are estimated instructions
@@ -413,8 +449,8 @@ of three or four signing attempts.
 The final image used 67,269 bytes excluding the read-only 8,192 or
 16,384 byte key. The stack watermark was 2,792 bytes without SysTick
 and 2,824 with it. Block-entry SP sampling agreed. Peak RAM including
-interrupts and guard was 9,832 and 16,584 bytes respectively. Keep the
-planning allowances above, including the 19,925 byte model at 1024.
+interrupts and guard was 9,832 and 16,584 bytes respectively. The
+planning model at this revision used 19,925 bytes at 1024.
 Multi-register loads can cost several cycles on hardware. These counts
 alone cannot predict latency on the SLC38IMA800A8.
 
@@ -434,8 +470,8 @@ The stack fell from 2,800 to 2,792 bytes without interrupts and from
 2,832 to 2,824 with interrupts on both degrees. Separate QEMU block-entry
 SP measurements agreed. Static costs stayed at 7,008 and 13,760 bytes.
 The test image grew from 65,519 to 67,301 bytes excluding the key.
-Retain the full planning reserve above. At 1024 the conservative model
-leaves only 75 bytes. The 8 KiB and 16 KiB keys remain in place.
+At this revision the conservative model at 1024
+left only 75 bytes. The 8 KiB and 16 KiB keys remain in place.
 Each scalar still uses 64 proposals, and the signer completes three
 attempts at 512 and four at 1024.
 
@@ -507,7 +543,7 @@ may change the tradeoff.
 Both stack fill patterns and a separate QEMU block-entry SP trace
 confirmed the 1,000-byte increase. The measured totals already include
 the cache, the 32-byte guard and the test interrupt frame. The planning
-model above retains its larger stack allowance. Its 1024 margin is only
+model at this revision retained a larger stack allowance. Its 1024 margin was
 75 bytes before any further platform costs. These measurements exclude
 the Infineon runtime, nested handlers and transport buffers.
 

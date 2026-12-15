@@ -40,14 +40,16 @@ fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
 fn reduce(x: i128) -> (u32, u64) {
     const RECIP: u64 = ((1i128 << 88) / LN2) as u64;
     debug_assert!((0..1i128 << 72).contains(&x));
-    let q = i128::from((u64::from((x >> 48) as u32) * RECIP) >> 40);
-    let r = (x - q * LN2) as u128;
-    // 0 <= r < 2*LN2. Bit 64 or a low word >= LN2 means
-    // one subtraction. The corrected result always fits u64.
-    let carry = (r >> 64) as u64 | u64::from(r as u64 >= LN2 as u64);
+    let q = (u64::from((x >> 48) as u32) * RECIP) >> 40;
+    // The two errors above sum to less than 2^-14 before flooring.
+    // Thus 0 <= x - q*LN2 < (1 + 2^-14)*LN2 < 2^64. Computing
+    // modulo 2^64 recovers the entire remainder even when q is low.
+    const { assert!(LN2 * ((1 << 14) + 1) < (1i128 << 78)) };
+    let r = (x as u64).wrapping_sub(q.wrapping_mul(LN2 as u64));
+    let carry = u64::from(r >= LN2 as u64);
     (
-        (q as u32 + carry as u32),
-        (r as u64).wrapping_sub(LN2 as u64 & carry.wrapping_neg()),
+        (q + carry) as u32,
+        r.wrapping_sub(LN2 as u64 & carry.wrapping_neg()),
     )
 }
 
@@ -237,8 +239,11 @@ impl Sampler {
             for (j, bytes) in block.iter().enumerate() {
                 let (base, b) = proposal::<NATIVE>(bytes, cuts);
                 let z = b + (2 * b - 1) * base;
-                let x = product(square(z, frac, frac_sq), dss) as i128
-                    - i128::from(base * base) * INV_TWO_SIGMA0_SQ;
+                // base counts 18 comparisons. Its square is nonnegative
+                // and at most 324, so the correction is a 32x64 product.
+                let base_sq = (base * base) as u32;
+                let correction = u128::from(base_sq) * INV_TWO_SIGMA0_SQ as u128;
+                let x = product(square(z, frac, frac_sq), dss) as i128 - correction as i128;
                 // Reject the whole candidate on any invalid exponent. Continue
                 // drawing to preserve the schedule even after the first success.
                 self.exhausted |= x < 0;
@@ -409,14 +414,15 @@ mod tests {
         for x in [(1i128 << 72) - 1, (1i128 << 72) - (1 << 48), 1i128 << 71] {
             assert_eq!(reduce(x), ((x / LN2) as u32, (x % LN2) as u64));
         }
-        for k in 0..=260 {
-            for x in [k * LN2, k * LN2 + 1, (k + 1) * LN2 - 1] {
+        for k in 0..=((1i128 << 72) - 1) / LN2 {
+            let end = ((k + 1) * LN2).min(1i128 << 72);
+            for x in [k * LN2, k * LN2 + 1, end - 1] {
                 assert_eq!(reduce(x), (k as u32, (x % LN2) as u64));
             }
         }
         // Probe both sides of truncated reciprocal input transitions
         // and the high limb boundary of the short cutoffs.
-        for k in 0..=260 {
+        for k in 0..=((1i128 << 72) - 1) / LN2 {
             let edge = (k * LN2) & !((1i128 << 48) - 1);
             for x in [edge, edge + 1, edge + (1i128 << 48) - 1] {
                 assert_eq!(reduce(x), ((x / LN2) as u32, (x % LN2) as u64));

@@ -130,9 +130,8 @@
     .endm
 
     // D[x] = C[x-1] XOR rot(C[x+1], 1). Store D[x] in the orientation of C[x-1].
-    .macro theta x,ae,ao,be,bo,left,right
-        combine eor,r12,lr,\ae,\ao,\be,\bo,(.Lc\right+1-.Lc\left)
-        strd r12, lr, [sp, #(8*\x)]
+    .macro theta de,do,ae,ao,be,bo,left,right
+        combine eor,\de,\do,\ae,\ao,\be,\bo,(.Lc\right+1-.Lc\left)
     .endm
 
     // Load the five D[x] pairs together. Each row consumes every
@@ -152,13 +151,17 @@
     .endm
 
     .macro lane e,o,i
-        .if (\i%5)==0
+        .set .Lpair, ((\i%5)+4)%5
+        .if .Lodd
+            .set .Lpair, ((\i%5)*3+2)%5
+        .endif
+        .if .Lpair==0
             mix \e,\o,\i,r2,r3
-        .elseif (\i%5)==1
+        .elseif .Lpair==1
             mix \e,\o,\i,r4,r5
-        .elseif (\i%5)==2
+        .elseif .Lpair==2
             mix \e,\o,\i,r6,r7
-        .elseif (\i%5)==3
+        .elseif .Lpair==3
             mix \e,\o,\i,r8,r9
         .else
             mix \e,\o,\i,r10,r11
@@ -189,13 +192,30 @@
         .endif
     .endm
 
+    // The first row already has all five masks in registers.
+    // Consume the fifth mask before mix reuses r12 and lr.
+    .macro first_lane e,o,i
+        \e .req r10
+        \o .req r11
+        ldrd r10, r11, [r0, #(8*.Lsrc\i)]
+        combine eor,r10,r11,r10,r11,r12,lr,.Lmask\i
+    .endm
+
     .macro row a,b,c,d,e,i0,i1,i2,i3,i4
-        ldmia.w sp, {r2-r11}
-        lane ae,ao,\i0
+        .if \a
+            ldmia.w sp, {r2-r11}
+            lane ae,ao,\i0
+            lane ee,eo,\i4
+        .elseif .Lodd
+            first_lane ee,eo,\i4
+            lane ae,ao,\i0
+        .else
+            first_lane ae,ao,\i0
+            lane ee,eo,\i4
+        .endif
         lane be,bo,\i1
         lane ce,co,\i2
         lane de,do,\i3
-        lane ee,eo,\i4
         .set .LrotD, .Ls\d
         .if \d==3
             .set .LrotD, .Ls_in3
@@ -225,11 +245,12 @@
             column r6,r7,4,3,9,14,19,24
             column r8,r9,1,0,6,11,16,21
             column r10,r11,3,2,8,13,18,23
-            theta 0,r6,r7,r8,r9,4,1
-            theta 1,r2,r3,r4,r5,0,2
-            theta 2,r8,r9,r10,r11,1,3
-            theta 3,r4,r5,r6,r7,2,4
-            theta 4,r10,r11,r2,r3,3,0
+            .set .Lodd, 1
+            theta r12,lr,r10,r11,r2,r3,3,0
+            theta r2,r3,r2,r3,r4,r5,0,2
+            theta r4,r5,r4,r5,r6,r7,2,4
+            theta r6,r7,r6,r7,r8,r9,4,1
+            theta r8,r9,r8,r9,r10,r11,1,3
         .else
             .set .Lc1, .Ls1
             .set .Lc2, .Ls2
@@ -240,13 +261,18 @@
             column r6,r7,2,1,7,12,17,22
             column r8,r9,3,2,8,13,18,23
             column r10,r11,4,3,9,14,19,24
-            theta 0,r10,r11,r4,r5,4,1
-            theta 1,r2,r3,r6,r7,0,2
-            theta 2,r4,r5,r8,r9,1,3
-            theta 3,r6,r7,r10,r11,2,4
-            theta 4,r8,r9,r2,r3,3,0
+            .set .Lodd, 0
+            theta r12,lr,r10,r11,r4,r5,4,1
+            theta r4,r5,r4,r5,r8,r9,1,3
+            theta r8,r9,r8,r9,r2,r3,3,0
+            theta r2,r3,r2,r3,r6,r7,0,2
+            theta r6,r7,r6,r7,r10,r11,2,4
         .endif
 
+        // Walk the parity cycle by twos. Save the first D in r12:lr,
+        // then overwrite each left parity after its last use. Store
+        // D1,D2,D3,D4,D0 (even) or D1,D3,D0,D2,D4 (odd) in one pass.
+        stmia.w sp, {r2-r9,r12,lr}
         row 0,1,2,3,4,       0,6,12,18,24
         row 5,6,7,8,9,       3,9,10,16,22
         row 10,11,12,13,14,  1,7,13,19,20
@@ -277,6 +303,7 @@
     .purgem round
     .purgem layout
     .purgem row
+    .purgem first_lane
     .purgem chi
     .purgem lane
     .purgem mix
