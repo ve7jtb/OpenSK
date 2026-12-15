@@ -829,6 +829,7 @@ mod test {
 
         storage::store_credential(&mut env, credential_source).unwrap();
 
+        let before = storage::enc_cred_store_state(&mut env).unwrap();
         env.persist().set_pin(&[0u8; 16], 4).unwrap();
         let pin_uv_auth_param = Some(vec![
             0xBD, 0xE3, 0xEF, 0x8A, 0x77, 0x01, 0xB1, 0x69, 0x19, 0xE6, 0x62, 0xB9, 0x9B, 0x89,
@@ -862,6 +863,8 @@ mod test {
             cred_management_response,
             Ok(ResponseData::AuthenticatorCredentialManagement(None))
         );
+        let after = storage::enc_cred_store_state(&mut env).unwrap();
+        assert_ne!(before, after);
 
         let cred_management_params = AuthenticatorCredentialManagementParameters {
             sub_command: CredentialManagementSubCommand::DeleteCredential,
@@ -880,6 +883,7 @@ mod test {
             cred_management_response,
             Err(Ctap2StatusCode::CTAP2_ERR_NO_CREDENTIALS)
         );
+        assert_eq!(after, storage::enc_cred_store_state(&mut env).unwrap());
     }
 
     #[test]
@@ -901,6 +905,7 @@ mod test {
 
         storage::store_credential(&mut env, credential_source).unwrap();
 
+        let before = storage::enc_cred_store_state(&mut env).unwrap();
         env.persist().set_pin(&[0u8; 16], 4).unwrap();
         let pin_uv_auth_param = Some(vec![
             0xA5, 0x55, 0x8F, 0x03, 0xC3, 0xD3, 0x73, 0x1C, 0x07, 0xDA, 0x1F, 0x8C, 0xC7, 0xBD,
@@ -940,6 +945,7 @@ mod test {
             cred_management_response,
             Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)
         );
+        assert_eq!(before, storage::enc_cred_store_state(&mut env).unwrap());
 
         let new_user = PublicKeyCredentialUserEntity {
             user_id: vec![0x01],
@@ -976,6 +982,7 @@ mod test {
             cred_management_response,
             Ok(ResponseData::AuthenticatorCredentialManagement(None))
         );
+        assert_ne!(before, storage::enc_cred_store_state(&mut env).unwrap());
 
         let updated_credential = storage::find_credential(&mut env, "example.com", &[0x1D; 32])
             .unwrap()
@@ -1095,6 +1102,7 @@ mod test {
         let mut credential_source = create_credential_source(&mut env);
         credential_source.credential_id = vec![0x1D; 32];
         storage::store_credential(&mut env, credential_source.clone()).unwrap();
+        let before = storage::enc_cred_store_state(&mut env).unwrap();
         env.persist().set_pin(&[0u8; 16], 4).unwrap();
 
         let persistent_token = storage::persistent_pin_uv_auth_token(&mut env).unwrap();
@@ -1141,6 +1149,7 @@ mod test {
             update_response,
             Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
         );
+        assert_eq!(before, storage::enc_cred_store_state(&mut env).unwrap());
         let stored_after_update = storage::find_credential(&mut env, "example.com", &[0x1D; 32])
             .unwrap()
             .unwrap();
@@ -1176,6 +1185,7 @@ mod test {
             delete_response,
             Err(Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID)
         );
+        assert_eq!(before, storage::enc_cred_store_state(&mut env).unwrap());
         let stored_after_delete = storage::find_credential(&mut env, "example.com", &[0x1D; 32])
             .unwrap()
             .unwrap();

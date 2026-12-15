@@ -511,6 +511,75 @@ mod test {
     }
 
     #[test]
+    fn credential_rotation_follows_only_committed_mutations() {
+        let mut env = TestEnv::default();
+        let other = create_credential_source(&mut env, "other.example", vec![1]);
+        let other_id = other.credential_id.clone();
+        store_credential(&mut env, other).unwrap();
+        assert_eq!(env.find(keys::ENC_CRED_STORE_STATE).unwrap(), None);
+        let unrelated = env.find(keys::CREDENTIALS.start).unwrap().unwrap();
+        let mut state = enc_cred_store_state(&mut env).unwrap();
+        let mut previous = None;
+        for _ in 0..2 {
+            let credential = create_credential_source(&mut env, "a.example", vec![1]);
+            let id = credential.credential_id.clone();
+            store_credential(&mut env, credential).unwrap();
+            assert_eq!(count_credentials(&mut env).unwrap(), 2);
+            assert_ne!(enc_cred_store_state(&mut env).unwrap(), state);
+            state = enc_cred_store_state(&mut env).unwrap();
+            if let Some(old) = previous.replace(id) {
+                assert!(delete_credential(&mut env, &old).is_err());
+                assert_eq!(enc_cred_store_state(&mut env).unwrap(), state);
+            }
+        }
+        let id = previous.unwrap();
+        let mut user = PublicKeyCredentialUserEntity {
+            user_id: vec![2],
+            user_name: Some("renamed".to_string()),
+            user_display_name: None,
+            user_icon: None,
+        };
+        assert!(update_credential(&mut env, &id, user.clone()).is_err());
+        assert_eq!(enc_cred_store_state(&mut env).unwrap(), state);
+        user.user_id = vec![1];
+        update_credential(&mut env, &id, user).unwrap();
+        assert_ne!(enc_cred_store_state(&mut env).unwrap(), state);
+        state = enc_cred_store_state(&mut env).unwrap();
+        delete_credential(&mut env, &id).unwrap();
+        assert_ne!(enc_cred_store_state(&mut env).unwrap(), state);
+        assert_eq!(count_credentials(&mut env).unwrap(), 1);
+        assert_eq!(env.find(keys::CREDENTIALS.start).unwrap(), Some(unrelated));
+        assert!(
+            find_credential(&mut env, "other.example", &other_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn full_store_rejects_new_account_but_allows_replacement() {
+        let mut env = TestEnv::default();
+        let limit = env.customization().max_supported_resident_keys();
+        for i in 0..limit {
+            let entry =
+                create_credential_source(&mut env, "full.example", i.to_le_bytes().to_vec());
+            store_credential(&mut env, entry).unwrap();
+        }
+        let state = enc_cred_store_state(&mut env).unwrap();
+        let extra = create_credential_source(&mut env, "extra.example", vec![1]);
+        assert_eq!(
+            store_credential(&mut env, extra),
+            Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL)
+        );
+        assert_eq!(enc_cred_store_state(&mut env).unwrap(), state);
+        let replacement =
+            create_credential_source(&mut env, "full.example", 0usize.to_le_bytes().to_vec());
+        store_credential(&mut env, replacement).unwrap();
+        assert_eq!(count_credentials(&mut env).unwrap(), limit);
+        assert_ne!(enc_cred_store_state(&mut env).unwrap(), state);
+    }
+
+    #[test]
     fn test_store() {
         let mut env = TestEnv::default();
         assert_eq!(count_credentials(&mut env).unwrap(), 0);

@@ -860,6 +860,57 @@ mod test {
     use sk_cbor::cbor_map;
 
     #[test]
+    fn default_credential_commit_propagates_each_write_error() {
+        // Exercise the sequential default used by Wasefire without writing flash.
+        // Successful writes before a later error are not guaranteed to roll back.
+        struct FailingStore {
+            attempts: Vec<usize>,
+            fail_at: usize,
+        }
+        impl Persist for FailingStore {
+            fn find(&self, _: usize) -> CtapResult<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn iter(&self) -> CtapResult<PersistIter<'_>> {
+                Ok(Box::new(core::iter::empty()))
+            }
+            fn insert(&mut self, key: usize, _: &[u8]) -> CtapResult<()> {
+                self.attempts.push(key);
+                if self.attempts.len() == self.fail_at {
+                    return Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL);
+                }
+                Ok(())
+            }
+            fn remove(&mut self, key: usize) -> CtapResult<()> {
+                self.insert(key, &[])
+            }
+        }
+        let key = keys::CREDENTIALS.start;
+        for value in [Some(&[1u8][..]), None] {
+            for fail_at in [1, 2] {
+                let mut backend = FailingStore {
+                    attempts: vec![],
+                    fail_at,
+                };
+                assert_eq!(
+                    backend.commit_credential_change(key, value, Some([1; 16])),
+                    Err(Ctap2StatusCode::CTAP2_ERR_KEY_STORE_FULL)
+                );
+                assert_eq!(
+                    backend.attempts,
+                    [key, keys::ENC_CRED_STORE_STATE][..fail_at]
+                );
+            }
+            let mut backend = FailingStore {
+                attempts: vec![],
+                fail_at: 2,
+            };
+            backend.commit_credential_change(key, value, None).unwrap();
+            assert_eq!(backend.attempts, [key]);
+        }
+    }
+
+    #[test]
     fn test_max_large_blob_array_size() {
         let env = TestEnv::default();
 
