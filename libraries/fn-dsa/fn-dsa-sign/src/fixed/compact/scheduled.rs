@@ -203,9 +203,9 @@ mod tests {
             let arrays = n * (core::mem::size_of::<Limbs>() + 4);
             // 512 sampler allowance, mu, seed with domain/counter, 4 KiB
             // general stack, checkpoint frames and the measured worst-case
-            // combined scalar and threshold frame growth (264 to 464 bytes).
-            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 200;
-            assert_eq!(budget, if n == 512 { 12131 } else { 18889 });
+            // combined scalar and threshold frame growth (264 to 348 bytes).
+            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 84;
+            assert_eq!(budget, if n == 512 { 12015 } else { 18773 });
             assert!(budget < 20000);
             let mut reference = vec![0; size];
             for i in 0..8 {

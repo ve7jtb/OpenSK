@@ -415,6 +415,26 @@ fn signature_vectors() {
             sh.flip();
             let mut seed = [0; 40];
             sh.extract(&mut seed);
+            if i == 1 {
+                if let Some(dir) = std::env::var_os("FN_DSA_ARM_FIXTURES") {
+                    let mut data = vec![];
+                    for poly in basis {
+                        data.extend(poly.iter().map(|&v| v as u8));
+                    }
+                    for &v in &stream {
+                        data.extend_from_slice(&v.to_le_bytes());
+                    }
+                    assert_eq!(data.len(), 16 * n);
+                    data.extend_from_slice(&mu);
+                    data.extend_from_slice(&seed);
+                    data.extend_from_slice(&pk);
+                    std::fs::write(
+                        std::path::Path::new(&dir).join(std::format!("fixture-{n}")),
+                        data,
+                    )
+                    .unwrap();
+                }
+            }
             let count = if n == 512 { 3 } else { 4 };
             assert_eq!(compact::scheduled::attempt_count(n), count);
             let mut check_scheduled = |seed: [u8; 40], skip: u8| {

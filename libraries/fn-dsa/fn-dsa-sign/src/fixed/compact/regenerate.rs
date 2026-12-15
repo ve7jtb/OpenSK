@@ -41,7 +41,7 @@ impl<const CACHE: bool> Node<'_, CACHE> {
         for (j, v) in bins.iter_mut().enumerate() {
             *v = self.value(j)? as i64;
         }
-        walk(
+        walk_inner(
             s,
             t,
             Node::<CACHE> {

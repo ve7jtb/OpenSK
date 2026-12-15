@@ -1,0 +1,68 @@
+"""Execute linked bare-metal public fixtures. Wall time measures the emulator."""
+from pathlib import Path
+import sys
+import time
+from elftools.elf.elffile import ELFFile
+import unicorn as uc
+from unicorn import arm_const as arm
+
+FLASH, DATA, STOP = 0x10000, 0x80000, 0xf0000
+RAM = 0x20000000
+TOP = RAM + 20_000
+
+
+def run(image, cpu, n, fixture):
+    m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB | uc.UC_MODE_MCLASS)
+    m.ctl_set_cpu_model(cpu)
+    m.mem_map(FLASH, 0x100000-FLASH)
+    with image.open("rb") as f:
+        elf = ELFFile(f)
+        entry = elf.header.e_entry
+        for s in elf.iter_segments():
+            if s["p_type"] == "PT_LOAD":
+                m.mem_write(s["p_vaddr"], s.data())
+    m.mem_write(DATA, fixture[:16*n+104])
+    m.mem_protect(FLASH, 0x100000-FLASH, uc.UC_PROT_READ | uc.UC_PROT_EXEC)
+    m.mem_map(RAM, 0x5000)
+    m.mem_write(RAM, b'\xa5'*(TOP-RAM))
+    for reg, val in [(arm.UC_ARM_REG_SP, TOP), (arm.UC_ARM_REG_LR, STOP|1),
+                     (arm.UC_ARM_REG_R0, n), (arm.UC_ARM_REG_R1, DATA), (arm.UC_ARM_REG_R2, RAM)]:
+        m.reg_write(reg, val)
+    import ctypes as ct
+    from unicorn.unicorn_py3.unicorn import uclib
+    lib = ct.CDLL(str(image.parent/"counter.dylib"))
+    lib.total.restype = ct.c_uint64
+    text = bytes(m.mem_read(FLASH, DATA-FLASH))
+    lib.init(text)
+    hook = ct.c_size_t()
+    status = uclib.uc_hook_add(m._uch, ct.byref(hook), uc.UC_HOOK_BLOCK,
+                                ct.cast(lib.block, ct.c_void_p), None, 1, 0)
+    assert status == 0
+    start = time.perf_counter()
+    m.emu_start(entry | 1, STOP, timeout=300_000_000)
+    elapsed = time.perf_counter()-start
+    assert m.reg_read(arm.UC_ARM_REG_PC) == STOP and m.reg_read(arm.UC_ARM_REG_R0) == 1
+    size = 666 if n == 512 else 1280
+    end = RAM+12*n+size
+    assert not any(m.mem_read(RAM, 12*n))
+    gap = m.mem_read(end, TOP-end)
+    stack = len(gap.lstrip(b'\xa5'))
+    assert 0 < stack < len(gap) and 12*n+size+stack+104 < 20_000
+    with image.open("rb") as f:
+        syms = ELFFile(f).get_section_by_name(".symtab")
+        gaussian = sum(lib.total(sym["st_value"] & ~1, (sym["st_value"] & ~1)+sym["st_size"])
+                       for sym in syms.iter_symbols() if "8gaussian9scheduled" in sym.name and ("4draw" in sym.name or "8evaluate" in sym.name))
+    print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval", gaussian)
+    print(image.name, n, f"{elapsed:.3f}s", "stack touched", stack, "buffers+stack", 12*n+size+stack)
+    return fixture[16*n+104:] + m.mem_read(RAM+12*n, size)
+
+
+if __name__ == "__main__":
+    base, label = Path(sys.argv[1]), sys.argv[2]
+    with (base / (label+".vectors")).open("w") as out:
+        for target, cpu in [("thumbv7m", arm.UC_CPU_ARM_CORTEX_M3),
+                            ("thumbv7em", arm.UC_CPU_ARM_CORTEX_M4)]:
+            for degree in [512, 1024]:
+                row = run(base/f"{label}-{target}-none-eabi.elf", cpu, degree,
+                          (base/f"fixture-{degree}").read_bytes())
+                print(row.hex(), file=out, flush=True)

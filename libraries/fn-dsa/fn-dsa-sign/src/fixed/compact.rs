@@ -158,14 +158,17 @@ fn leaf<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), 
 
 // Preorder layout: L10, right subtree, left subtree. Each leaf is one pivot.
 // Distribute (t1-z1)*L across the recursion to discard t1 immediately.
-#[inline(never)]
+#[inline(always)]
 fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
     if let Some(result) = tree.checkpoint(s, t) {
         return result;
     }
-    if t.len() == 2 {
-        return leaf(s, t, tree);
-    }
+    walk_inner(s, t, tree)
+}
+
+// A checkpoint restarts here without retaining another recursive frame.
+#[inline(never)]
+fn walk_inner<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
     if t.len() >= 16 {
         fn_dsa_comm::progress();
     }
@@ -173,9 +176,16 @@ fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), 
     let (a, b) = t.split_at_mut(t.len() / 2);
     let (right, left) = tree.children(a.len());
     adjust(a, b, tree, false)?;
-    walk(s, b, right)?;
-    adjust(a, b, tree, true)?;
-    walk(s, a, left)?;
+    // Dispatch the final two leaves directly, without another walk frame.
+    if a.len() == 2 {
+        leaf(s, b, right)?;
+        adjust(a, b, tree, true)?;
+        leaf(s, a, left)?;
+    } else {
+        walk(s, b, right)?;
+        adjust(a, b, tree, true)?;
+        walk(s, a, left)?;
+    }
     butterfly(t, true)
 }
 

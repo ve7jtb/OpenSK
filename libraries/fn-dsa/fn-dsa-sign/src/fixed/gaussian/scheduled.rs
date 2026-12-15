@@ -146,8 +146,9 @@ impl Sampler {
         let mut chosen = 0i32;
         let mut found = 0i32;
         const { assert!(PROPOSALS % N == 0) };
+        // next_bytes overwrites the entire block on every iteration.
+        let mut block = [[0u8; 18]; N];
         for _ in 0..PROPOSALS / N {
-            let mut block = [[0u8; 18]; N];
             self.next_bytes(block.as_flattened_mut());
             let mut rs = [0; N];
             let mut shifts = [0; N];
@@ -161,17 +162,30 @@ impl Sampler {
                 // drawing to preserve the schedule even after the first success.
                 self.exhausted |= x < 0;
                 let (s, r) = reduce(x.max(0));
-                shifts[j] = s.min(63) as u8;
-                rs[j] = r;
-                // Table support is -18..=19. Keep draws in the original block.
-                zs[j] = z as i8;
+                let shift = s.min(63) as u8;
+                if NATIVE {
+                    shifts[j] = shift;
+                    rs[j] = r;
+                    zs[j] = z as i8;
+                } else {
+                    // Retain batched byte reads, but keep only a single
+                    // Horner chain live on the microcontroller.
+                    let mut limit = [r];
+                    evaluate::<1, false>(&mut limit, &[shift], scale);
+                    let draw = u64::from_be_bytes(bytes[10..].try_into().unwrap());
+                    let accept = -i32::from(draw < limit[0]);
+                    chosen |= z & accept & !found;
+                    found |= accept;
+                }
             }
-            evaluate::<N, NATIVE>(&mut rs, &shifts, scale);
-            for j in 0..N {
-                let draw = u64::from_be_bytes(block[j][10..].try_into().unwrap());
-                let accept = -i32::from(draw < rs[j]);
-                chosen |= i32::from(zs[j]) & accept & !found;
-                found |= accept;
+            if NATIVE {
+                evaluate::<N, true>(&mut rs, &shifts, scale);
+                for j in 0..N {
+                    let draw = u64::from_be_bytes(block[j][10..].try_into().unwrap());
+                    let accept = -i32::from(draw < rs[j]);
+                    chosen |= i32::from(zs[j]) & accept & !found;
+                    found |= accept;
+                }
             }
         }
         self.exhausted |= found == 0;
@@ -230,10 +244,10 @@ mod tests {
                     cutoffs[lane] = cutoff;
                     if lane == BATCH - 1 {
                         let mut compact = rs;
-                        for (a, b) in compact.chunks_exact_mut(4).zip(shifts.chunks_exact(4)) {
-                            evaluate::<4, false>(
-                                a.try_into().unwrap(),
-                                b.try_into().unwrap(),
+                        for (a, b) in compact.iter_mut().zip(&shifts) {
+                            evaluate::<1, false>(
+                                core::array::from_mut(a),
+                                core::array::from_ref(b),
                                 scale,
                             );
                         }

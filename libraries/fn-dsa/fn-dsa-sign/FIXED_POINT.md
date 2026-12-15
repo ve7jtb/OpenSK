@@ -259,8 +259,8 @@ for every leaf. They do not introduce a key-indexed lookup table.
 
 The checkpoint arrays themselves total 288 bytes. Both Arm builds report
 320 and 80 bytes for the corresponding complete frames. The 4 KiB reserve
-still covers the remaining stack, including two extra walk frames when
-restarting. These estimates exclude platform services, interrupts and the
+covers the remaining stack. Checkpoints now enter the inner walk directly,
+and the last pair of leaves skips a recursive call. These estimates exclude platform services, interrupts and the
 host fixture generator. A device stack watermark is still required.
 
 ### Scheduled Gaussian and signing rejection
@@ -283,12 +283,14 @@ The proposal loop keeps drawing after success. If none succeeded, carry
 a placeholder through the remaining work and reject the entire candidate.
 The scalar oracle compares the arithmetic, first success and exact stream
 position after 1,152 bytes per draw. The Arm microcontroller path uses
-16 batches of four with six masked fixed-distance shifts. AArch64
+16 reads of four draws each, initializing the block once. It evaluates
+one polynomial at a time and selects each result immediately with a
+mask. Each cutoff still uses six masked fixed-distance shifts. AArch64
 and x86-64 use eight batches of eight and a native shift by the
 clamped exponent. Both overwrite remainders with thresholds once the
 Horner chains have consumed them. The final masked selection
 visits proposals in stream order, including those after the first success.
-Keep the random acceptance words in the input block and store the signed
+The wide path keeps acceptance words in the block and stores signed
 proposals in i8 (range -18 through 19). The scalar oracle checks all
 cutoffs in each batch against individual wide calculations. The sampler computes the rounded fractional square
 once per scalar. The remaining terms in the expanded square are even
@@ -327,23 +329,62 @@ incrementally.
 | Signature | 666 | 1,280 |
 | Sampler, mu and domain-separated input allowances | 625 | 625 |
 | Provisional stack plus checkpoint frames | 4,496 | 4,496 |
-| Additional allowance for scalar and threshold frames | 200 | 200 |
-| **Modeled signing RAM** | **12,131** | **18,889** |
-| Headroom below 20,000 | 7,869 | 1,111 |
+| Additional allowance for scalar and threshold frames | 84 | 84 |
+| **Modeled signing RAM** | **12,015** | **18,773** |
+| Headroom below 20,000 | 7,985 | 1,227 |
 
-Borrowing the sampler directly inside its Result reduced the attempt
-frame from 952 to 584 bytes on both Arm builds. The nested scalar and
-threshold frames dropped from 472 + 304 to 288 + 176 bytes on thumbv7m
-and from 464 + 296 to 280 + 176 bytes on thumbv7em. Together these
-three frames shrank by 680 and 672 bytes respectively. The model retains
-the full 4 KiB stack and separate sampler allowance. Only scalar and
-threshold growth over the original 176 + 88 bytes is charged separately,
-so the modeled saving is 312 bytes for either degree.
-The streamed target frame was 160 bytes, outside the scalar call chain.
-These per-function measurements cannot establish a peak for the linked
-firmware. Validate stack and interrupt headroom on the physical target.
+Both Thumb builds use 584 bytes in the attempt frame. The nested
+scalar and threshold frames fell from 288 + 176 to 248 + 96 bytes
+on thumbv7m and from 280 + 176 to 248 + 100 bytes on thumbv7em.
+Keep the 4 KiB stack reserve and charge 84 bytes above the original
+176 + 88. Frame sizes alone cannot establish a stack high-water mark.
 
-### Prepared signing benchmark
+### Linked 32-bit Arm benchmark
+
+One deterministic public key and prepared input per degree, signed by the
+linked Thumb code with unchanged three/four attempts and 64 proposals.
+Compare b6b0b24 with the current build under Unicorn 2.1.4. The counter
+sums Thumb instruction slots in executed translated blocks, including
+predicated slots. These are approximations to instruction volume, not
+cycle counts. Gaussian counts cover draw and evaluate only, excluding
+SHAKE and other callees. Stack is the deepest observed write into an
+0xa5-filled region. It includes the wrapper and may miss untouched
+reservation space or matching bytes.
+
+| Core / degree | Gaussian M slots before → after | Full M slots before → after | Stack bytes before → after | Buffers + stack after |
+|---|---:|---:|---:|---:|
+| M3 / 512 | 145.96 → 139.93 | 855.48 → 846.99 | 3,124 → 3,084 | 9,894 |
+| M3 / 1024 | 389.22 → 373.14 | 2,793.45 → 2,770.81 | 3,204 → 3,164 | 16,732 |
+| M4 / 512 | 139.25 → 136.96 | 846.17 → 841.42 | 3,124 → 3,092 | 9,902 |
+| M4 / 1024 | 371.33 → 365.22 | 2,764.08 → 2,751.41 | 3,204 → 3,172 | 16,740 |
+
+The emulator places the expanded key and 104 prepared input bytes
+in read-only memory. The budget above conservatively includes input
+and sampler allowances. No operating system, interrupts or USB stack
+run in this harness. Validate on the physical target before deployment.
+
+Run `sh tools/thumb_bench.sh` from this crate with Rust 1.99.1,
+nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
+and pyelftools==0.33. The optional runner uses Unicorn's Python binding
+internals to install a native block counter, so keep the pinned version.
+It prints a private temporary directory containing the generated test
+fixtures and linked ELFs. It checks workspace clearing, matches every
+signature against host vectors and runs the independent Python verifier.
+Use only the deterministic test fixtures. No device is flashed.
+
+### Current host reference
+
+Arm64 Mac release build, median / p95 in microseconds across 27 prepared
+signatures. Floating point stops on success. The wider scheduled host
+path runs all attempts and differs from the Thumb implementation.
+
+| Backend | 512 | 1024 |
+|---|---:|---:|
+| Native binary64 | 141 / 164 | 290 / 321 |
+| Emulated binary64 | 1,596 / 1,718 | 3,445 / 3,635 |
+| Scheduled fixed point | 17,894 / 18,209 | 62,574 / 63,993 |
+
+### Previous prepared signing benchmark (b6b0b24)
 
 Arm64 macOS host with Rust 1.99.1, release, default small_context.
 Microseconds, median / nearest-rank p95. Three keys per degree with one
@@ -478,8 +519,8 @@ every signature and rejected every wrong-message control.
 
 **Keep this experimental.** The native AArch64 and x86-64 shift uses
 a data-dependent count. Validate latency and leakage on each CPU before
-considering protected use. On both Arm microcontroller targets the batched threshold
-helper had two conditional back edges for fixed loop bounds. The proposal
+considering protected use. On both Arm microcontroller targets the single-proposal threshold
+helper showed no conditional loop branch in the inspected objects. The proposal
 and batch loops likewise used fixed trip counts. The first build optimized the masked copy into a
 skip on rejection. After making the mask opaque with core::hint::black_box,
 both objects performed masked byte updates. This is a compiler-specific
