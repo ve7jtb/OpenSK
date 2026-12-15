@@ -134,22 +134,35 @@ before visiting the right child and subtracting z1 L afterwards avoids
 saving the original target. These changes alter rounding. Agreement on
 the fixtures does not establish precision bounds or distributional safety.
 
+### Reusing the final transform buffer
+
+`compact::reused_candidate` keeps the same Q24.40 precision and tree.
+It represents a word as four i16 limbs, least significant first. After
+the last inverse transform it rounds coefficient i, then writes it to
+limb i. The next unread word starts at limb 4(i+1), so forward compaction
+preserves unread inputs. Reconstruction takes the next n limbs for s2.
+This removes two separate i16 polynomials without unsafe casts. Only
+the point and z1 remain live alongside the transform. Each retry starts
+with a fresh sampler and overwrites the work area.
+
 | Bytes | 512 | 1024 |
 |---|---:|---:|
-| Q24.40 work | 4,096 | 8,192 |
-| Point, z0, z1, s2 | 4,096 | 8,192 |
+| Q24.40 work, then z0 and s2 | 4,096 | 8,192 |
+| Point and z1 | 2,048 | 4,096 |
 | Encoded signature | 666 | 1,280 |
 | Sampler allowance, mu and seed | 617 | 617 |
 | Provisional stack reserve | 4,096 | 4,096 |
-| **Modeled RAM** | **13,571** | **22,377** |
-| Remaining from 24,000 | 10,429 | 1,623 |
+| **Modeled RAM with reuse** | **11,523** | **18,281** |
+| Previous compact modeled RAM | 13,571 | 22,377 |
+| Remaining from 24,000 with reuse | 12,477 | 5,719 |
 | Read-only tree and filters | 67,584 | 147,456 |
 | Read-only basis | 2,048 | 4,096 |
 
-The test checks the budget against 24,000 bytes and compilation limits
-sampler state to 512 bytes. On thumbv7m-none-eabi, compiler frame sizes
-were 144 bytes for candidate, 184 for sample and 80 per recursive walk
-(up to ten levels). The 4 KiB reserve is an assumption, not a high-water
+Tests require less than 20,000 bytes with reuse, and compilation limits
+sampler state to 512 bytes. Compiler frame sizes for reused_candidate
+were 248 bytes on thumbv7m-none-eabi and 256 on thumbv7em-none-eabi.
+Both reported 80 bytes per recursive walk (up to ten levels). These are
+individual frames. The 4 KiB reserve is an assumption pending a high-water
 measurement. Direct reads from protected NVM are essential. The model
 excludes host decoding and expansion, application state, interrupts and
 USB services. The host harness retains additional allocations for the
@@ -189,9 +202,9 @@ spectral component, matching rounded coefficients and matching subsequent
 32 PRNG bytes. These checks do not validate a signature distribution.
 
 The signature test compares complete encodings against binary64 for
-32 public keys per degree in release mode. Q32, Q64 and compact must
+32 public keys per degree in release mode. Q32, Q64 and both compact layouts must
 match both sampled vectors, the successful attempt counter and the next
-32 stream bytes. Each also matches binary64 signature bytes. The 192 rows
+32 stream bytes. Each also matches binary64 signature bytes. The 256 rows
 represent 64 distinct inputs. The independent Python verifier checks
 each row against the original message and a wrong message.
 

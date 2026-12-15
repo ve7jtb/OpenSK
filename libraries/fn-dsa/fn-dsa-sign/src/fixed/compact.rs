@@ -24,9 +24,35 @@ impl Lane for Word {
     }
 }
 
+/// Q24.40 stored least-significant limb first. After the final inverse FFT,
+/// the caller can safely flatten this storage into i16 coefficients.
+pub type Limbs = [i16; 4];
+
+impl Lane for Limbs {
+    fn raw(self) -> i128 {
+        let [a, b, c, d] = self;
+        Word(
+            i64::from(a as u16)
+                | (i64::from(b as u16) << 16)
+                | (i64::from(c as u16) << 32)
+                | (i64::from(d) << 48),
+        )
+        .raw()
+    }
+    fn store(x: i128) -> Result<Self, Error> {
+        let v = Word::store(x)?.0;
+        Ok([
+            v as i16,
+            (v >> 16) as i16,
+            (v >> 32) as i16,
+            (v >> 48) as i16,
+        ])
+    }
+}
+
 // Rotate the low index bit above the component bit (or undo it).
 // Only the smallest member of a permutation cycle moves the values.
-fn shuffle(t: &mut [Word], reverse: bool) {
+fn shuffle<T: Lane>(t: &mut [T], reverse: bool) {
     let n = t.len();
     let next = |i: usize| {
         if reverse {
@@ -52,7 +78,7 @@ fn shuffle(t: &mut [Word], reverse: bool) {
 }
 
 #[inline(never)]
-fn butterfly(t: &mut [Word], merge: bool) -> Result<(), Error> {
+fn butterfly<T: Lane>(t: &mut [T], merge: bool) -> Result<(), Error> {
     let h = t.len() / 2;
     if merge {
         shuffle(t, true);
@@ -81,7 +107,7 @@ fn butterfly(t: &mut [Word], merge: bool) -> Result<(), Error> {
 }
 
 #[inline(never)]
-fn adjust(a: &mut [Word], b: &[Word], l: &[Q32], subtract: bool) -> Result<(), Error> {
+fn adjust<T: Lane>(a: &mut [T], b: &[T], l: &[Q32], subtract: bool) -> Result<(), Error> {
     for j in 0..a.len() / 2 {
         let p = complex(load(b, j), load(l, j))?;
         let x = load(a, j);
@@ -93,12 +119,12 @@ fn adjust(a: &mut [Word], b: &[Word], l: &[Q32], subtract: bool) -> Result<(), E
 // Preorder layout: L10, right subtree, left subtree. Each leaf is one pivot.
 // Distribute (t1-z1)*L across the recursion to discard t1 immediately.
 #[inline(never)]
-fn walk(s: &mut Sampler, t: &mut [Word], tree: &[Q32]) -> Result<(), Error> {
+fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: &[Q32]) -> Result<(), Error> {
     if t.len() == 2 {
         let mut pair = [Q32::store(t[0].raw())?, Q32::store(t[1].raw())?];
         s.pair(&mut pair, tree[0])?;
-        t[0] = Word::store(pair[0].raw())?;
-        t[1] = Word::store(pair[1].raw())?;
+        t[0] = T::store(pair[0].raw())?;
+        t[1] = T::store(pair[1].raw())?;
         return Ok(());
     }
     if t.len() >= 16 {
@@ -115,14 +141,14 @@ fn walk(s: &mut Sampler, t: &mut [Word], tree: &[Q32]) -> Result<(), Error> {
     butterfly(t, true)
 }
 
-fn finish(s: &mut Sampler, t: &mut [Word], tree: &[Q32], out: &mut [i16]) -> Result<(), Error> {
+fn finish<T: Lane>(s: &mut Sampler, t: &mut [T], tree: &[Q32]) -> Result<(), Error> {
     transform(t, false)?;
     walk(s, t, tree)?;
-    transform(t, true)?;
-    for (&x, y) in t.iter().zip(out) {
-        *y = i16::try_from(scale_down(x.raw(), 64)?).map_err(|_| Error::Overflow)?;
-    }
-    Ok(())
+    transform(t, true)
+}
+
+fn rounded(x: impl Lane) -> Result<i16, Error> {
+    i16::try_from(scale_down(x.raw(), 64)?).map_err(|_| Error::Overflow)
 }
 
 /// Number of read-only Q32 entries including both root filters.
@@ -152,6 +178,24 @@ pub fn sample(
         return Err(Error::ScratchTooSmall);
     }
     let t = &mut work[..n];
+    sample_into_work(s, f, expanded, hm, z1, t)?;
+    for (&x, y) in t.iter().zip(z0) {
+        *y = rounded(x)?;
+    }
+    Ok(())
+}
+
+// All lengths checked by the public entry points. Leave the final inverse
+// transform in t so each layout can choose where to narrow its coefficients.
+fn sample_into_work<T: Lane>(
+    s: &mut Sampler,
+    f: &[i8],
+    expanded: &[Q32],
+    hm: &[u16],
+    z1: &mut [i16],
+    t: &mut [T],
+) -> Result<(), Error> {
+    let n = t.len();
     let (filter, rest) = expanded.split_at(n);
     let (l, trees) = rest.split_at(n);
     let (right, left) = trees.split_at(trees.len() / 2);
@@ -165,9 +209,12 @@ pub fn sample(
             let p = i64::from(x) * i64::from(f[k.wrapping_sub(j) & (n - 1)]);
             sum += if j > k { -p } else { p };
         }
-        t[k] = Word::store(arithmetic::div(i128::from(sum) << 64, 12289i128 << 64)?)?;
+        t[k] = T::store(arithmetic::div(i128::from(sum) << 64, 12289i128 << 64)?)?;
     }
-    finish(s, t, right, z1)?;
+    finish(s, t, right)?;
+    for (&x, y) in t.iter().zip(z1.iter_mut()) {
+        *y = rounded(x)?;
+    }
     // t0 + (t1-z1)*L = hm*((-F+f*L)/q) - z1*L.
     // Each product has at most 96+16 bits, plus 11 accumulation bits.
     for k in 0..n {
@@ -180,9 +227,9 @@ pub fn sample(
             let p = i128::from(hm[j]) * filter[i].raw() - i128::from(z1[j]) * l[i].raw();
             sum += if j > k { -p } else { p };
         }
-        t[k] = Word::store(sum)?;
+        t[k] = T::store(sum)?;
     }
-    finish(s, t, left, z0)
+    finish(s, t, left)
 }
 
 /// Caller-owned buffers for one attempt. Each slice has n elements.
@@ -231,20 +278,110 @@ pub fn candidate(
     s.next_bytes(&mut nonce);
     crate::hash_to_point(&nonce, mu, point);
     sample(s, basis[0], expanded, point, [z0, z1], work)?;
-    if !super::reconstruct(basis, [z0, z1], point, s2)?
+    encode(basis, [z0, z1], point, s2, &nonce, sig)
+}
+
+fn encode(
+    basis: [&[i8]; 4],
+    samples: [&[i16]; 2],
+    point: &[u16],
+    s2: &mut [i16],
+    nonce: &[u8; 40],
+    sig: &mut [u8],
+) -> Result<bool, Error> {
+    let logn = point.len().trailing_zeros();
+    if !super::reconstruct(basis, samples, point, s2)?
         || !crate::codec::comp_encode(s2, &mut sig[41..])
     {
         return Ok(false);
     }
     sig[0] = 0x30 + logn as u8;
-    sig[1..41].copy_from_slice(&nonce);
+    sig[1..41].copy_from_slice(nonce);
     Ok(true)
+}
+
+/// Three n-element buffers for a single public-fixture attempt (12n bytes).
+pub struct Reused<'a> {
+    pub work: &'a mut [Limbs],
+    pub point: &'a mut [u16],
+    pub z1: &'a mut [i16],
+}
+
+fn compact_left(t: &mut [Limbs]) -> Result<(&mut [i16], &mut [i16]), Error> {
+    // Forward order is essential. Destination i occupies limb i, and the next
+    // unread input starts at limb 4*(i+1). Read the entire word before writing.
+    let n = t.len();
+    for i in 0..n {
+        let value = rounded(t[i])?;
+        t[i / 4][i % 4] = value;
+    }
+    Ok(t.as_flattened_mut()[..2 * n].split_at_mut(n))
+}
+
+/// Same stream and retry contract as candidate. On success the first n
+/// flattened limbs hold z0 and the next n hold s2. No additional arrays.
+#[inline(never)]
+pub fn reused_candidate(
+    s: &mut Sampler,
+    basis: [&[i8]; 4],
+    expanded: &[Q32],
+    mu: &[u8; 64],
+    sig: &mut [u8],
+    buf: Reused<'_>,
+) -> Result<bool, Error> {
+    let n = s.n;
+    let Reused { work, point, z1 } = buf;
+    if sig.len() != crate::signature_size(n.trailing_zeros())
+        || point.len() != n
+        || z1.len() != n
+        || basis.iter().any(|p| p.len() != n)
+        || expanded.len() != expanded_len(n)?
+    {
+        return Err(Error::Degree);
+    }
+    let t = work.get_mut(..n).ok_or(Error::ScratchTooSmall)?;
+    let mut nonce = [0; 40];
+    s.next_bytes(&mut nonce);
+    crate::hash_to_point(&nonce, mu, point);
+    sample_into_work(s, basis[0], expanded, point, z1, t)?;
+    let (z0, s2) = compact_left(t)?;
+    encode(basis, [z0, z1], point, s2, &nonce, sig)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+    #[test]
+    fn limb_rounding_and_reuse() {
+        for v in [
+            i64::MIN,
+            -0x123456789abcdef,
+            -1,
+            0,
+            1,
+            0x123456789abcdef,
+            i64::MAX,
+        ] {
+            let x = Word(v).raw();
+            assert_eq!(Limbs::store(x).unwrap().raw(), x);
+        }
+        for n in [512usize, 1024] {
+            let want: alloc::vec::Vec<_> = (0..n).map(|i| i.wrapping_mul(22571) as i16).collect();
+            let mut buf: alloc::vec::Vec<_> = want
+                .iter()
+                .map(|&x| Limbs::store(i128::from(x) << 64).unwrap())
+                .collect();
+            buf.push([1234; 4]);
+            let (left, s2) = compact_left(&mut buf[..n]).unwrap();
+            s2.fill(-1);
+            assert_eq!(left, &want[..]);
+            assert_eq!(buf[n], [1234; 4]);
+        }
+        let mut bad = [Limbs::store(32768i128 << 64).unwrap()];
+        assert_eq!(compact_left(&mut bad), Err(Error::Overflow));
+    }
+
     #[test]
     fn budget_and_errors() {
         assert_eq!(expanded_len(256), Err(Error::Degree));
@@ -264,6 +401,13 @@ mod tests {
             assert_eq!(arrays, 16 * n);
             let budget = arrays + crate::signature_size(n.trailing_zeros()) + 512 + 64 + 41 + 4096;
             assert!(budget <= 24_000);
+            let reused_arrays = n * core::mem::size_of::<Limbs>()
+                + core::mem::size_of_val(&hm[..])
+                + core::mem::size_of_val(&y[..]);
+            assert_eq!(reused_arrays, 12 * n);
+            let reused_budget = budget - arrays + reused_arrays;
+            assert_eq!(reused_budget, if n == 512 { 11523 } else { 18281 });
+            assert!(reused_budget < 20_000);
             assert_eq!(
                 core::mem::size_of_val(&tree[..]),
                 if n == 512 { 67584 } else { 147456 }

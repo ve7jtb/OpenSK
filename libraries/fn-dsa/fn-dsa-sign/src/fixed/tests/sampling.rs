@@ -355,7 +355,7 @@ fn signature_vectors() {
                 &mut reference,
             )
             .unwrap();
-            use signing::Backend::{Compact, Full};
+            use signing::Backend::{Compact, Full, Reused};
             macro_rules! compare {
                 ($t:ty,$variant:ident,$len:expr,$lane:ty) => {{
                     let mut sig = vec![0; reference.len()];
@@ -392,6 +392,7 @@ fn signature_vectors() {
             let packed = compare!(Q32, Full, len, Q32);
             assert_eq!(packed, compare!(Q64, Full, len, Q64));
             assert_eq!(packed, compare!(compact::Word, Compact, n, Q32));
+            assert_eq!(packed, compare!(compact::Limbs, Reused, n, Q32));
         }
     }
 }

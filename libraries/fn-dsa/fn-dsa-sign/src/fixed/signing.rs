@@ -56,6 +56,7 @@ pub(super) fn prepare<T: Lane>(
 pub(super) enum Backend<'a, T> {
     Full(&'a mut [T]),
     Compact(&'a mut [compact::Word]),
+    Reused(&'a mut [compact::Limbs]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,16 +120,40 @@ pub(super) fn sign<T: Lane>(
     sh.extract(&mut seed[..40]);
     let hm = &mut tmp[..n];
     let expanded = match &backend {
-        Backend::Compact(_) => expand(basis)?,
+        Backend::Compact(_) | Backend::Reused(_) => expand(basis)?,
         Backend::Full(_) => vec![],
     };
-    let mut z0 = vec![0; n];
+    let separate = if matches!(&backend, Backend::Reused(_)) {
+        0
+    } else {
+        n
+    };
+    let mut z0 = vec![0; separate];
     let mut z1 = vec![0; n];
-    let mut s2 = vec![0; n];
+    let mut s2 = vec![0; separate];
     for counter in 0..27 {
         seed[40] = counter;
         let mut s = Sampler::new(n, &seed)?;
         let accepted = match &mut backend {
+            Backend::Reused(work) => {
+                let ok = compact::reused_candidate(
+                    &mut s,
+                    basis,
+                    &expanded,
+                    &mu,
+                    sig,
+                    compact::Reused {
+                        work,
+                        point: hm,
+                        z1: &mut z1,
+                    },
+                )?;
+                // Copy for the host trace only after the attempt has completed.
+                if ok {
+                    z0.extend_from_slice(&work.as_flattened()[..n]);
+                }
+                ok
+            }
             Backend::Compact(work) => compact::candidate(
                 &mut s,
                 basis,
