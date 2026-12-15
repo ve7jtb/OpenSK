@@ -345,6 +345,70 @@ sampler and nested frames. Interleaved SHAKE previously added
 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
+### On-device key expansion and signing on Cortex-M3
+
+From `libraries/fn-dsa/fn-dsa-sign`, run
+`python3 tools/qemu/pipeline.py`. Use **public fixtures only**.
+The firmware transmits test key material over UART for comparison.
+It runs on QEMU MPS2 AN385 with a 20,000-byte SRAM limit. The host
+supplies a seed selector and benchmark controls. Each boot generates
+a pair, expands the encoded keys in the guest, locks the slot read-only
+and signs the test message. The host produces its oracle data afterward.
+
+The `fixed::expansion::expand` API consumes the 16n-byte compact
+keygen arena. It expects the encoded pair at byte offset 8n and a
+disjoint, aligned, writable key slot. Decoding reconstructs G, checks
+the public key and its hash, and writes f, g, F and G into the first
+4n bytes of the slot. The expansion computes 16 blocks of FFT bins.
+For each input column it evaluates the selected side of the first
+four butterflies and then the remaining stages within each block.
+This preserves reference rounding while avoiding four full spectra.
+The inverse transform occupies 12n bytes. The four blocks and one
+column use another 3n + 384 bytes. The stored key contains the basis,
+n Q8.56 coefficients of L and n/2 Q24.40 coefficients of D00.
+The expansion clears the arena and also clears the slot and hashes
+on error. The caller must discard any incomplete slot.
+
+The guest derives the digest and signing seed from the returned
+hashes, context, message and deterministic test randomness. The
+signer runs the full three or four attempts. Stage timings exclude
+UART transfers, stack fill and MPU reconfiguration. Expansion time
+includes decoding, validation, packing, scratch clearing and message
+preparation. The timer counts virtual instructions at eight ns each.
+The three-phase column is the median of per-seed time sums.
+
+| Degree | Keygen ms | Expansion ms | Sign ms | Three phases ms |
+|---|---:|---:|---:|---:|
+| 512 | 498.05 | 119.91 | 2,914.06 | 3,532.05 |
+| 1024 | 1,664.14 | 244.75 | 8,740.91 | 10,650.29 |
+
+| Degree | Slot bytes | Static RAM | Keygen peak | Expansion peak | Sign peak | Remaining |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 | 8,192 | 8,384 | 9,616 | 9,792 | 10,016 | 9,984 |
+| 1024 | 16,384 | 16,576 | 17,808 | 17,984 | 18,208 | 1,792 |
+
+The linked image uses 185,477 bytes of code and constants. All
+phases pay for the same arena, input block, report and guard. The
+peak stacks were 1,232, 1,408 and 1,632 bytes respectively. Separate
+block-entry stack-pointer traces confirmed the peaks and detected
+four untouched bytes during signing without interrupts.
+
+QEMU 11.1.4 ran eight distinct seeds per degree, with SysTick off
+and on and a second stack fill for seed 1. Times use the eight
+SysTick-off samples with the primary fill. Peaks cover all 36 boots.
+The runner checks the initial key-slot protection, SRAM boundary,
+stack guard and post-expansion write lock separately. It compares
+all keys, digests, signing seeds and signatures with the host
+implementation and runs the independent verifier with wrong-message
+controls. The expansion tests also check corrupted headers, hashes
+and public keys.
+
+The slot models directly writable nonvolatile storage using a
+separate MPU region. It consumes no bytes from the SRAM window.
+There is no simulation of erase granularity, write latency, power
+loss or retention across resets. The experiment does not establish
+physical card latency, safe provisioning or side-channel resistance.
+
 ### Compact key generation on Cortex-M3
 
 From `libraries/fn-dsa/fn-dsa-sign`, run
@@ -447,8 +511,8 @@ The signing test uses the guest pairs and expands them on the host.
 The first pair for each degree also signs in QEMU with its 8,192 or
 16,384 byte read-only expanded key. The independent Python verifier
 checks guest and host signatures and rejects wrong messages. Timing
-and RAM above exclude expansion, persistence and signing. A combined
-on-card key provisioning path remains unmeasured.
+and RAM above exclude expansion, persistence and signing. The integrated benchmark above measures the guest computation
+and models the nonvolatile key slot separately.
 
 ### Bare-metal Cortex-M3 benchmark for SLC38IMA800A8
 

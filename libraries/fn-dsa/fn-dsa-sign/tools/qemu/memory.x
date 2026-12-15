@@ -16,6 +16,10 @@ params = key + 16 * degree;
 mode = params + 104;
 ASSERT(mode + 4 <= ORIGIN(INPUT) + LENGTH(INPUT), "fixture too large")
 sig_size = baseline || compact ? (degree == 512 ? 2242 : 4162) : (degree == 512 ? 666 : 1280);
+expanded_bytes = 16 * degree;
+slot_access = degree == 512 ? 0x13020019 : 0x1302001b;
+signed_output = workspace + 12 * degree;
+signed_bytes = degree == 512 ? 666 : 1280;
 top = ORIGIN(RAM) + LENGTH(RAM);
 
 SECTIONS {

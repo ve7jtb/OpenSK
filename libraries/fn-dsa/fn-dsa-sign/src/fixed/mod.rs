@@ -5,6 +5,7 @@
 
 mod arithmetic;
 pub mod compact;
+pub mod expansion;
 mod gaussian;
 pub use gaussian::Sampler;
 mod reconstruct;
@@ -26,6 +27,7 @@ pub enum Error {
     InvalidSigma,
     RetryLimit,
     ScratchTooSmall,
+    InvalidKey,
 }
 
 /// Signed 64.64 reference value.

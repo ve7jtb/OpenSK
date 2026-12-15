@@ -11,7 +11,9 @@ use fn_dsa_kgen::{CryptoRng, RngCore, RngError};
 #[path = "../fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
-#[cfg(feature = "compact_bench")]
+#[cfg(feature = "pipeline")]
+core::arch::global_asm!(".set PIPELINE,1", include_str!("boot.S"), options(raw));
+#[cfg(all(feature = "compact_bench", not(feature = "pipeline")))]
 core::arch::global_asm!(".set KEYGEN,1", include_str!("boot.S"), options(raw));
 #[cfg(not(feature = "compact_bench"))]
 core::arch::global_asm!(
@@ -73,4 +75,53 @@ pub unsafe extern "C" fn bench(n: usize, _: *const u8, ram: *mut u8, inputs: *co
         }
     }
     1
+}
+
+// SAFETY: The compact linker layout provides one 16n-byte arena,
+// a disjoint 104-byte input block and a writable 16n-byte slot.
+#[cfg(feature = "pipeline")]
+#[no_mangle]
+pub unsafe extern "C" fn expand_guest(
+    n: usize,
+    key: *mut u64,
+    ram: *mut u64,
+    inputs: *mut [u8; 104],
+) -> u32 {
+    let random = 255 - (*inputs)[0];
+    let arena = slice::from_raw_parts_mut(ram, 2 * n);
+    let slot = slice::from_raw_parts_mut(key, 2 * n);
+    if fn_dsa_sign::fixed::expansion::expand(arena, slot, &mut *inputs).is_err() {
+        return 0;
+    }
+    prepare_message(&mut *inputs, random);
+    1
+}
+
+// Use the same public message, context and deterministic signing randomness
+// as signature_vectors. No digest or signing seed is supplied by the host.
+#[cfg(feature = "pipeline")]
+#[inline(never)]
+fn prepare_message(inputs: &mut [u8; 104], random: u8) {
+    use fn_dsa_sign::{compute_mu, DomainContext, HASH_ID_RAW};
+    let (hv, hs) = inputs.split_at_mut(64);
+    let mu = compute_mu(hv, &DomainContext(b"kat"), &HASH_ID_RAW, b"OpenSK probe");
+    let mut sh = fn_dsa_comm::shake::SHAKE256::new();
+    sh.inject(hs);
+    sh.inject(&mu);
+    sh.inject(&[random; 40]);
+    sh.flip();
+    sh.extract(hs);
+    hv.copy_from_slice(&mu);
+}
+
+// SAFETY: Region 1 is now read-only. The previous phase wiped the arena.
+#[cfg(feature = "pipeline")]
+#[no_mangle]
+pub unsafe extern "C" fn sign_guest(
+    n: usize,
+    key: *const u8,
+    ram: *mut u8,
+    inputs: *const u8,
+) -> u32 {
+    fixture::sign(n, key, ram, inputs)
 }

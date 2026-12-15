@@ -62,6 +62,10 @@ Reset:
     dsb
     isb
 
+    .ifdef PIPELINE
+    cmp r5, #7
+    beq normal
+    .endif
     // Negative controls. A valid run must fault on these stores.
     cmp r5, #4
     blo normal
@@ -102,6 +106,48 @@ normal:
     subs r2, #1
     bne 4b
 
+    .ifdef PIPELINE
+    mov r10, r5
+    mov.w r8, #0
+phase:
+    // Keep the arena and input block. Reset the stack watermark,
+    // interrupt counters and timer between operations.
+    ldr r0, =stack_floor
+    ldr r2, =0xa5a5a5a5
+    tst r10, #2
+    it ne
+    mvnne r2, r2
+phase_fill:
+    str r2, [r0], #4
+    cmp r0, sp
+    blo phase_fill
+    mov r5, r10
+    ldr r4, =report
+    movs r0, #0
+    str r0, [r4, #8]
+    str r0, [r4, #12]
+    // Region 1 exposes exactly the emulated key slot during expansion.
+    // Remove write access before entering the signer.
+    ldr r0, =0xe000ed98
+    movs r1, #1
+    str r1, [r0]
+    ldr r2, =slot_access
+    cmp r8, #1
+    it ne
+    eorne r2, r2, #0x05000000
+    dsb
+    str r2, [r0, #8]
+    dsb
+    isb
+    cmp r8, #2
+    bne phase_ready
+    cmp r10, #7
+    bne phase_ready
+    ldr r0, =key
+    str r1, [r0]
+    b Fault
+phase_ready:
+    .endif
     ldr r4, =report
     ldr r6, =0x40000000        // 32-bit timer 0, 25 MHz
     ldr r7, =0xe000e010        // SysTick
@@ -123,11 +169,31 @@ normal:
     ldr r2, =workspace
     ldr r3, =inputs
     ldr r5, [r6, #4]
+    .ifdef PIPELINE
+    cmp r8, #1
+    beq expand_phase
+    bhi sign_phase
     bl bench
+    b measured
+expand_phase:
+    bl expand_guest
+    b measured
+sign_phase:
+    bl sign_guest
+measured:
+    .else
+    bl bench
+    .endif
     ldr r1, [r6, #4]
     cpsid i
     movs r2, #0
     str r2, [r7]
+    .ifdef PIPELINE
+    str r2, [r6]
+    ldr r3, =0xe000ed04
+    mov.w r12, #0x02000000
+    str r12, [r3]              // clear any pending SysTick
+    .endif
     cmp r0, #1
     bne Fault
     subs r5, r5, r1
@@ -136,6 +202,13 @@ normal:
     // Check the scratch wipe up to the output and stack restoration.
     ldr r0, =workspace
     ldr r1, =signature
+    .ifdef PIPELINE
+    cmp r8, #1
+    it eq
+    ldreq r1, =inputs
+    it hi
+    ldrhi r1, =signed_output
+    .endif
 6:  ldr r2, [r0], #4
     cmp r2, #0
     bne Fault
@@ -160,10 +233,19 @@ normal:
     str r0, [r4, #24]
     ldr r0, =degree
     str r0, [r4, #28]
+    .ifdef PIPELINE
+    ldr r0, =0x4e45474b       // KGEN
+    cmp r8, #1
+    it eq
+    ldreq r0, =0x44505845     // EXPD
+    it hi
+    ldrhi r0, =0x4e474953     // SIGN
+    .else
     .ifdef KEYGEN
     ldr r0, =0x4e45474b       // KGEN
     .else
     ldr r0, =0x4e474953       // SIGN
+    .endif
     .endif
     str r0, [r4]
     mov r0, r4
@@ -171,6 +253,23 @@ normal:
     bl transmit
     ldr r0, =signature
     ldr r1, =sig_size
+    .ifdef PIPELINE
+    cmp r8, #1
+    blo send_pair
+    bhi send_signature
+    ldr r0, =key
+    ldr r1, =expanded_bytes
+    bl transmit
+    ldr r0, =inputs
+    movs r1, #104
+send_pair:
+    bl transmit
+    add.w r8, r8, #1
+    b phase
+send_signature:
+    ldr r0, =signed_output
+    ldr r1, =signed_bytes
+    .endif
     bl transmit
     b shutdown
 

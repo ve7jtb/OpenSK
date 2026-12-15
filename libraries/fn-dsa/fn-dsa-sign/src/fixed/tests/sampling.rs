@@ -422,6 +422,49 @@ fn signature_vectors() {
             let sk = SigningKeyStandard::decode(&key).unwrap();
             let basis = [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]];
             let stream = signing::expand_stream(basis).unwrap();
+            let mut arena = vec![u64::MAX; 2 * n];
+            let mut slot = vec![0u64; 2 * n];
+            let mut hashes = [0u8; 104];
+            let mut pair = key.clone();
+            pair.extend_from_slice(&pk);
+            for (dst, chunk) in arena[n..].iter_mut().zip(pair.chunks(8)) {
+                let mut word = [0u8; 8];
+                word[..chunk.len()].copy_from_slice(chunk);
+                *dst = u64::from_ne_bytes(word);
+            }
+            crate::fixed::expansion::expand(&mut arena, &mut slot, &mut hashes).unwrap();
+            assert!(arena.iter().all(|&x| x == 0));
+            assert_eq!(&hashes[..64], &sk.hashed_vrfy_key);
+            assert_eq!(&hashes[64..], &sk.hashed_sign_key);
+            for (x, y) in slot[..n / 2]
+                .iter()
+                .flat_map(|x| x.to_ne_bytes())
+                .zip(basis.iter().flat_map(|p| p.iter()))
+            {
+                assert_eq!(x as i8, *y);
+            }
+            assert!(slot[n / 2..]
+                .iter()
+                .zip(&stream)
+                .all(|(&x, &y)| x as i64 == y));
+            if i == 1 {
+                for pos in [0, key.len() - 1, key.len()] {
+                    arena.fill(0);
+                    for (j, &byte) in pair.iter().enumerate() {
+                        let mut word = arena[n + j / 8].to_ne_bytes();
+                        word[j % 8] = byte ^ u8::from(j == pos);
+                        arena[n + j / 8] = u64::from_ne_bytes(word);
+                    }
+                    slot.fill(u64::MAX);
+                    hashes.fill(0xff);
+                    assert_eq!(
+                        crate::fixed::expansion::expand(&mut arena, &mut slot, &mut hashes),
+                        Err(crate::fixed::Error::InvalidKey)
+                    );
+                    assert!(arena.iter().chain(&slot).all(|&x| x == 0));
+                    assert_eq!(hashes, [0; 104]);
+                }
+            }
             let mu = crate::compute_mu(&sk.hashed_vrfy_key, &ctx, &crate::HASH_ID_RAW, msg);
             let mut sh = crate::SHAKE256::new();
             sh.inject(&sk.hashed_sign_key);
@@ -430,7 +473,7 @@ fn signature_vectors() {
             sh.flip();
             let mut seed = [0; 40];
             sh.extract(&mut seed);
-            if i == 1 {
+            if i == 1 || (i <= 8 && std::env::var_os("FN_DSA_QEMU_KEYS").is_some()) {
                 if let Some(dir) = std::env::var_os("FN_DSA_ARM_FIXTURES") {
                     let mut data = vec![];
                     for poly in basis {
@@ -443,11 +486,12 @@ fn signature_vectors() {
                     data.extend_from_slice(&mu);
                     data.extend_from_slice(&seed);
                     data.extend_from_slice(&pk);
-                    std::fs::write(
-                        std::path::Path::new(&dir).join(std::format!("fixture-{n}")),
-                        data,
-                    )
-                    .unwrap();
+                    let file = if i == 1 {
+                        std::format!("fixture-{n}")
+                    } else {
+                        std::format!("fixture-{n}-{i}")
+                    };
+                    std::fs::write(std::path::Path::new(&dir).join(file), data).unwrap();
                 }
             }
             let count = if n == 512 { 3 } else { 4 };

@@ -12,7 +12,7 @@ from pathlib import Path
 import bench as b
 
 
-def compile_generators(work, out):
+def compile_generators(work, out, pipeline=False):
     crate = b.prepare(work)
     shutil.copy(b.SIGN / "tools/qemu/keygen.rs", crate / "tools/qemu")
     with (crate / "Cargo.toml").open("a") as manifest:
@@ -27,18 +27,21 @@ test = false
 """)
     cargo = crate / "Cargo.toml"
     cargo.write_text(cargo.read_text().replace(
-        "[features]", '[features]\ncompact_bench = ["fn-dsa-kgen/experimental_compact"]'
+        "[features]", '[features]\ncompact_bench = ["fn-dsa-kgen/experimental_compact"]\npipeline = ["compact_bench"]'
     ))
-    for name in ("reference", "compact"):
+    for name in (("pipeline",) if pipeline else ("reference", "compact")):
         features = "experimental_fixed,div_emu,sqrt_emu"
         if name == "compact":
             features += ",compact_bench"
+        if pipeline:
+            features += ",pipeline"
+        layout = "compact" if pipeline else name
         for n in (1024, 512):
             subprocess.run([
                 "cargo", b.CROSS, "rustc", "--offline", "--locked", "--release",
                 "-Zbuild-std=core,alloc", "--target", b.TARGET, "--bin", "keygen",
                 "--features", features, "--", "-C", f"link-arg=--defsym=degree={n}",
-                "-C", f"link-arg=--defsym=kg_{name}=1", "-C", "link-arg=-Ttools/qemu/memory.x",
+                "-C", f"link-arg=--defsym=kg_{layout}=1", "-C", "link-arg=-Ttools/qemu/memory.x",
             ], cwd=crate, check=True)
             shutil.copy(crate / "target" / b.TARGET / "release/keygen", out / f"{name}-{n}.elf")
 
