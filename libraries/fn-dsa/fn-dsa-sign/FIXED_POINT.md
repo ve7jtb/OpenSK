@@ -274,19 +274,23 @@ Do not reuse this test domain for credential deployment.
 
 For each scalar, evaluate 64 proposals. Each uses the original ten-byte
 base draw and an eight-byte big-endian acceptance draw. Select the first
-success by mask. A 96-bit reciprocal scale and one masked correction reduce
-the exponent modulo the Q64 ln(2) constant, then
-six power-of-two shifts implement the saturated exponent adjustment.
+success by mask. The top 24 bits of the bounded 72-bit exponent
+and a 25-bit reciprocal give a quotient estimate at most one low.
+One masked correction with the full exponent recovers the exact Q64
+remainder. The last eleven proposal cutoffs fit in one limb. Scan them
+all and mask the subtotal when the 79-bit input exceeds that limb.
 The proposal loop keeps drawing after success. If none succeeded, carry
 a placeholder through the remaining work and reject the entire candidate.
 The scalar oracle compares the arithmetic, first success and exact stream
-position after 1,152 bytes per draw. Reads are grouped into eight batches
-of eight proposals. Evaluate the same Horner polynomial across eight
-independent remainders at each coefficient. The final masked selection
+position after 1,152 bytes per draw. The Arm microcontroller path uses
+16 batches of four with six masked fixed-distance shifts. AArch64
+and x86-64 use eight batches of eight and a native shift by the
+clamped exponent. Both overwrite remainders with thresholds once the
+Horner chains have consumed them. The final masked selection
 visits proposals in stream order, including those after the first success.
 Keep the random acceptance words in the input block and store the signed
 proposals in i8 (range -18 through 19). The scalar oracle checks all
-eight cutoffs in each batch against individual wide calculations. The sampler computes the rounded fractional square
+cutoffs in each batch against individual wide calculations. The sampler computes the rounded fractional square
 once per scalar. The remaining terms in the expanded square are even
 integers in Q64 units, preserving ties to even. The shared SHAKE256 PRNG
 serializes 17 little-endian lanes per refill. The generic SHAKE extractor
@@ -323,16 +327,18 @@ incrementally.
 | Signature | 666 | 1,280 |
 | Sampler, mu and domain-separated input allowances | 625 | 625 |
 | Provisional stack plus checkpoint frames | 4,496 | 4,496 |
-| Additional allowance for scalar and threshold frames | 512 | 512 |
-| **Modeled signing RAM** | **12,443** | **19,201** |
-| Headroom below 20,000 | 7,557 | 799 |
+| Additional allowance for scalar and threshold frames | 200 | 200 |
+| **Modeled signing RAM** | **12,131** | **18,889** |
+| Headroom below 20,000 | 7,869 | 1,111 |
 
-The 952-byte attempt frame includes sampler storage. The model also
-charges the sampler allowance separately for conservatism. The recursive
-walk frame was 80 bytes. The nested scalar and threshold frames used 472 + 304
-bytes on thumbv7m and 464 + 296 bytes on thumbv7em. The model charges
-the larger increase over the original 176 + 88 bytes separately, retaining
-the 4 KiB general stack allowance. This adds 432 bytes over b3b806c.
+Borrowing the sampler directly inside its Result reduced the attempt
+frame from 952 to 584 bytes on both Arm builds. The nested scalar and
+threshold frames dropped from 472 + 304 to 288 + 176 bytes on thumbv7m
+and from 464 + 296 to 280 + 176 bytes on thumbv7em. Together these
+three frames shrank by 680 and 672 bytes respectively. The model retains
+the full 4 KiB stack and separate sampler allowance. Only scalar and
+threshold growth over the original 176 + 88 bytes is charged separately,
+so the modeled saving is 312 bytes for either degree.
 The streamed target frame was 160 bytes, outside the scalar call chain.
 These per-function measurements cannot establish a peak for the linked
 firmware. Validate stack and interrupt headroom on the physical target.
@@ -350,39 +356,42 @@ rows use the native build. Host results do not predict SC300 latency.
 
 | Backend | 512 | 1024 |
 |---|---:|---:|
-| Native binary64 | 145 / 162 | 285 / 414 |
-| Emulated binary64 | 1,612 / 1,789 | 3,420 / 3,653 |
-| Q64.64 | 2,765 / 2,892 | 6,570 / 6,808 |
-| Q32.64 | 2,767 / 2,857 | 6,717 / 7,151 |
-| Compact | 1,460 / 1,571 | 4,754 / 5,037 |
-| Compact with reuse | 1,510 / 1,629 | 4,783 / 4,977 |
-| Regenerated tree | 6,377 / 6,626 | 21,761 / 22,303 |
-| Streamed filter | 6,685 / 6,918 | 22,610 / 23,244 |
-| Cached streamed filter | 3,290 / 3,396 | 10,338 / 10,569 |
-| Scheduled baseline (b3b806c, rerun) | 22,260 / 23,191 | 76,423 / 78,469 |
-| Scheduled optimized | 18,699 / 19,097 | 64,570 / 65,887 |
+| Native binary64 | 141 / 168 | 287 / 349 |
+| Emulated binary64 | 1,597 / 1,697 | 3,452 / 3,589 |
+| Q64.64 | 2,767 / 2,874 | 6,547 / 6,847 |
+| Q32.64 | 2,800 / 2,917 | 6,621 / 7,098 |
+| Compact | 1,533 / 1,628 | 4,887 / 5,015 |
+| Compact with reuse | 1,514 / 1,630 | 4,837 / 5,048 |
+| Regenerated tree | 6,460 / 6,726 | 21,985 / 22,755 |
+| Streamed filter | 6,775 / 6,943 | 22,836 / 23,605 |
+| Cached streamed filter | 3,371 / 3,472 | 10,327 / 10,658 |
+| Scheduled baseline (e970880, rerun) | 18,846 / 19,596 | 66,226 / 68,221 |
+| Scheduled, eight proposals per batch | 18,306 / 18,726 | 63,928 / 64,684 |
+| Scheduled, four per batch forced on Mac | 20,625 / 20,984 | 70,740 / 71,997 |
 
-Median scheduled signing time fell 16.0% for 512 and 15.5% for 1024.
-Both scheduled rows use the same three or four full attempts. Other
-backends stop on success. These are separate host runs subject to
-timing variation. An earlier optimized run gave 19,659 and 68,746 µs.
+The native Mac scheduled median fell 2.9% and 3.5% respectively.
+All scheduled rows use three or four complete attempts. Other backends
+stop on success. These are separate runs subject to timing variation.
+Forcing WIDE to false in a scratch build exercises the lower-stack
+microcontroller algorithm on the same host. It was slower there.
+Device timing is unknown.
 
 The Gaussian benchmark times 27 groups of 2n scalar calls after one
 warm-up group, including SHAKE draws and all 64 proposals. Values are
-nanoseconds per scalar (median / p95 of group averages). The baseline
-uses the same benchmark added to b3b806c.
+nanoseconds per scalar (median / p95 of group averages).
 
 | Gaussian sampling | 512 | 1024 |
 |---|---:|---:|
-| Scalar threshold evaluation | 3,895 / 4,049 | 3,904 / 3,998 |
-| Eight parallel threshold evaluations | 2,923 / 3,082 | 2,952 / 3,044 |
+| Baseline e970880 | 2,906 / 3,004 | 2,873 / 2,970 |
+| Eight per batch | 2,706 / 2,849 | 2,755 / 2,813 |
+| Four per batch forced on Mac | 3,295 / 3,524 | 3,157 / 3,292 |
 
 The streamed filter, first compact target and reconstruction split negacyclic products
 at the public wrap index. Reconstruction multiplies widened i32 inputs
 and accumulates each pair in i64. Tests compare direct convolution,
 including rejection, and exercise exact packing capacity and one-bit
 overflow. All 517 vectors retained the baseline bytes across all three
-release profiles, including the forced late selections.
+release profiles and the forced four-proposal build, including late selections.
 
 ### Gaussian distribution and retry budget
 
@@ -467,7 +476,9 @@ every signature and rejected every wrong-message control.
 
 ### Side-channel assessment for public fixtures
 
-**Keep this experimental.** On both Arm targets the batched threshold
+**Keep this experimental.** The native AArch64 and x86-64 shift uses
+a data-dependent count. Validate latency and leakage on each CPU before
+considering protected use. On both Arm microcontroller targets the batched threshold
 helper had two conditional back edges for fixed loop bounds. The proposal
 and batch loops likewise used fixed trip counts. The first build optimized the masked copy into a
 skip on rejection. After making the mask opaque with core::hint::black_box,

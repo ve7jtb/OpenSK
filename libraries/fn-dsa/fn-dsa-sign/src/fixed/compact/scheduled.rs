@@ -156,11 +156,14 @@ pub(in crate::fixed) fn attempts(
     let n = hm.len();
     let mut found = false;
     for counter in 0..attempt_count(n) {
-        let mut s = Sampler::scheduled(n, seed, counter)?;
+        // Borrow the sampler inside its Result to avoid a second
+        // sampler-sized return slot in the enclosing attempt frame.
+        let mut state = Sampler::scheduled(n, seed, counter);
+        let s = state.as_mut().map_err(|err| *err)?;
         let mut nonce = [0; 40];
         s.next_bytes(&mut nonce);
         let filled = point(&nonce, mu, hm);
-        sample_into_work(&mut s, basis[0], Source::Cached(key, basis[2]), hm, z1, t)?;
+        sample_into_work(s, basis[0], Source::Cached(key, basis[2]), hm, z1, t)?;
         let (z0, s2) = compact_left(t)?;
         let short = super::super::reconstruct(basis, [z0, z1], hm, s2)?;
         let fits = pack(s2, z1, sig.len() - 41);
@@ -200,9 +203,9 @@ mod tests {
             let arrays = n * (core::mem::size_of::<Limbs>() + 4);
             // 512 sampler allowance, mu, seed with domain/counter, 4 KiB
             // general stack, checkpoint frames and the measured worst-case
-            // combined scalar and threshold frame growth (264 to 776 bytes).
-            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 512;
-            assert_eq!(budget, if n == 512 { 12443 } else { 19201 });
+            // combined scalar and threshold frame growth (264 to 464 bytes).
+            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 200;
+            assert_eq!(budget, if n == 512 { 12131 } else { 18889 });
             assert!(budget < 20000);
             let mut reference = vec![0; size];
             for i in 0..8 {
