@@ -12,7 +12,7 @@ pub(in crate::fixed) fn attempt_count(n: usize) -> u8 {
     }
 }
 
-// Fixed SHAKE draw count. Scan every output slot, including after the
+// Fixed SHAKE draw count. Scan public destination ranges, including after the
 // polynomial fills. Underfill invalidates the attempt, never the next nonce.
 #[inline(never)]
 fn point(nonce: &[u8; 40], mu: &[u8; 64], hm: &mut [u16]) -> bool {
@@ -31,7 +31,13 @@ fn point(nonce: &[u8; 40], mu: &[u8; 64], hm: &mut [u16]) -> bool {
         let v = u16::from_le_bytes(b);
         let take = v < 61445;
         let x = (v % 12289) & 0u16.wrapping_sub(u16::from(take));
-        for (i, d) in hm.iter_mut().enumerate() {
+        // After j words at most j slots can be occupied. At most n/2
+        // discards are possible in any successful 3n/2-word transcript.
+        // Keep scanning even after underfill becomes inevitable.
+        let start = j.saturating_sub(hm.len() / 2);
+        let end = (j + 1).min(hm.len());
+        for (offset, d) in hm[start..end].iter_mut().enumerate() {
+            let i = start + offset;
             *d |= x & 0u16.wrapping_sub(u16::from(i == count));
         }
         count += usize::from(take);
@@ -40,7 +46,7 @@ fn point(nonce: &[u8; 40], mu: &[u8; 64], hm: &mut [u16]) -> bool {
 }
 
 // Use the old z1 buffer as a staging area after reconstruction. Emit
-// every codeword across all public destinations. At most 15 bits plus
+// each codeword across its public range. At most 15 bits plus
 // a 15-bit shift fit in two consecutive 16-bit words.
 #[inline(never)]
 fn pack(s2: &[i16], words: &mut [i16], bytes: usize) -> bool {
@@ -57,7 +63,13 @@ fn pack(s2: &[i16], words: &mut [i16], bytes: usize) -> bool {
         let high = (mag >> 7) & 7;
         let code = (u32::from(v < 0) | ((mag & 127) << 1) | (1 << (8 + high))) << (pos & 15);
         let at = pos >> 4;
-        for (i, d) in words.iter_mut().enumerate() {
+        // Earlier and later codewords each require at least nine bits.
+        // These limits only depend on the public index and degree. An
+        // overflowing encoding is discarded after the complete scan.
+        let start = 9 * j / 16;
+        let end = (bytes * 8 - 9 * (s2.len() - j - 1)).div_ceil(16);
+        for (offset, d) in words[start..end].iter_mut().enumerate() {
+            let i = start + offset;
             let lo = -i16::from(i == at);
             let hi = -i16::from(i == at + 1);
             *d |= (lo & code as i16) | (hi & (code >> 16) as i16);
@@ -187,9 +199,10 @@ mod tests {
             let mut sig = vec![0; size];
             let arrays = n * (core::mem::size_of::<Limbs>() + 4);
             // 512 sampler allowance, mu, seed with domain/counter, 4 KiB
-            // general stack and separately charged checkpoint frames.
-            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400;
-            assert_eq!(budget, if n == 512 { 11931 } else { 18689 });
+            // general stack, checkpoint frames and the measured worst-case
+            // scalar frame increase (176 to 256 bytes) for batched draws.
+            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 80;
+            assert_eq!(budget, if n == 512 { 12011 } else { 18769 });
             assert!(budget < 20000);
             let mut reference = vec![0; size];
             for i in 0..8 {
@@ -216,6 +229,23 @@ mod tests {
                 assert_eq!(sig, reference);
                 input.fill(0);
                 input[n - 1] = i16::MIN;
+                assert!(!pack(&input, &mut words, size - 41));
+            }
+            // Consume the full high-bit budget at either edge. The
+            // final bit must fit exactly, and one more must fail.
+            reference[1..41].fill(7);
+            let spare = (size - 41) * 8 - 9 * n;
+            for reverse in [false, true] {
+                input.fill(0);
+                input[..spare].fill(-128);
+                if reverse {
+                    input.reverse();
+                }
+                assert!(pack(&input, &mut words, size - 41));
+                assert!(crate::codec::comp_encode(&input, &mut reference[41..]));
+                select(&mut sig, reference[0], &[7; 40], &words, true);
+                assert_eq!(sig, reference);
+                input[if reverse { 0 } else { n - 1 }] = 128;
                 assert!(!pack(&input, &mut words, size - 41));
             }
             let mut work = vec![[1; 4]; n];

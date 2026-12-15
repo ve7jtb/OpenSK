@@ -248,11 +248,16 @@ fn sample_into_work<T: Lane>(
         if k % 16 == 0 {
             fn_dsa_comm::progress();
         }
-        let mut sum = 0i64;
-        for (j, &x) in hm.iter().enumerate() {
-            let p = i64::from(x) * i64::from(f[k.wrapping_sub(j) & (n - 1)]);
-            sum += if j > k { -p } else { p };
-        }
+        // The two contiguous halves have opposite negacyclic signs.
+        let dot = |h: &[u16], a: &[i8]| {
+            h.iter()
+                .zip(a.iter().rev())
+                .map(|(&x, &y)| i64::from(i32::from(x) * i32::from(y)))
+                .sum::<i64>()
+        };
+        let (h0, h1) = hm.split_at(k + 1);
+        let (f0, f1) = f.split_at(k + 1);
+        let sum = dot(h0, f0) - dot(h1, f1);
         let scaled = i128::from(sum) << 64;
         t[k] = T::store(if matches!(expanded, Source::Cached(..)) {
             stream::div_q(scaled)

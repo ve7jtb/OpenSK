@@ -12,13 +12,11 @@ fn product(a: u128, b: u64) -> u128 {
     q + u128::from((r > (1 << 63)) | ((r == (1 << 63)) & (q & 1 != 0)))
 }
 
-// The table has 18 rows, so |delta| <= 19. Its square, including the
-// integer part, fits in Q64.64. Only the low limb product loses precision.
-fn square(delta: i128) -> u128 {
-    let x = delta.unsigned_abs();
-    let h = x >> 64;
-    let l = x as u64;
-    (h * h << 64) + 2 * h * u128::from(l) + product(u128::from(l), l)
+// Expand (z - frac)^2 in Q64. The correction to frac_sq is
+// an even integer in these units, preserving ties-to-even rounding.
+// For -18 <= z <= 19 the full result fits in 73 bits.
+fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
+    ((i128::from(z * z) << 64) - i128::from(2 * z) * frac + frac_sq) as u128
 }
 
 // 0 <= x <= 19²/2 in Q64.64, hence x < 2^72. Truncating the
@@ -110,23 +108,27 @@ impl Sampler {
         let dss = ((q >> 1) + ((q >> 1) & q & 1)) as u64;
         fn_dsa_comm::progress();
         let frac = mu & (ONE - 1);
+        let frac_sq = product(frac as u128, frac as u64) as i128;
         let mut chosen = 0i32;
         let mut found = 0i32;
-        for _ in 0..PROPOSALS {
-            let mut bytes = [0; 18];
-            self.next_bytes(&mut bytes);
-            let (base, b, draw) = proposal(&bytes);
-            let z = b + (2 * b - 1) * base;
-            let delta = (i128::from(z) << 64) - frac;
-            let x =
-                product(square(delta), dss) as i128 - i128::from(base * base) * INV_TWO_SIGMA0_SQ;
-            // Reject the whole candidate on any invalid exponent. Continue
-            // drawing to preserve the schedule even after the first success.
-            self.exhausted |= x < 0;
-            let limit = threshold(x.max(0), scale);
-            let accept = -i32::from(draw < limit);
-            chosen |= z & accept & !found;
-            found |= accept;
+        const BATCH: usize = 4;
+        const _: () = assert!(PROPOSALS % BATCH == 0);
+        for _ in 0..PROPOSALS / BATCH {
+            let mut block = [[0u8; 18]; BATCH];
+            self.next_bytes(block.as_flattened_mut());
+            for bytes in &block {
+                let (base, b, draw) = proposal(bytes);
+                let z = b + (2 * b - 1) * base;
+                let x = product(square(z, frac, frac_sq), dss) as i128
+                    - i128::from(base * base) * INV_TWO_SIGMA0_SQ;
+                // Reject the whole candidate on any invalid exponent. Continue
+                // drawing to preserve the schedule even after the first success.
+                self.exhausted |= x < 0;
+                let limit = threshold(x.max(0), scale);
+                let accept = -i32::from(draw < limit);
+                chosen |= z & accept & !found;
+                found |= accept;
+            }
         }
         self.exhausted |= found == 0;
         i32::try_from((mu >> 64) + i128::from(chosen)).map_err(|_| Error::Overflow)
@@ -136,6 +138,17 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expanded_square_matches_wide_multiply() {
+        for frac in [0, 1, 1 << 31, ONE / 2 - 1, ONE / 2, ONE / 2 + 1, ONE - 1] {
+            let frac_sq = product(frac as u128, frac as u64) as i128;
+            for z in -18..=19 {
+                let delta = (i128::from(z) << 64) - frac;
+                assert_eq!(square(z, frac, frac_sq), mul(delta, delta).unwrap() as u128);
+            }
+        }
+    }
+
     #[test]
     fn scheduled_draws_match_scalar_oracle() {
         for n in [512, 1024] {

@@ -689,7 +689,7 @@ impl<const SZ: usize> SHAKE<SZ> {
 #[derive(Clone)]
 pub struct SHAKE256_PRNG {
     sh: SHAKE256,
-    buf: [u8; 136],
+    buf: [u8; SHAKE256::RATE],
     ptr: usize,
 }
 
@@ -710,7 +710,13 @@ impl Drop for SHAKE256_PRNG {
 impl SHAKE256_PRNG {
 
     fn refill(&mut self) {
-        self.sh.extract(&mut self.buf);
+        // The PRNG consumes only whole SHAKE256 rate blocks. After flip
+        // and after each full block the sponge pointer stays at RATE.
+        debug_assert!(self.sh.flipped && self.sh.ptr == SHAKE256::RATE);
+        self.sh.state.process();
+        for (dst, lane) in self.buf.chunks_exact_mut(8).zip(&self.sh.state.0) {
+            dst.copy_from_slice(&lane.to_le_bytes());
+        }
         self.ptr = 0;
     }
 }
@@ -781,6 +787,28 @@ impl PRNG for SHAKE256_PRNG {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prng_rate_boundaries() {
+        for len in [0, 1, 135, 136, 137, 272] {
+            let seed = &[0x6du8; 272][..len];
+            let mut sh = SHAKE256::new();
+            sh.inject(seed);
+            sh.flip();
+            let mut expected = [0u8; 1152];
+            sh.extract(&mut expected);
+            let mut prng = SHAKE256_PRNG::new(seed);
+            let mut actual = [0u8; 1152];
+            prng.next_bytes(&mut actual[..135]);
+            actual[135..137].copy_from_slice(&prng.next_u16().to_le_bytes());
+            prng.next_bytes(&mut actual[137..269]);
+            actual[269..277].copy_from_slice(&prng.next_u64().to_le_bytes());
+            for block in actual[277..].chunks_mut(72) {
+                prng.next_bytes(block);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 
     fn inner_shake<const SZ: usize>(kat: &[&str]) {
         for i in 0..(kat.len() >> 1) {

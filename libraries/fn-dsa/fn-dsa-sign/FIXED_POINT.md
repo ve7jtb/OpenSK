@@ -280,14 +280,24 @@ six power-of-two shifts implement the saturated exponent adjustment.
 The proposal loop keeps drawing after success. If none succeeded, carry
 a placeholder through the remaining work and reject the entire candidate.
 The scalar oracle compares the arithmetic, first success and exact stream
-position after 1,152 bytes per draw.
+position after 1,152 bytes per draw. Reads are grouped into 16 batches
+of four proposals. The sampler computes the rounded fractional square
+once per scalar. The remaining terms in the expanded square are even
+integers in Q64 units, preserving ties to even. The shared SHAKE256 PRNG
+serializes 17 little-endian lanes per refill. The generic SHAKE extractor
+remains the test oracle for mixed reads across rate boundaries.
 
 For valid inputs, run three complete attempts for 512 (counters 0–2)
 and four for 1024 (0–3), even if the first succeeds. The public degree
 determines the count. Each attempt reuses the same buffers.
-Each scans 3n/2 SHAKE words for hash-to-point with
-masked placement, reconstructs every coefficient and scans all packed
-destinations for every codeword. The old z1 buffer stages the signature.
+Each scans 3n/2 SHAKE words for hash-to-point with masked placement and
+reconstructs every coefficient. The point scan at zero-based word j
+covers destinations max(0,j-n/2) through min(j,n-1). Exceeding n/2
+discards guarantees underfill. Encoding reserves at least nine bits
+per earlier and later coefficient, scanning only the public range of
+16-bit words that can hold the current codeword in a valid signature.
+Neither range depends on the acceptance count or encoded position.
+The old z1 buffer stages the signature.
 Masked selection keeps the first valid result. Exhausting all attempts produces
 RetryLimit and a zeroed signature. The caller must handle this failure.
 There is no automatic retry or fallback. The scheduled wrapper wipes the
@@ -308,14 +318,15 @@ incrementally.
 | Signature | 666 | 1,280 |
 | Sampler, mu and domain-separated input allowances | 625 | 625 |
 | Provisional stack plus checkpoint frames | 4,496 | 4,496 |
-| **Modeled signing RAM** | **11,931** | **18,689** |
-| Headroom below 20,000 | 8,069 | 1,311 |
+| Additional allowance for scalar frame growth | 80 | 80 |
+| **Modeled signing RAM** | **12,011** | **18,769** |
+| Headroom below 20,000 | 7,989 | 1,231 |
 
 The 952-byte attempt frame includes sampler storage. The model also
 charges the sampler allowance separately for conservatism. The recursive
-walk frame was 80 bytes. The scheduled scalar frame was 176 bytes on
-both thumbv7m and thumbv7em after the optimization, within the same
-4 KiB general stack allowance. The threshold helper used 88 bytes. No device high-water measurement is available.
+walk frame was 80 bytes. The scheduled scalar frame grew from 176 bytes to
+256 on thumbv7m and 248 on thumbv7em. Charge the larger increase
+separately while retaining the 4 KiB general stack allowance. The threshold helper used 88 bytes. No device high-water measurement is available.
 
 ### Prepared signing benchmark
 
@@ -330,26 +341,30 @@ rows use the native build. Host results do not predict SC300 latency.
 
 | Backend | 512 | 1024 |
 |---|---:|---:|
-| Native binary64 | 154 / 169 | 308 / 365 |
-| Emulated binary64 | 1,674 / 1,737 | 3,674 / 3,798 |
-| Q64.64 | 2,878 / 2,990 | 6,965 / 7,134 |
-| Q32.64 | 2,939 / 3,040 | 7,002 / 7,392 |
-| Compact | 1,692 / 1,748 | 5,514 / 5,711 |
-| Compact with reuse | 1,686 / 1,759 | 5,487 / 5,771 |
-| Regenerated tree | 6,788 / 7,146 | 23,814 / 24,391 |
-| Streamed filter | 7,204 / 7,449 | 24,988 / 25,748 |
-| Cached streamed filter | 3,705 / 3,894 | 11,900 / 12,531 |
-| Previous two attempts (historical) | 17,315 / 17,669 | 44,929 / 45,547 |
-| Three / four attempts before rounding change | 25,646 / 26,445 | 88,259 / 92,502 |
-| Three / four attempts optimized | 24,789 / 25,320 | 85,417 / 86,867 |
+| Native binary64 | 151 / 170 | 301 / 335 |
+| Emulated binary64 | 1,679 / 1,758 | 3,660 / 3,806 |
+| Q64.64 | 2,926 / 3,103 | 7,083 / 9,792 |
+| Q32.64 | 2,987 / 3,127 | 7,136 / 11,819 |
+| Compact | 1,621 / 1,696 | 5,055 / 5,293 |
+| Compact with reuse | 1,580 / 1,659 | 4,988 / 5,282 |
+| Regenerated tree | 6,784 / 6,928 | 23,332 / 23,855 |
+| Streamed filter | 7,275 / 7,521 | 24,868 / 25,336 |
+| Cached streamed filter | 3,690 / 3,808 | 11,608 / 11,861 |
+| Scheduled baseline (97e167c, rerun) | 25,417 / 25,873 | 86,503 / 88,352 |
+| Scheduled optimized | 22,822 / 23,132 | 77,978 / 79,701 |
 
-The compact Q24.40 store now computes round-to-nearest-even with a
-signed floor shift and a carry from the discarded fraction. It retains
-the checked narrowing to i64. Boundary tests compare the generic
-rounding oracle for both signs, ties and overflows. Median time fell
-3.3% at 512 and 3.2% at 1024 versus the same attempt counts before
-this change. These are individual host runs subject to timing variation.
-The extra complete attempts still cost more than the two-attempt version.
+Median scheduled signing time dropped 10.2% for 512 and 9.9% for 1024.
+Both scheduled rows use the same three or four full attempts. The
+comparison backends have variable work and stop on success. The
+floating-point rows include the shared PRNG refill change. Timings are
+individual host runs and will vary.
+
+The compact first target and reconstruction split negacyclic products
+at the public wrap index. Reconstruction multiplies widened i32 inputs
+and accumulates each pair in i64. Tests compare direct convolution,
+including rejection, and exercise exact packing capacity and one-bit
+overflow. All 517 vectors retained the baseline bytes across all three
+release profiles, including the forced late selections.
 
 ### Gaussian distribution and retry budget
 
