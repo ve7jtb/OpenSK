@@ -285,17 +285,23 @@ enum Source<'a> {
 #[inline(never)]
 fn first_target<T: Lane>(f: &[i8], hm: &[u16], t: &mut [T], cached: bool) -> Result<(), Error> {
     let n = t.len();
-    // t1 = hm*f/q. Compute one negacyclic coefficient at a time.
-    for k in 0..n {
+    // t1 = hm*f/q. Share the hash and basis loads across four coefficients.
+    assert_eq!(n % 4, 0);
+    for k in (0..n).step_by(4) {
         if k % 16 == 0 {
             fn_dsa_comm::progress();
         }
-        let scaled = i128::from(super::reconstruct::negacyclic(hm, f, k)) << 64;
-        t[k] = T::store(if cached {
-            stream::div_q(scaled)
-        } else {
-            arithmetic::div(scaled, 12289i128 << 64)?
-        })?;
+        for (dst, value) in t[k..k + 4]
+            .iter_mut()
+            .zip(super::reconstruct::four(hm, f, k))
+        {
+            let scaled = i128::from(value) << 64;
+            *dst = T::store(if cached {
+                stream::div_q(scaled)
+            } else {
+                arithmetic::div(scaled, 12289i128 << 64)?
+            })?;
+        }
     }
     Ok(())
 }

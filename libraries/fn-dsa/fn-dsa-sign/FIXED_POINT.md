@@ -379,17 +379,30 @@ The three-phase column is the median of per-seed time sums.
 
 | Degree | Keygen ms | Expansion ms | Sign ms | Three phases ms |
 |---|---:|---:|---:|---:|
-| 512 | 498.05 | 119.91 | 2,914.06 | 3,532.05 |
-| 1024 | 1,664.14 | 244.75 | 8,740.91 | 10,650.29 |
+| 512 | 498.05 | 119.91 | 2,887.44 | 3,505.44 |
+| 1024 | 1,664.14 | 244.75 | 8,620.41 | 10,529.79 |
 
 | Degree | Slot bytes | Static RAM | Keygen peak | Expansion peak | Sign peak | Remaining |
 |---|---:|---:|---:|---:|---:|---:|
-| 512 | 8,192 | 8,384 | 9,616 | 9,792 | 10,016 | 9,984 |
-| 1024 | 16,384 | 16,576 | 17,808 | 17,984 | 18,208 | 1,792 |
+| 512 | 8,192 | 8,384 | 9,616 | 9,792 | 10,008 | 9,992 |
+| 1024 | 16,384 | 16,576 | 17,808 | 17,984 | 18,200 | 1,800 |
 
-The linked image uses 185,477 bytes of code and constants. All
+Compared with `1049cf6`, median signing time fell by 120.50 ms
+(1.38%) for 1024 and 26.61 ms (0.91%) for 512. Each of the eight
+seeds improved for both degrees. All 36 guest signatures matched
+the baseline byte for byte. Peak signing stack use fell by eight
+bytes while code and constants grew by 1,792 bytes.
+
+The first target shares loads across four coefficients. Unsigned
+hash coefficients use blocks of at most 256 terms to keep each sum
+within i32. Signed reconstruction retains 508-term blocks. Thumb-2
+also swaps the middle bytes of each SHAKE output word with REV,
+LSR and BFI and carries the streamed rounding bit directly into
+the high sum. The number of attempts and proposals is unchanged.
+
+The linked image uses 187,269 bytes of code and constants. All
 phases pay for the same arena, input block, report and guard. The
-peak stacks were 1,232, 1,408 and 1,632 bytes respectively. Separate
+peak stacks were 1,232, 1,408 and 1,624 bytes respectively. Separate
 block-entry stack-pointer traces confirmed the peaks and detected
 four untouched bytes during signing without interrupts.
 

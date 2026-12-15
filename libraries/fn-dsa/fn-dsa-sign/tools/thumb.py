@@ -148,7 +148,7 @@ def check_fixed_kernels(m, functions):
     mask = (1 << 64) - 1
 
     def invoke(name, *words):
-        entry, = [pc for pc, (_, sym) in functions.items() if sym.endswith(name)]
+        entry, = [pc for pc, (_, sym) in functions.items() if sym.split("_E", 1)[0].endswith(name)]
         m.reg_write(arm.UC_ARM_REG_SP, sp)
         m.reg_write(arm.UC_ARM_REG_LR, STOP | 1)
         for i, reg in enumerate(saved):
@@ -187,22 +187,27 @@ def check_fixed_kernels(m, functions):
     # Check every four-sample group count, including halfword-only
     # alignment, an odd basis address and the largest positive product.
     reconstruction = random.Random(0x51A4)
-    for n in range(0, 509, 4):
-        for extreme in (False, True):
-            zs = [-32768 if extreme else reconstruction.randrange(-32768, 32768)
-                  for _ in range(n)]
-            ps = [-128 if extreme else reconstruction.randrange(-128, 128)
-                  for _ in range(n + 3)]
-            xp, yp, dst = RAM + 2, RAM + 2049, RAM + 4096
-            if n:
-                m.mem_write(xp, struct.pack(f"<{n}h", *zs))
-            m.mem_write(yp, struct.pack(f"<{n+3}b", *ps))
-            guard = b"\xa5" * 8
-            m.mem_write(dst - 8, guard * 4)
-            invoke("5span4", xp + 2*n, yp, n//4, dst)
-            sums = [sum(z * ps[i+j] for i, z in enumerate(reversed(zs))) for j in range(4)]
-            assert m.mem_read(dst - 8, 32) == guard + struct.pack("<4i", *sums) + guard
-    print("Thumb-2 reconstruction passed 256 exact comparisons")
+    # Rust v0 mangling encodes the const usize parameter after Kj.
+    for symbol, limit, fmt, low, edge in [
+        ("5span4Kj1", 508, "h", -32768, -32768),
+        ("5span4Kj0", 256, "H", 0, 65535),
+    ]:
+        for n in range(0, limit + 1, 4):
+            for extreme in (False, True):
+                zs = [edge if extreme else reconstruction.randrange(low, low + 65536)
+                      for _ in range(n)]
+                ps = [-128 if extreme else reconstruction.randrange(-128, 128)
+                      for _ in range(n + 3)]
+                xp, yp, dst = RAM + 2, RAM + 2049, RAM + 4096
+                if n:
+                    m.mem_write(xp, struct.pack(f"<{n}{fmt}", *zs))
+                m.mem_write(yp, struct.pack(f"<{n+3}b", *ps))
+                guard = b"\xa5" * 8
+                m.mem_write(dst - 8, guard * 4)
+                invoke(symbol, xp + 2*n, yp, n//4, dst)
+                sums = [sum(z * ps[i+j] for i, z in enumerate(reversed(zs))) for j in range(4)]
+                assert m.mem_read(dst - 8, 32) == guard + struct.pack("<4i", *sums) + guard
+    print("Thumb-2 signed and unsigned spans passed 386 exact comparisons")
 
     # Sample 96x64 products at carry boundaries,
     # halfway products of both parities, and deterministic random pairs.

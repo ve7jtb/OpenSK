@@ -55,7 +55,10 @@ unsafe extern "C" fn squeeze(dst: *mut [u32; 2], src: *const u64, end: *mut [u32
         "bfi \\a, \\b, #16, #16",
         "bfi \\b, r12, #0, #16",
         ".irp x,\\a,\\b",
-        "swap_bits \\x,8,0xff00",
+        // Swap only the middle bytes. Preserve N and C for the tail.
+        "rev r12, \\x",
+        "lsr.w r12, r12, #8",
+        "bfi \\x, r12, #8, #16",
         "swap_bits \\x,4,0x00f000f0",
         "swap_bits \\x,2,0x0c0c0c0c",
         "swap_bits \\x,1,0x22222222",

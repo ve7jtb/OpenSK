@@ -90,12 +90,12 @@ unsafe extern "C" fn update_span(
         "lsrs r7, r5, #1",
         "sbcs r4, r4, #0x800000",
         "adcs r5, r5, #0",
-        "adc lr, lr, #0",
-        // Signed old high plus both high products and middle carry.
-        "asr r7, r6, #31",
+        // ASR.W and SMLAL preserve the carry from rounding. Fold
+        // it into the signed high sum with the middle limb.
+        "asr.w r7, r6, #31",
         "smlal r6, r7, r10, r8",
         "smlal r6, r7, r11, r9",
-        "adds r6, r6, lr",
+        "adcs r6, r6, lr",
         "adc r7, r7, lr, asr #31",
         "cmp r7, r6, asr #31",
         "bne 3f",

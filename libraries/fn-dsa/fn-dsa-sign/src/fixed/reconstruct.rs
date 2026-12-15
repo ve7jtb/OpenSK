@@ -4,6 +4,7 @@ use crate::{codec::B_INF, mq};
 // i16 samples or u16 hash coefficients, paired with signed basis bytes.
 // Even 256 * 65535 * 128 fits in i32. Widen between blocks and before
 // subtracting the wrapped half. All boundaries depend only on n and k.
+#[cfg(test)]
 #[inline(never)]
 fn products<T: Copy + Into<i32>>(z: &[T], p: &[i8]) -> i64 {
     const { assert!(core::mem::size_of::<T>() <= 2) };
@@ -21,6 +22,7 @@ fn products<T: Copy + Into<i32>>(z: &[T], p: &[i8]) -> i64 {
         .sum()
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn negacyclic<T: Copy + Into<i32>>(z: &[T], p: &[i8], k: usize) -> i64 {
     let (a, b) = z.split_at(k + 1);
@@ -38,7 +40,12 @@ pub(super) fn negacyclic<T: Copy + Into<i32>>(z: &[T], p: &[i8], k: usize) -> i6
 // Four reversed samples advance the basis window by four bytes.
 // Keep its three overlapping bytes in registers across iterations.
 #[unsafe(naked)]
-unsafe extern "C" fn span4(end: *const i16, basis: *const i8, groups: usize, out: *mut [i32; 4]) {
+unsafe extern "C" fn span4<const SIGNED: usize>(
+    end: *const u16,
+    basis: *const i8,
+    groups: usize,
+    out: *mut [i32; 4],
+) {
     core::arch::naked_asm!(
         "push.w {{r4-r11,lr}}",
         "movs r4, #0",
@@ -51,7 +58,11 @@ unsafe extern "C" fn span4(end: *const i16, basis: *const i8, groups: usize, out
         "ldrsb r10, [r1, #1]",
         "ldrsb r11, [r1, #2]",
         ".macro step a,b,c,d,offset",
+        ".if {signed}",
         "ldrsh r8, [r0, #-2]!",
+        ".else",
+        "ldrh r8, [r0, #-2]!",
+        ".endif",
         "ldrsb \\d, [r1, #\\offset]",
         "mla r4, r8, \\a, r4",
         "mla r5, r8, \\b, r5",
@@ -70,20 +81,33 @@ unsafe extern "C" fn span4(end: *const i16, basis: *const i8, groups: usize, out
         "3:",
         "stmia r3!, {{r4-r7}}",
         "pop.w {{r4-r11,pc}}",
+        signed = const SIGNED,
     )
+}
+
+pub(super) trait Sample: Copy + Into<i32> {
+    const SIGNED: bool;
+}
+impl Sample for i16 {
+    const SIGNED: bool = true;
+}
+impl Sample for u16 {
+    const SIGNED: bool = false;
 }
 
 // Four consecutive output coefficients share every sample load.
 // Samples k+1 through k+3 straddle the negacyclic sign change.
 #[inline(never)]
-fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
+pub(super) fn four<T: Sample>(z: &[T], p: &[i8], k: usize) -> [i64; 4] {
     #[inline(never)]
-    fn span(z: &[i16], p: &[i8]) -> [i64; 4] {
+    fn span<T: Sample>(z: &[T], p: &[i8]) -> [i64; 4] {
         debug_assert_eq!(p.len(), z.len() + 3);
         let mut sum = [0i64; 4];
-        // 508 * 32768 * 128 fits in i32.
-        for (block, zs) in z.rchunks(508).enumerate() {
-            let ps = &p[block * 508..];
+        // 256 * 65535 * 128 fits in i32 even for unsigned hashes.
+        const { assert!(core::mem::size_of::<T>() == 2) };
+        let block_len = if T::SIGNED { 508 } else { 256 };
+        for (block, zs) in z.rchunks(block_len).enumerate() {
+            let ps = &p[block * block_len..];
             let mut acc = [0i32; 4];
             #[cfg(all(
                 target_arch = "arm",
@@ -97,7 +121,15 @@ fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
                 // four bytes forward with three lookahead bytes. The
                 // four aligned output words are disjoint from both.
                 assert!(ps.len() >= zs.len() + 3);
-                unsafe { span4(zs.as_ptr_range().end, ps.as_ptr(), zs.len() / 4, &mut acc) };
+                let end = zs.as_ptr_range().end.cast::<u16>();
+                assert!(end.is_aligned());
+                unsafe {
+                    if T::SIGNED {
+                        span4::<1>(end, ps.as_ptr(), zs.len() / 4, &mut acc);
+                    } else {
+                        span4::<0>(end, ps.as_ptr(), zs.len() / 4, &mut acc);
+                    }
+                }
             }
             #[cfg(not(all(
                 target_arch = "arm",
@@ -110,7 +142,7 @@ fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
                 let b = &ps[4 * i..4 * i + 7];
                 for j in 0..4 {
                     for t in 0..4 {
-                        acc[j] += i32::from(samples[3 - t]) * i32::from(b[j + t]);
+                        acc[j] += Into::<i32>::into(samples[3 - t]) * i32::from(b[j + t]);
                     }
                 }
             }
@@ -120,7 +152,7 @@ fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
             if zs.len() % 4 == 1 {
                 let tail = &ps[zs.len() - 1..];
                 for j in 0..4 {
-                    acc[j] += i32::from(zs[0]) * i32::from(tail[j]);
+                    acc[j] += Into::<i32>::into(zs[0]) * i32::from(tail[j]);
                 }
             }
             for j in 0..4 {
@@ -140,7 +172,7 @@ fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
             } else {
                 i64::from(p[j - i])
             };
-            sum[j] += i64::from(z[k + i]) * v;
+            sum[j] += i64::from(z[k + i].into()) * v;
         }
     }
     sum
@@ -305,7 +337,13 @@ fn tiled_matches_scalar_at_extremes() {
                     p[i] = (i as i8).wrapping_mul(117);
                 }
             }
+            let hash: alloc::vec::Vec<u16> = z
+                .iter()
+                .map(|&v| if mixed { v as u16 } else { u16::MAX })
+                .collect();
             for k in (0..n).step_by(4) {
+                let expected = core::array::from_fn(|j| negacyclic(&hash, &p, k + j));
+                assert_eq!(four(&hash, &p, k), expected);
                 let want = core::array::from_fn(|j| negacyclic(&z, &p, k + j));
                 assert_eq!(four(&z, &p, k), want);
             }
