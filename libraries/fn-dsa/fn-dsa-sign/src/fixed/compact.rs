@@ -109,6 +109,9 @@ fn butterfly<T: Lane>(t: &mut [T], merge: bool) -> Result<(), Error> {
 }
 
 trait Branch: Copy {
+    fn checkpoint<T: Lane>(self, _s: &mut Sampler, _t: &mut [T]) -> Option<Result<(), Error>> {
+        None
+    }
     fn children(self, h: usize) -> (Self, Self);
     fn pivot(self) -> Result<Q32, Error>;
     fn factor(self, h: usize, j: usize) -> Result<super::Pair, Error>;
@@ -151,6 +154,9 @@ fn leaf<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), 
 // Distribute (t1-z1)*L across the recursion to discard t1 immediately.
 #[inline(never)]
 fn walk<T: Lane>(s: &mut Sampler, t: &mut [T], tree: impl Branch) -> Result<(), Error> {
+    if let Some(result) = tree.checkpoint(s, t) {
+        return result;
+    }
     if t.len() == 2 {
         return leaf(s, t, tree);
     }
@@ -216,6 +222,7 @@ enum Source<'a> {
     Full(&'a [Q32]),
     Roots(&'a [i64]),
     Stream(&'a [i64], &'a [i8]),
+    Cached(&'a [i64], &'a [i8]),
 }
 
 // All lengths checked by the public entry points. Leave the final inverse
@@ -240,7 +247,12 @@ fn sample_into_work<T: Lane>(
             let p = i64::from(x) * i64::from(f[k.wrapping_sub(j) & (n - 1)]);
             sum += if j > k { -p } else { p };
         }
-        t[k] = T::store(arithmetic::div(i128::from(sum) << 64, 12289i128 << 64)?)?;
+        let scaled = i128::from(sum) << 64;
+        t[k] = T::store(if matches!(expanded, Source::Cached(..)) {
+            stream::div_q(scaled)
+        } else {
+            arithmetic::div(scaled, 12289i128 << 64)?
+        })?;
     }
     match expanded {
         Source::Full(key) => {
@@ -249,12 +261,14 @@ fn sample_into_work<T: Lane>(
         }
         Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).0),
         Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).0),
+        Source::Cached(key, _) => finish(s, t, regenerate::cached(&key[n..]).0),
     }?;
     for (&x, y) in t.iter().zip(z1.iter_mut()) {
         *y = rounded(x)?;
     }
     match expanded {
-        Source::Stream(key, big_f) => stream::target(f, big_f, &key[..n], hm, z1, t)?,
+        Source::Stream(key, big_f) => stream::target::<T, false>(f, big_f, &key[..n], hm, z1, t)?,
+        Source::Cached(key, big_f) => stream::target::<T, true>(f, big_f, &key[..n], hm, z1, t)?,
         Source::Full(key) => stored_target(hm, z1, t, |i| (key[i].raw(), key[n + i].raw()))?,
         Source::Roots(key) => stored_target(hm, z1, t, |i| {
             (i128::from(key[i]) << 8, i128::from(key[n + i]) << 8)
@@ -267,6 +281,7 @@ fn sample_into_work<T: Lane>(
         }
         Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).1),
         Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).1),
+        Source::Cached(key, _) => finish(s, t, regenerate::cached(&key[n..]).1),
     }
 }
 

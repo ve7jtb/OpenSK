@@ -8,11 +8,11 @@ use std::{hint::black_box, time::Instant};
 #[ignore = "manual prepared signing benchmark, use release and one test thread"]
 fn prepared_signing() {
     let names = [
-        "binary64", "Q64", "Q32", "compact", "reuse", "roots", "stream",
+        "binary64", "Q64", "Q32", "compact", "reuse", "roots", "stream", "cached",
     ];
     for logn in [9, 10] {
         let n = 1usize << logn;
-        let mut times: [Vec<u128>; 7] = core::array::from_fn(|_| Vec::new());
+        let mut times: [Vec<u128>; 8] = core::array::from_fn(|_| Vec::new());
         for id in 1..=3u8 {
             let mut key = vec![0; crate::sign_key_size(logn)];
             let mut pk = vec![0; crate::vrfy_key_size(logn)];
@@ -32,12 +32,12 @@ fn prepared_signing() {
             let mut z0 = vec![0; n];
             let mut z1 = vec![0; n];
             let mut s2 = vec![0; n];
-            let mut sigs = vec![vec![0; crate::signature_size(logn)]; 7];
-            for round in 0..=7 {
+            let mut sigs = vec![vec![0; crate::signature_size(logn)]; 8];
+            for round in 0..=8 {
                 let seed = [id * 17 + round as u8; 40];
                 let mu = [round as u8; 64];
-                for offset in 0..7 {
-                    let index = (offset + round) % 7;
+                for offset in 0..8 {
+                    let index = (offset + round) % 8;
                     let sig = &mut sigs[index];
                     let start = Instant::now();
                     let ok = if index == 0 {
@@ -109,7 +109,10 @@ fn prepared_signing() {
                                         5 => compact::regenerate::candidate(
                                             &mut s, basis, &roots, &mu, sig, buf,
                                         ),
-                                        _ => compact::stream::candidate(
+                                        6 => compact::stream::candidate(
+                                            &mut s, basis, &stream, &mu, sig, buf,
+                                        ),
+                                        _ => compact::stream::cached_candidate(
                                             &mut s, basis, &stream, &mu, sig, buf,
                                         ),
                                     }
@@ -136,10 +139,88 @@ fn prepared_signing() {
             samples.sort_unstable();
             std::println!(
                 "n={n} {name} median_us={} p95_us={} count={}",
-                samples[10] / 1000,
-                samples[19] / 1000,
+                (samples[11] + samples[12]) / 2000,
+                samples[22] / 1000,
                 samples.len()
             );
         }
+    }
+}
+
+// Exploratory paired timing, not a constant-time test. Both classes use
+// identical addresses and the same public (mu,seed) within each pair.
+// The host prepares the fixture and copies it before starting the timer.
+#[test]
+#[ignore = "manual host timing screen, run in isolation"]
+fn cached_timing_screen() {
+    for logn in [9, 10] {
+        let n = 1usize << logn;
+        let make = |id| {
+            let mut key = vec![0; crate::sign_key_size(logn)];
+            let mut pk = vec![0; crate::vrfy_key_size(logn)];
+            fn_dsa_kgen::keygen_with_alloc(logn, &mut Fixture(id), &mut key, &mut pk);
+            let sk = SigningKeyStandard::decode(&key).unwrap();
+            let basis = [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]];
+            (
+                basis.map(|x| x.to_vec()),
+                signing::expand_stream(basis).unwrap(),
+            )
+        };
+        let fixtures: Vec<_> = (1..=17).map(make).collect();
+        let (mut polys, mut key) = fixtures[0].clone();
+        let mut work = vec![compact::Limbs::default(); n];
+        let mut point = vec![0; n];
+        let mut z1 = vec![0; n];
+        let mut sig = vec![0; crate::signature_size(logn)];
+        let mut deltas = Vec::new();
+        let mut order = 0xa23189efu32;
+        let mut rejects = [0; 2];
+        for i in 0..136usize {
+            order ^= order << 13;
+            order ^= order >> 17;
+            order ^= order << 5;
+            let mut ns = [0.; 2];
+            for j in 0..2 {
+                let class = j ^ (order as usize & 1);
+                let (src, k) = &fixtures[class * (1 + i % 16)];
+                for (dst, src) in polys.iter_mut().zip(src) {
+                    dst.copy_from_slice(src);
+                }
+                key.copy_from_slice(k);
+                let basis = polys.each_ref().map(|p| p.as_slice());
+                let mut s = Sampler::new(n, &[i as u8; 41]).unwrap();
+                let mu = [i as u8; 64];
+                let start = Instant::now();
+                let accepted = compact::stream::cached_candidate(
+                    &mut s,
+                    basis,
+                    &key,
+                    &mu,
+                    &mut sig,
+                    compact::Reused {
+                        work: &mut work,
+                        point: &mut point,
+                        z1: &mut z1,
+                    },
+                )
+                .unwrap();
+                black_box((&sig, accepted));
+                ns[class] = start.elapsed().as_nanos() as f64;
+                if i >= 8 && !accepted {
+                    rejects[class] += 1;
+                }
+            }
+            if i >= 8 {
+                deltas.push(ns[0] - ns[1]);
+            }
+        }
+        let count = deltas.len() as f64;
+        let mean = deltas.iter().sum::<f64>() / count;
+        let variance = deltas.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (count - 1.);
+        std::println!(
+            "n={n} pairs={count} fixed_minus_varying_us={:.2} paired_t={:.3} rejected={rejects:?}",
+            mean / 1000.,
+            mean / (variance / count).sqrt()
+        );
     }
 }

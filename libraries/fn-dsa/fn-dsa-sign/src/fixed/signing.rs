@@ -59,6 +59,7 @@ pub(super) enum Backend<'a, T> {
     Reused(&'a mut [compact::Limbs]),
     Roots(&'a mut [compact::Limbs]),
     Stream(&'a mut [compact::Limbs]),
+    Cached(&'a mut [compact::Limbs]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,10 +124,11 @@ pub(super) fn sign<T: Lane>(
     let hm = &mut tmp[..n];
     let expanded = match &backend {
         Backend::Compact(_) | Backend::Reused(_) => expand(basis)?,
-        Backend::Full(_) | Backend::Roots(_) | Backend::Stream(_) => vec![],
+        Backend::Full(_) | Backend::Roots(_) | Backend::Stream(_) | Backend::Cached(_) => vec![],
     };
+    let cached = matches!(&backend, Backend::Cached(_));
     let regenerate = matches!(&backend, Backend::Roots(_));
-    let stream = matches!(&backend, Backend::Stream(_));
+    let stream = matches!(&backend, Backend::Stream(_) | Backend::Cached(_));
     let roots = if stream {
         expand_stream(basis)?
     } else if regenerate {
@@ -136,7 +138,7 @@ pub(super) fn sign<T: Lane>(
     };
     let separate = if matches!(
         &backend,
-        Backend::Reused(_) | Backend::Roots(_) | Backend::Stream(_)
+        Backend::Reused(_) | Backend::Roots(_) | Backend::Stream(_) | Backend::Cached(_)
     ) {
         0
     } else {
@@ -149,13 +151,18 @@ pub(super) fn sign<T: Lane>(
         seed[40] = counter;
         let mut s = Sampler::new(n, &seed)?;
         let accepted = match &mut backend {
-            Backend::Roots(work) | Backend::Reused(work) | Backend::Stream(work) => {
+            Backend::Roots(work)
+            | Backend::Reused(work)
+            | Backend::Stream(work)
+            | Backend::Cached(work) => {
                 let buffers = compact::Reused {
                     work,
                     point: hm,
                     z1: &mut z1,
                 };
-                let ok = if stream {
+                let ok = if cached {
+                    compact::stream::cached_candidate(&mut s, basis, &roots, &mu, sig, buffers)?
+                } else if stream {
                     compact::stream::candidate(&mut s, basis, &roots, &mu, sig, buffers)?
                 } else if regenerate {
                     compact::regenerate::candidate(&mut s, basis, &roots, &mu, sig, buffers)?

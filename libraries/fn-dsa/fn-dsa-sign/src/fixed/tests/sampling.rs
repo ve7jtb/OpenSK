@@ -363,7 +363,7 @@ fn signature_vectors() {
                 &mut reference,
             )
             .unwrap();
-            use signing::Backend::{Compact, Full, Reused, Roots, Stream};
+            use signing::Backend::{Cached, Compact, Full, Reused, Roots, Stream};
             macro_rules! compare {
                 ($t:ty,$variant:ident,$len:expr,$lane:ty) => {{
                     let mut sig = vec![0; reference.len()];
@@ -403,6 +403,7 @@ fn signature_vectors() {
             assert_eq!(packed, compare!(compact::Limbs, Reused, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Roots, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Stream, n, Q32));
+            assert_eq!(packed, compare!(compact::Limbs, Cached, n, Q32));
         }
     }
 }

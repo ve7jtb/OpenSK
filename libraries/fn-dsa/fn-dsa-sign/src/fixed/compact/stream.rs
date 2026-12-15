@@ -24,22 +24,47 @@ pub fn candidate(
     reused_inner(s, basis, Source::Stream(key, basis[2]), mu, sig, buf)
 }
 
+/// Public fixtures only. Same stored format as candidate, with two
+/// bounded checkpoints and fixed-iteration tree division.
+pub fn cached_candidate(
+    s: &mut Sampler,
+    basis: [&[i8]; 4],
+    key: &[i64],
+    mu: &[u8; 64],
+    sig: &mut [u8],
+    buf: Reused<'_>,
+) -> Result<bool, Error> {
+    if key.len() != words(s.n)? {
+        return Err(Error::Degree);
+    }
+    reused_inner(s, basis, Source::Cached(key, basis[2]), mu, sig, buf)
+}
+
 // The convolution of at most 1024 signed bytes and Q8.56 words fits in
 // i128 even after converting the numerator to 64 fractional bits.
-fn coefficient(f: &[i8], big_f: &[i8], l: &[i64], i: usize) -> Result<i128, Error> {
+fn coefficient<const FAST: bool>(
+    f: &[i8],
+    big_f: &[i8],
+    l: &[i64],
+    i: usize,
+) -> Result<i128, Error> {
     let mut v = -(i128::from(big_f[i]) << 56);
     for (j, &x) in f.iter().enumerate() {
         let p = i128::from(x) * i128::from(l[i.wrapping_sub(j) & (l.len() - 1)]);
         v += if j > i { -p } else { p };
     }
-    arithmetic::div(v << 8, 12289i128 << 64)
+    if FAST {
+        Ok(div_q(v << 8))
+    } else {
+        arithmetic::div(v << 8, 12289i128 << 64)
+    }
 }
 
 // Visit the negacyclic product by filter coefficient instead of output
 // coefficient. This consumes each regenerated value immediately. Each
 // partial sum is rounded back to Q24.40, unlike the full filter path.
 #[inline(never)]
-pub(super) fn target<T: Lane>(
+pub(super) fn target<T: Lane, const FAST: bool>(
     f: &[i8],
     big_f: &[i8],
     l: &[i64],
@@ -53,7 +78,7 @@ pub(super) fn target<T: Lane>(
         if i % 4 == 0 {
             fn_dsa_comm::progress();
         }
-        let a = coefficient(f, big_f, l, i)?;
+        let a = coefficient::<FAST>(f, big_f, l, i)?;
         let b = i128::from(l[i]) << 8;
         for j in 0..n {
             let k = (i + j) & (n - 1);
@@ -85,7 +110,10 @@ fn size_and_rejection() {
         let arrays = core::mem::size_of_val(&work[..])
             + core::mem::size_of_val(&point[..])
             + core::mem::size_of_val(&z1[..]);
-        assert!(arrays + sig.len() + 512 + 64 + 41 + 4096 < 20_000);
+        // Charge both checkpoint frames separately from the existing stack reserve.
+        let modeled = arrays + sig.len() + 512 + 64 + 41 + 4096 + 320 + 80;
+        assert_eq!(modeled, if n == 512 { 11923 } else { 18681 });
+        assert!(modeled < 20_000);
         for bad in [&key[1..], &key[..n]] {
             let buf = Reused {
                 work: &mut work,
@@ -112,9 +140,49 @@ pub(in crate::fixed) fn compare_filter(basis: [&[i8]; 4], roots: &[i64]) {
     let n = f.len();
     let l = &roots[n..2 * n];
     for i in 0..n {
-        let got = coefficient(f, big_f, l, i).unwrap();
+        let got = coefficient::<false>(f, big_f, l, i).unwrap();
+        assert_eq!(coefficient::<true>(f, big_f, l, i).unwrap(), got);
         let expected = i128::from(roots[i]) << 8;
         // Allow two Q8.56 units for quantizing L, the stored filter and FFT error.
         assert!((got - expected).abs() <= 512, "filter mismatch at {i}");
+    }
+}
+
+// Signed nearest division by the odd public modulus. Eight base-2^16
+// digits keep every intermediate below 2^30. The fixed divisor allows
+// multiplication by a reciprocal instead of a variable-width divide.
+#[inline(never)]
+pub(super) fn div_q(v: i128) -> i128 {
+    let mut x = v.unsigned_abs();
+    let mut r = 0u32;
+    let mut q = 0u128;
+    for _ in 0..8 {
+        let u = (r << 16) | ((x >> 112) as u32);
+        x <<= 16;
+        q = (q << 16) | u128::from(u / 12289);
+        r = u % 12289;
+    }
+    let mag = (q + u128::from(r > 6144)) as i128;
+    let sign = v >> 127;
+    (mag ^ sign) - sign
+}
+
+#[cfg(test)]
+#[test]
+fn constant_modulus_oracle() {
+    for v in [
+        i128::MIN,
+        i128::MAX,
+        0,
+        1,
+        -1,
+        1 << 96,
+        -(1 << 96),
+        6144,
+        6145,
+        -6144,
+        -6145,
+    ] {
+        assert_eq!(div_q(v), arithmetic::div(v, 12289i128 << 64).unwrap());
     }
 }

@@ -162,7 +162,7 @@ Tests require less than 20,000 bytes with reuse, and compilation limits
 sampler state to 512 bytes. For the regenerated tree the compiler reports
 80 bytes per recursive walk (up to ten levels) and 224 bytes for the
 separate leaf on both thumbv7m-none-eabi and thumbv7em-none-eabi.
-The shared attempt body uses 264 and 272 bytes respectively. These are
+The shared attempt body uses 344 and 336 bytes respectively. These are
 individual frames. The 4 KiB reserve is an assumption pending a high-water
 measurement. Direct reads from protected NVM are essential. The model
 excludes host decoding and expansion, application state, interrupts and
@@ -237,37 +237,92 @@ and rounded. This changes rounding order relative to the stored filter.
 Tests check every regenerated coefficient within two Q8.56 units of the
 stored filter and compare complete signatures. These are empirical checks
 on public keys. They do not bound all possible partial sums or establish
-constant-time behavior. The streamed target frame was 152 bytes on both
-Arm targets. The coefficient helper used 128 and 120 bytes respectively.
-These frames belong to the provisional stack reserve.
+constant-time behavior. The original streamed target frame was 152 bytes on both
+Arm targets. The new cached target frame is 192 and 168 bytes respectively.
+
+### Cached signing with the same stored key
+
+`compact::stream::cached_candidate` takes exactly the same key and buffers
+as `stream::candidate`. At public subtree sizes 64 and 8 it saves 32 or 4
+diagonal bins and begins a shorter reduction path. The reciprocal flag
+survives the restart. The two arrays are scoped to their subtrees and
+zeroized on drop. These checkpoints avoid recalculating upper reductions
+for every leaf. They do not introduce a key-indexed lookup table.
+
+| Signing budget in bytes | 512 | 1024 |
+|---|---:|---:|
+| Existing model including 4 KiB stack reserve | 11,523 | 18,281 |
+| Two checkpoint frames, charged separately | 400 | 400 |
+| **Conservative modeled RAM** | **11,923** | **18,681** |
+| Headroom below 20,000 | 8,077 | 1,319 |
+| Expanded payload including basis | 8,192 | 16,384 |
+
+The checkpoint arrays themselves total 288 bytes. Both Arm builds report
+320 and 80 bytes for the corresponding complete frames. The 4 KiB reserve
+still covers the remaining stack, including two extra walk frames when
+restarting. These estimates exclude platform services, interrupts and the
+host fixture generator. A device stack watermark is still required.
 
 ### Prepared signing benchmark
 
-One release run on an Arm64 macOS host with Rust 1.99.1, default
-small_context enabled. Times are microseconds, median / nearest-rank p95.
-For each degree, three public keys each have one warm-up and seven timed
-signatures per backend. Order rotates each round. The timer starts from a
-prepared seed and message representative and includes nonce generation,
-sampling, retries, reconstruction and encoding. Inputs and scratch buffers
-are prepared outside the timer. Each round compares every signature with
-binary64 after timing. The emulated binary64 row uses the float_emu build.
-The fixed rows are from the native build.
+One release run on an Arm64 macOS host with Rust 1.99.1, default small_context.
+Times are microseconds, median / nearest-rank p95. Three keys per degree,
+one warm-up then eight measured signatures per key and backend, 24 samples
+per cell. The order rotates each round. The timer starts from a prepared
+seed and message representative. Nonce generation, sampling, retries,
+reconstruction and encoding are timed. Key expansion and allocation are
+excluded. All eight outputs are compared after each round. The emulated
+binary64 row uses float_emu. Other rows come from the native build.
 
 | Backend | 512 | 1024 |
 |---|---:|---:|
-| Native binary64 | 155 / 168 | 301 / 369 |
-| Emulated binary64 | 1,672 / 1,778 | 3,703 / 3,922 |
-| Q64.64 | 2,947 / 3,011 | 6,918 / 7,196 |
-| Q32.64 | 2,995 / 3,100 | 6,919 / 7,171 |
-| Compact | 1,764 / 1,847 | 5,559 / 5,690 |
-| Compact with reuse | 1,714 / 1,732 | 5,369 / 5,535 |
-| Regenerated tree | 6,810 / 6,928 | 22,834 / 23,629 |
-| Streamed filter | 7,770 / 7,878 | 26,371 / 27,361 |
+| Native binary64 | 144 / 186 | 297 / 382 |
+| Emulated binary64 | 1,602 / 1,734 | 3,566 / 3,881 |
+| Q64.64 | 2,695 / 3,307 | 6,657 / 9,242 |
+| Q32.64 | 2,739 / 3,678 | 6,581 / 12,005 |
+| Compact | 1,622 / 1,866 | 5,342 / 6,481 |
+| Compact with reuse | 1,613 / 1,933 | 5,210 / 7,768 |
+| Regenerated tree | 6,555 / 7,531 | 22,584 / 28,082 |
+| Streamed filter | 7,188 / 8,112 | 24,723 / 34,549 |
+| Cached streamed filter | 3,821 / 4,176 | 12,167 / 14,590 |
 
-The streamed version saves a third of the regenerated payload. Median host
-time increased by 14.1% and 15.5% respectively. Host timings do not predict
-SC300 performance. A vendor build and device measurements are still needed
-for stack high water, protected storage access and latency.
+Compared with the same-size streamed payload, median host latency fell
+46.8% and 50.8%. The host results do not predict SC300 timings.
+
+### Side-channel assessment for public fixtures
+
+**Keep the backend experimental.** The fixed schedule covers only specific
+arithmetic. In the cached tree, 128-by-64 division uses 64 restoring steps
+and rounds ties to even. The two divisions by 12289 use eight base-65536
+digits. On thumbv7m-none-eabi and thumbv7em-none-eabi, release object
+inspection found no divide instruction or division helper call in
+`fixed_quotient` or `div_q`. Conditional instructions remain. The former
+also has input checks, a loop branch and an overflow exit. Compiler changes
+or the final vendor link can change these observations.
+
+| Area | Remaining concern |
+|---|---|
+| Gaussian sampler | Exponent reduction count, byte comparison exit, random consumption and proposal count vary with intermediate values. |
+| Fixed arithmetic | Sign handling, rounding, square-root comparisons, invalid pivots and overflow exits need review on the final target. |
+| Reconstruction and encoding | Early norm rejection, variable compression and retries can vary execution time. |
+| Memory and physical leakage | Checkpoint wiping does not wipe all other intermediates, registers or caller buffers. Fixed addresses do not establish resistance to power or EM leakage. |
+
+The host timing screen uses eight warm-up pairs then 128 measured pairs
+per degree. It compares a fixed fixture to 16 cycling fixtures copied
+into the same buffers outside timing. Public seeds and message representatives
+match within pairs. A deterministic pseudorandom bit chooses order. The
+timed region covers one attempt. No attempts rejected in this run.
+
+| Degree | Mean fixed minus varying (microseconds) | Paired t |
+|---|---:|---:|
+| 512 | -45.44 | -1.736 |
+| 1024 | 229.20 | 0.561 |
+
+These small, noisy samples do not establish constant time or exclude
+leakage. The screen does not cover rare retries, provisioning or USB.
+Before using secrets, address the variable-time sampler and rejection
+paths, review compiled code and run timing, power and EM assessments
+on the actual device with the final protected storage and USB stack.
 
 ## Reproduction
 
@@ -276,6 +331,7 @@ for stable Cargo, as the binary64 CI jobs do. Run from this crate.
 
 ```sh
 python3 tools/fixed_roots.py --check
+cargo +1.99.1 test --locked --release --lib --features experimental_fixed cached_timing_screen -- --ignored --nocapture --test-threads=1
 for features in experimental_fixed experimental_fixed,float_emu; do
     cargo +1.99.1 test --locked --release --lib --features "$features" prepared_signing -- --ignored --nocapture --test-threads=1
 done
@@ -284,10 +340,11 @@ for profile in small_context div_emu,sqrt_emu float_emu; do
     FN_DSA_FIXED_VECTORS="$vectors" cargo +stable test --locked --release --lib --features "$profile,experimental_fixed"
     python3 ../../opensk/tools/check_fndsa.py vectors < "$vectors"
 done
-cargo +nightly-2026-06-03 rustc --locked --release --lib \
-    --target thumbv7em-none-eabi --features experimental_fixed,div_emu,sqrt_emu,stack_scratch \
+cargo +nightly-2026-06-03 rustc -Zbuild-std=core,alloc --locked --release --lib \
+    --target thumbv7em-none-eabi --features experimental_fixed,div_emu,sqrt_emu \
     -- -Zemit-stack-sizes --emit=obj
 llvm-readobj --stack-sizes target/thumbv7em-none-eabi/release/deps/fn_dsa_sign-*.o
+llvm-objdump -dr --demangle target/thumbv7em-none-eabi/release/deps/fn_dsa_sign-*.o
 ```
 
 The generator checks two decimal precisions for the roots and computes a
@@ -305,8 +362,9 @@ spectral component, matching rounded coefficients and matching subsequent
 
 The signature test compares complete encodings against binary64 for
 32 public keys per degree in release mode. Q32, Q64, compact, compact with reuse
-and both regenerated variants must match both sampled vectors, the successful attempt counter and the next
-32 stream bytes. Each also matches binary64 signature bytes. The 384 rows
+and all three regenerated variants must match both sampled vectors,
+the successful attempt counter and the next
+32 stream bytes. Each also matches binary64 signature bytes. The 448 rows
 represent 64 distinct inputs. The independent Python verifier checks
 each row against the original message and a wrong message.
 
