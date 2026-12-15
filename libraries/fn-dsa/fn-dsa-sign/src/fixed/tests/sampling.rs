@@ -1,0 +1,356 @@
+use super::*;
+use crate::{sampler::Sampler as Reference, SigningKey, SigningKeyStandard};
+use alloc::vec;
+use fn_dsa_comm::shake::SHAKE256_PRNG;
+
+fn as_float(x: FLR) -> f64 {
+    f64::from_le_bytes(x.encode())
+}
+fn raw(x: FLR) -> i128 {
+    (as_float(x) * ONE as f64) as i128
+}
+fn close(x: i128, y: FLR) {
+    let diff = (x as f64 / ONE as f64 - as_float(y)).abs();
+    assert!(diff < 1e-8, "error {diff} at {}", as_float(y));
+}
+
+#[test]
+fn scalar_boundaries() {
+    for x in [i128::MIN, -1, 0, 1, i128::MAX] {
+        assert_eq!(arithmetic::div(x, ONE), Ok(x));
+    }
+    assert_eq!(arithmetic::div(i128::MIN, -ONE), Err(Error::Overflow));
+    assert_eq!(arithmetic::div(i128::MAX, 1), Err(Error::Overflow));
+    assert_eq!(arithmetic::div(i128::MIN, i128::MIN), Ok(ONE));
+    assert_eq!(arithmetic::div(1, 0), Err(Error::DivisionByZero));
+    assert_eq!(arithmetic::sqrt(-1), Err(Error::NegativeRoot));
+    assert_eq!(arithmetic::sqrt(0), Ok(0));
+    assert_eq!(arithmetic::sqrt(1), Ok(1 << 32));
+    for (a, b) in [(1, 0), (3, 2), (5, 2), (-3, -2)] {
+        assert_eq!(arithmetic::div(a, 2 * ONE), Ok(b));
+    }
+    assert_eq!(
+        Q32::from_integer(i32::MIN).checked_div(Q32::from_integer(-1)),
+        Err(Error::Overflow)
+    );
+    for i in 1..=512 {
+        let x = FLR::scaled(i * 7381, -8);
+        let y = FLR::scaled(i + 7, -4);
+        let check = |a, b| {
+            close(a, x / y);
+            close(b, x.sqrt());
+        };
+        macro_rules! compare {
+            ($t:ty) => {{
+                let a = <$t>::from_bits(raw(x)).unwrap();
+                let b = <$t>::from_bits(raw(y)).unwrap();
+                check(
+                    a.checked_div(b).unwrap().bits(),
+                    a.checked_sqrt().unwrap().bits(),
+                );
+            }};
+        }
+        compare!(Q32);
+        compare!(Q64);
+    }
+}
+
+#[test]
+fn gaussian_known_answers() {
+    use crate::sampler::tests::*;
+    let mut a = Sampler::new(512, &KAT_SAMPLER_512_SEED).unwrap();
+    let mut b = Sampler::new(512, &KAT_SAMPLER_512_SEED).unwrap();
+    let mut ref_s = Reference::<SHAKE256_PRNG>::new(9, &KAT_SAMPLER_512_SEED);
+    let mut nonce = [0; 40];
+    for s in [&mut a, &mut b] {
+        s.next_bytes(&mut nonce);
+        assert_eq!(nonce, KAT_SAMPLER_512_NONCE);
+    }
+    ref_s.next_bytes(&mut nonce);
+    for i in 0..KAT_SAMPLER_512_OUT.len() {
+        let mu = KAT_SAMPLER_512_MU[i];
+        let inv = KAT_SAMPLER_512_INVSIGMA[i];
+        let expected = ref_s.next(mu, inv);
+        assert_eq!(expected, KAT_SAMPLER_512_OUT[i] as i32);
+        assert_eq!(
+            Q64::gaussian(&mut a, Q64(raw(mu)), Q64(raw(inv))),
+            Ok(expected)
+        );
+        assert_eq!(
+            Q32::gaussian(
+                &mut b,
+                Q32::store(raw(mu)).unwrap(),
+                Q32::store(raw(inv)).unwrap()
+            ),
+            Ok(expected)
+        );
+    }
+    for invalid in [-1, 0, ONE / 2, ONE] {
+        assert_eq!(a.sample(0, invalid), Err(Error::InvalidSigma));
+    }
+}
+
+#[test]
+fn split_merge_and_ldl() {
+    for logn in 1..=10 {
+        let n = 1 << logn;
+        let v: Vec<_> = inputs(n, 91).into_iter().map(FLR::from_i32).collect();
+        let mut parts = vec![FLR::ZERO; n];
+        let (even, odd) = parts.split_at_mut(n / 2);
+        poly::poly_split_fft(logn, even, odd, &v);
+        let mut merged = vec![FLR::ZERO; n];
+        poly::poly_merge_fft(logn, &mut merged, even, odd);
+        let mut a = vec![FLR::ZERO; n];
+        a[..n / 2].fill(FLR::from_i32(512));
+        let mut b = v.clone();
+        let mut c = a.clone();
+        poly::poly_LDL_fft(logn, &a, &mut b, &mut c);
+        macro_rules! compare {
+            ($t:ty) => {{
+                let convert = |f: &[FLR]| -> Vec<$t> {
+                    f.iter()
+                        .map(|&x| <$t>::from_bits(raw(x)).unwrap())
+                        .collect()
+                };
+                let mut buf = convert(&v);
+                let mut out = convert(&a);
+                <$t>::split(&buf, &mut out).unwrap();
+                for i in 0..n {
+                    close(out[i].bits(), parts[i]);
+                }
+                <$t>::merge(&out, &mut buf).unwrap();
+                for i in 0..n {
+                    close(buf[i].bits(), merged[i]);
+                }
+                let mut off = convert(&v);
+                let mut diag = convert(&a);
+                <$t>::ldl(&convert(&a), &mut off, &mut diag).unwrap();
+                for i in 0..n {
+                    close(off[i].bits(), b[i]);
+                    close(diag[i].bits(), c[i]);
+                }
+            }};
+        }
+        compare!(Q32);
+        compare!(Q64);
+    }
+    let zero = [Q32::default(); 2];
+    let one = [Q32::from_integer(1); 2];
+    assert_eq!(
+        Q32::ldl(&zero, &mut one.clone(), &mut one.clone()),
+        Err(Error::NonPositivePivot)
+    );
+    assert_eq!(
+        Q32::ldl(&one, &mut one.clone(), &mut one.clone()),
+        Err(Error::NonPositivePivot)
+    );
+    assert_eq!(Q32::split(&one, &mut []), Err(Error::Degree));
+}
+
+// Reproducible, public fixtures only. Key generation consumes one 32-byte seed.
+struct Fixture(u8);
+impl crate::CryptoRng for Fixture {}
+impl crate::RngCore for Fixture {
+    fn next_u32(&mut self) -> u32 {
+        unreachable!()
+    }
+    fn next_u64(&mut self) -> u64 {
+        unreachable!()
+    }
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        assert_eq!(dst.len(), 32);
+        dst.fill(self.0);
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), crate::RngError> {
+        self.fill_bytes(dst);
+        Ok(())
+    }
+}
+
+fn reference(sk: &SigningKeyStandard, hm: &[u16], seed: &[u8]) -> (Vec<FLR>, [u8; 32]) {
+    let n = hm.len();
+    let logn = n.trailing_zeros();
+    let mut basis = vec![FLR::ZERO; 4 * n];
+    crate::compute_basis_inner(
+        logn,
+        &sk.f[..n],
+        &sk.g[..n],
+        &sk.F[..n],
+        &sk.G[..n],
+        &mut basis,
+    );
+    let mut cols = basis.chunks_exact(n);
+    let (x, y, u, v) = (
+        cols.next().unwrap(),
+        cols.next().unwrap(),
+        cols.next().unwrap(),
+        cols.next().unwrap(),
+    );
+    let dot = |a: &[FLR], b: &[FLR], c: &[FLR], d: &[FLR]| {
+        let mut left = a.to_vec();
+        let mut right = b.to_vec();
+        poly::poly_muladj_fft(logn, &mut left, c);
+        poly::poly_muladj_fft(logn, &mut right, d);
+        poly::poly_add(logn, &mut left, &right);
+        left
+    };
+    let mut a = dot(x, y, x, y);
+    let mut b = dot(x, y, u, v);
+    let mut c = dot(u, v, u, v);
+    let mut t0: Vec<_> = hm.iter().map(|&w| FLR::from_i32(w.into())).collect();
+    poly::FFT(logn, &mut t0);
+    let mut t1 = t0.clone();
+    poly::poly_mul_fft(logn, &mut t0, v);
+    poly::poly_mulconst(logn, &mut t0, crate::INV_Q);
+    poly::poly_mul_fft(logn, &mut t1, y);
+    poly::poly_mulconst(logn, &mut t1, -crate::INV_Q);
+    let mut s = Reference::<SHAKE256_PRNG>::new(logn, seed);
+    s.next_bytes(&mut [0; 40]);
+    s.ffsamp_fft(
+        &mut t0,
+        &mut t1,
+        &mut a,
+        &mut b,
+        &mut c,
+        &mut vec![FLR::ZERO; 4 * n],
+    );
+    let mut tail = [0; 32];
+    s.next_bytes(&mut tail);
+    t0.extend(t1);
+    (t0, tail)
+}
+
+fn fixed_tree<T: Lane + Default>(
+    sk: &SigningKeyStandard,
+    hm: &[u16],
+    seed: &[u8],
+) -> (Vec<i128>, [u8; 32]) {
+    let n = hm.len();
+    let fft = |src: &[i8], sign: i128| {
+        let mut f: Vec<_> = src[..n]
+            .iter()
+            .map(|&x| T::store(sign * i128::from(x) * ONE).unwrap())
+            .collect();
+        transform(&mut f, false).unwrap();
+        f
+    };
+    let (x, y, u, v) = (fft(&sk.g, 1), fft(&sk.f, -1), fft(&sk.G, 1), fft(&sk.F, -1));
+    let mut t0: Vec<_> = hm
+        .iter()
+        .map(|&w| T::store(i128::from(w) * ONE).unwrap())
+        .collect();
+    transform(&mut t0, false).unwrap();
+    let mut t1 = t0.clone();
+    let mut a = vec![T::default(); n];
+    let mut b = a.clone();
+    let mut c = a.clone();
+    for j in 0..n / 2 {
+        let (x, y, u, v) = (load(&x, j), load(&y, j), load(&u, j), load(&v, j));
+        let adj = |(r, i): Pair| (r, -i);
+        let dot =
+            |x, y, u, v| add(complex(x, adj(u)).unwrap(), complex(y, adj(v)).unwrap()).unwrap();
+        save(&mut a, j, dot(x, y, x, y)).unwrap();
+        save(&mut b, j, dot(x, y, u, v)).unwrap();
+        save(&mut c, j, dot(u, v, u, v)).unwrap();
+        // Normalize in wide registers before narrowing to packed storage.
+        let h = load(&t0, j);
+        let target = |p, q| {
+            let (r, i) = complex(h, p).unwrap();
+            (
+                arithmetic::div(r, q).unwrap(),
+                arithmetic::div(i, q).unwrap(),
+            )
+        };
+        save(&mut t0, j, target(v, 12289 * ONE)).unwrap();
+        save(&mut t1, j, target(y, -12289 * ONE)).unwrap();
+    }
+    let mut s = Sampler::new(n, seed).unwrap();
+    s.next_bytes(&mut [0; 40]);
+    let mut tmp = vec![T::default(); s.scratch_len()];
+    tree::sample_tree(&mut s, &mut t0, &mut t1, &mut a, &mut b, &mut c, &mut tmp).unwrap();
+    let mut tail = [0; 32];
+    s.next_bytes(&mut tail);
+    (t0.into_iter().chain(t1).map(Lane::raw).collect(), tail)
+}
+
+#[test]
+fn recursive_sampler_matches_reference() {
+    for logn in [9, 10] {
+        let n = 1 << logn;
+        for i in 1..=if cfg!(debug_assertions) { 4 } else { 32 } {
+            let mut key = vec![0; crate::sign_key_size(logn)];
+            let mut pk = vec![0; crate::vrfy_key_size(logn)];
+            fn_dsa_kgen::keygen_with_alloc(logn, &mut Fixture(i), &mut key, &mut pk);
+            let sk = SigningKeyStandard::decode(&key).unwrap();
+            let seed = [i; 41];
+            let mut rng = Sampler::new(n, &seed).unwrap();
+            let mut nonce = [0; 40];
+            rng.next_bytes(&mut nonce);
+            let mut hm = vec![0; n];
+            fn_dsa_comm::hash_to_point(&nonce, &[i; 64], &mut hm);
+            let (mut reference, tail) = reference(&sk, &hm, &seed);
+            let (wide, after) = fixed_tree::<Q64>(&sk, &hm, &seed);
+            let (packed, after_packed) = fixed_tree::<Q32>(&sk, &hm, &seed);
+            assert_eq!(after, tail);
+            assert_eq!(after_packed, tail);
+            for j in 0..2 * n {
+                assert_eq!(wide[j], packed[j]);
+                close(wide[j], reference[j]);
+            }
+            let mut coefficients: Vec<_> = wide.into_iter().map(Q64).collect();
+            for (r, f) in reference.chunks_mut(n).zip(coefficients.chunks_mut(n)) {
+                poly::iFFT(logn, r);
+                Q64::ifft(f).unwrap();
+                for j in 0..n {
+                    assert!((f[j].bits() - i128::from(r[j].rint()) * ONE).abs() < ONE / 2);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_scratch_is_rejected() {
+    for n in [512, 1024] {
+        let mut s = Sampler::new(n, b"scratch").unwrap();
+        let mut tmp = vec![Q32::default(); s.scratch_len() - 1];
+        let mut buffer = vec![Q32::default(); 5 * n];
+        let mut chunks = buffer.chunks_exact_mut(n);
+        let mut next = || chunks.next().unwrap();
+        assert_eq!(
+            Q32::sample_fft(&mut s, [next(), next()], [next(), next(), next()], &mut tmp),
+            Err(Error::ScratchTooSmall)
+        );
+        assert!(buffer.iter().all(|v| v.bits() == 0));
+    }
+}
+
+#[test]
+fn division_and_sqrt_oracle() {
+    use fn_dsa_comm::shake::SHAKE256;
+    let mut input = SHAKE256::new();
+    input.inject(b"OpenSK fixed division v1");
+    input.flip();
+    let mut digest = SHAKE256::new();
+    for i in 0..4096 {
+        let mut raw = [0; 32];
+        input.extract(&mut raw);
+        let x = i128::from_le_bytes(raw[..16].try_into().unwrap());
+        let y = i128::from_le_bytes(raw[16..].try_into().unwrap()) >> (i % 125);
+        match arithmetic::div(x, y) {
+            Ok(q) => {
+                digest.inject(&[1]);
+                digest.inject(&q.to_le_bytes());
+            }
+            Err(Error::Overflow) => digest.inject(&[0]),
+            Err(Error::DivisionByZero) => digest.inject(&[2]),
+            _ => unreachable!(),
+        }
+        let a = (x >> (i % 127)).abs();
+        digest.inject(&arithmetic::sqrt(a).unwrap().to_le_bytes());
+    }
+    digest.flip();
+    let mut got = [0; 32];
+    digest.extract(&mut got);
+    assert_eq!(got, include!("../division.rs"));
+}

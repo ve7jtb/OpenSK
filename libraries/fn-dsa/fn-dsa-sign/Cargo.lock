@@ -21,10 +21,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn-dsa-kgen"
+version = "0.4.0"
+dependencies = [
+ "fn-dsa-comm",
+ "zeroize",
+]
+
+[[package]]
 name = "fn-dsa-sign"
 version = "0.4.0"
 dependencies = [
  "fn-dsa-comm",
+ "fn-dsa-kgen",
  "hex",
  "zeroize",
 ]

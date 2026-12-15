@@ -144,3 +144,5 @@ fn multiplication_oracle() {
     digest.extract(&mut got);
     assert_eq!(got, include!("products.rs"));
 }
+
+mod sampling;

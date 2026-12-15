@@ -3,14 +3,24 @@
 //! Errors can leave a partial result. Discard the whole buffer on failure.
 //! Enabling this module does not change key generation or select a new signer.
 
+mod arithmetic;
+mod gaussian;
+pub use gaussian::Sampler;
 mod roots;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Degree,
     Overflow,
+    DivisionByZero,
+    NegativeRoot,
+    NonPositivePivot,
+    InvalidSigma,
+    RetryLimit,
+    ScratchTooSmall,
 }
 
 /// Signed 64.64 reference value.
@@ -51,6 +61,54 @@ impl Lane for Q32 {
 macro_rules! polynomial {
     ($t:ty) => {
         impl $t {
+            pub fn from_bits(bits: i128) -> Result<Self, Error> {
+                Self::store(bits)
+            }
+            pub fn checked_div(self, divisor: Self) -> Result<Self, Error> {
+                Self::store(arithmetic::div(self.raw(), divisor.raw())?)
+            }
+            pub fn checked_sqrt(self) -> Result<Self, Error> {
+                Self::store(arithmetic::sqrt(self.raw())?)
+            }
+            /// Split an FFT polynomial into consecutive even and odd spectra.
+            pub fn split(src: &[Self], dst: &mut [Self]) -> Result<(), Error> {
+                tree::split(src, dst, false)
+            }
+            /// Recombine consecutive even and odd spectra.
+            pub fn merge(src: &[Self], dst: &mut [Self]) -> Result<(), Error> {
+                tree::merge(src, dst)
+            }
+            /// In-place Hermitian LDL. Only the real halves of the diagonal
+            /// inputs are read. The outputs replace g01 and g11 with L10 and D11.
+            pub fn ldl(g00: &[Self], g01: &mut [Self], g11: &mut [Self]) -> Result<(), Error> {
+                tree::ldl(g00, g01, g11)
+            }
+            /// Sample one integer using a fixed-point center and inverse standard deviation.
+            pub fn gaussian(
+                s: &mut Sampler,
+                center: Self,
+                inverse_sigma: Self,
+            ) -> Result<i32, Error> {
+                s.sample(center.raw(), inverse_sigma.raw())
+            }
+            /// Recursive Fourier sampling. Overwrites both FFT targets and consumes
+            /// the three Gram polynomials. Provide 2*n - 4 extra elements.
+            pub fn sample_fft(
+                s: &mut Sampler,
+                targets: [&mut [Self]; 2],
+                gram: [&mut [Self]; 3],
+                scratch: &mut [Self],
+            ) -> Result<(), Error> {
+                let [t0, t1] = targets;
+                let [a, b, c] = gram;
+                if [t0.len(), t1.len(), a.len(), b.len(), c.len()] != [s.n; 5] {
+                    return Err(Error::Degree);
+                }
+                if scratch.len() < s.scratch_len() {
+                    return Err(Error::ScratchTooSmall);
+                }
+                tree::sample_tree(s, t0, t1, a, b, c, scratch)
+            }
             /// Input coefficients in ascending order. Output is split real then imaginary.
             pub fn fft(f: &mut [Self]) -> Result<(), Error> {
                 transform(f, false)

@@ -238,7 +238,7 @@ impl<T: PRNG> Sampler<T> {
     // Sample a value from a given half-Gaussian centred on zero; only
     // non-negative values are returned, but also an extra random sign
     // bit. 80 bits from the random source are used.
-    fn gaussian0(&mut self) -> (i32, i32) {
+    pub(crate) fn gaussian0(&mut self) -> (i32, i32) {
         // Get a random 72-bit value, into three 24-bit limbs v0..v2.
         let lo = self.rng.next_u64();
         let hi = self.rng.next_u16();

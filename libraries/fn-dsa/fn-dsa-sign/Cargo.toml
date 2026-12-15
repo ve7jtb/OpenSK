@@ -46,6 +46,7 @@ small_context = []
 sqrt_emu = ["no_avx2"]
 
 [dev-dependencies]
+fn-dsa-kgen = { path = "../fn-dsa-kgen" }
 hex = "0.4.3"
 
 [lib]
