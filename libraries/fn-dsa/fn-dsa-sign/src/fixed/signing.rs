@@ -58,6 +58,7 @@ pub(super) enum Backend<'a, T> {
     Compact(&'a mut [compact::Word]),
     Reused(&'a mut [compact::Limbs]),
     Roots(&'a mut [compact::Limbs]),
+    Stream(&'a mut [compact::Limbs]),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -122,15 +123,21 @@ pub(super) fn sign<T: Lane>(
     let hm = &mut tmp[..n];
     let expanded = match &backend {
         Backend::Compact(_) | Backend::Reused(_) => expand(basis)?,
-        Backend::Full(_) | Backend::Roots(_) => vec![],
+        Backend::Full(_) | Backend::Roots(_) | Backend::Stream(_) => vec![],
     };
     let regenerate = matches!(&backend, Backend::Roots(_));
-    let roots = if regenerate {
+    let stream = matches!(&backend, Backend::Stream(_));
+    let roots = if stream {
+        expand_stream(basis)?
+    } else if regenerate {
         expand_roots(basis)?
     } else {
         vec![]
     };
-    let separate = if matches!(&backend, Backend::Reused(_) | Backend::Roots(_)) {
+    let separate = if matches!(
+        &backend,
+        Backend::Reused(_) | Backend::Roots(_) | Backend::Stream(_)
+    ) {
         0
     } else {
         n
@@ -142,13 +149,15 @@ pub(super) fn sign<T: Lane>(
         seed[40] = counter;
         let mut s = Sampler::new(n, &seed)?;
         let accepted = match &mut backend {
-            Backend::Roots(work) | Backend::Reused(work) => {
+            Backend::Roots(work) | Backend::Reused(work) | Backend::Stream(work) => {
                 let buffers = compact::Reused {
                     work,
                     point: hm,
                     z1: &mut z1,
                 };
-                let ok = if regenerate {
+                let ok = if stream {
+                    compact::stream::candidate(&mut s, basis, &roots, &mu, sig, buffers)?
+                } else if regenerate {
                     compact::regenerate::candidate(&mut s, basis, &roots, &mu, sig, buffers)?
                 } else {
                     compact::reused_candidate(&mut s, basis, &expanded, &mu, sig, buffers)?
@@ -172,34 +181,15 @@ pub(super) fn sign<T: Lane>(
                     s2: &mut s2,
                 },
             )?,
-            Backend::Full(work) => {
-                let mut nonce = [0; 40];
-                s.next_bytes(&mut nonce);
-                hash_to_point(&nonce, &mu, hm);
-                let (a, w) = work.split_at_mut(n);
-                let (b, w) = w.split_at_mut(n);
-                let (c, w) = w.split_at_mut(n);
-                let (t0, w) = w.split_at_mut(n);
-                let (t1, w) = w.split_at_mut(n);
-                prepare(basis, hm, [a, b, c], [t0, t1])?;
-                tree::sample_tree(&mut s, t0, t1, a, b, c, w)?;
-                for (src, dst) in [(&mut *t0, &mut z0), (&mut *t1, &mut z1)] {
-                    transform(src, true)?;
-                    for (&v, d) in src.iter().zip(dst) {
-                        *d =
-                            i16::try_from(scale_down(v.raw(), 64)?).map_err(|_| Error::Overflow)?;
-                    }
-                }
-                if reconstruct(basis, [&z0, &z1], hm, &mut s2)?
-                    && codec::comp_encode(&s2, &mut sig[41..])
-                {
-                    sig[0] = 0x30 + logn as u8;
-                    sig[1..41].copy_from_slice(&nonce);
-                    true
-                } else {
-                    false
-                }
-            }
+            Backend::Full(work) => full_candidate(
+                &mut s,
+                basis,
+                &mu,
+                sig,
+                work,
+                hm,
+                [&mut z0, &mut z1, &mut s2],
+            )?,
         };
         if accepted {
             let mut tail = [0; 32];
@@ -256,8 +246,23 @@ fn root_parts(basis: [&[i8]; 4]) -> Result<[Polynomial; 4], Error> {
 pub(super) fn expand_roots(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<i64>, Error> {
     let n = basis[0].len();
     let [filter, l, _, d] = root_parts(basis)?;
-    let mut out = alloc::vec::Vec::with_capacity(compact::regenerate::words(n)?);
-    for x in filter.iter().chain(&l) {
+    pack_roots(&filter, &l, &d, compact::regenerate::words(n)?)
+}
+
+pub(super) fn expand_stream(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<i64>, Error> {
+    let [_, l, _, d] = root_parts(basis)?;
+    pack_roots(&[], &l, &d, compact::stream::words(l.len())?)
+}
+
+fn pack_roots(
+    filter: &[Q32],
+    l: &[Q32],
+    d: &[Q32],
+    words: usize,
+) -> Result<alloc::vec::Vec<i64>, Error> {
+    let n = l.len();
+    let mut out = alloc::vec::Vec::with_capacity(words);
+    for x in filter.iter().chain(l) {
         out.push(i64::try_from(scale_down(x.raw(), 8)?).map_err(|_| Error::Overflow)?);
     }
     for x in &d[..n / 2] {
@@ -278,4 +283,40 @@ pub(super) fn expand(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<Q32>, Error> {
     expand_branch(&c, &mut out)?;
     expand_branch(&a, &mut out)?;
     Ok(out)
+}
+
+pub(super) fn full_candidate<T: Lane>(
+    s: &mut Sampler,
+    basis: [&[i8]; 4],
+    mu: &[u8; 64],
+    sig: &mut [u8],
+    work: &mut [T],
+    hm: &mut [u16],
+    out: [&mut [i16]; 3],
+) -> Result<bool, Error> {
+    let n = hm.len();
+    let [z0, z1, s2] = out;
+    let mut nonce = [0; 40];
+    s.next_bytes(&mut nonce);
+    hash_to_point(&nonce, mu, hm);
+    let (a, w) = work.split_at_mut(n);
+    let (b, w) = w.split_at_mut(n);
+    let (c, w) = w.split_at_mut(n);
+    let (t0, w) = w.split_at_mut(n);
+    let (t1, w) = w.split_at_mut(n);
+    prepare(basis, hm, [a, b, c], [t0, t1])?;
+    tree::sample_tree(s, t0, t1, a, b, c, w)?;
+    for (src, dst) in [(t0, &mut *z0), (t1, &mut *z1)] {
+        transform(src, true)?;
+        for (&v, d) in src.iter().zip(dst) {
+            *d = i16::try_from(scale_down(v.raw(), 64)?).map_err(|_| Error::Overflow)?;
+        }
+    }
+
+    if !reconstruct(basis, [z0, z1], hm, s2)? || !codec::comp_encode(s2, &mut sig[41..]) {
+        return Ok(false);
+    }
+    sig[0] = 0x30 + n.trailing_zeros() as u8;
+    sig[1..41].copy_from_slice(&nonce);
+    Ok(true)
 }

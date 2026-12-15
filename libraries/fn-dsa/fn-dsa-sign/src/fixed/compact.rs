@@ -1,6 +1,7 @@
 //! Public fixtures only. The caller supplies a trusted read-only expanded key.
 //! The expansion is key-dependent and must never be exported for real credentials.
 pub mod regenerate;
+pub mod stream;
 use super::{
     add, arithmetic, complex, load, root, save, scale_down, sub, transform, Error, Lane, Sampler,
     Q32,
@@ -214,6 +215,7 @@ pub fn sample(
 enum Source<'a> {
     Full(&'a [Q32]),
     Roots(&'a [i64]),
+    Stream(&'a [i64], &'a [i8]),
 }
 
 // All lengths checked by the public entry points. Leave the final inverse
@@ -246,10 +248,35 @@ fn sample_into_work<T: Lane>(
             finish(s, t, trees.split_at(trees.len() / 2).0)
         }
         Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).0),
+        Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).0),
     }?;
     for (&x, y) in t.iter().zip(z1.iter_mut()) {
         *y = rounded(x)?;
     }
+    match expanded {
+        Source::Stream(key, big_f) => stream::target(f, big_f, &key[..n], hm, z1, t)?,
+        Source::Full(key) => stored_target(hm, z1, t, |i| (key[i].raw(), key[n + i].raw()))?,
+        Source::Roots(key) => stored_target(hm, z1, t, |i| {
+            (i128::from(key[i]) << 8, i128::from(key[n + i]) << 8)
+        })?,
+    }
+    match expanded {
+        Source::Full(key) => {
+            let trees = &key[2 * n..];
+            finish(s, t, trees.split_at(trees.len() / 2).1)
+        }
+        Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).1),
+        Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).1),
+    }
+}
+
+fn stored_target<T: Lane>(
+    hm: &[u16],
+    z1: &[i16],
+    t: &mut [T],
+    coeff: impl Fn(usize) -> (i128, i128),
+) -> Result<(), Error> {
+    let n = t.len();
     // t0 + (t1-z1)*L = hm*((-F+f*L)/q) - z1*L.
     // Each product has at most 96+16 bits, plus 11 accumulation bits.
     for k in 0..n {
@@ -259,22 +286,13 @@ fn sample_into_work<T: Lane>(
         let mut sum = 0i128;
         for j in 0..n {
             let i = k.wrapping_sub(j) & (n - 1);
-            let (filter, l) = match expanded {
-                Source::Full(key) => (key[i].raw(), key[n + i].raw()),
-                Source::Roots(key) => (i128::from(key[i]) << 8, i128::from(key[n + i]) << 8),
-            };
+            let (filter, l) = coeff(i);
             let p = i128::from(hm[j]) * filter - i128::from(z1[j]) * l;
             sum += if j > k { -p } else { p };
         }
         t[k] = T::store(sum)?;
     }
-    match expanded {
-        Source::Full(key) => {
-            let trees = &key[2 * n..];
-            finish(s, t, trees.split_at(trees.len() / 2).1)
-        }
-        Source::Roots(key) => finish(s, t, regenerate::branches(&key[2 * n..]).1),
-    }
+    Ok(())
 }
 
 /// Caller-owned buffers for one attempt. Each slice has n elements.

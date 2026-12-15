@@ -162,7 +162,7 @@ Tests require less than 20,000 bytes with reuse, and compilation limits
 sampler state to 512 bytes. For the regenerated tree the compiler reports
 80 bytes per recursive walk (up to ten levels) and 224 bytes for the
 separate leaf on both thumbv7m-none-eabi and thumbv7em-none-eabi.
-The shared attempt body uses 232 and 240 bytes respectively. These are
+The shared attempt body uses 264 and 272 bytes respectively. These are
 individual frames. The 4 KiB reserve is an assumption pending a high-water
 measurement. Direct reads from protected NVM are essential. The model
 excludes host decoding and expansion, application state, interrupts and
@@ -209,6 +209,66 @@ integration. Rounded means and reciprocal paths can differ from direct
 LDL. Fixture tests compare every factor component and leaf pivot against
 the stored Q32 tree with absolute tolerances of 1e-10 and 1e-7 respectively.
 
+### Streaming the first filter
+
+`compact::stream::candidate` keeps the four byte-coefficient polynomials,
+the Q8.56 L polynomial and the Q24.40 D00 diagonal. This is the suffix
+of the earlier regenerated representation after dropping its first n
+i64 entries. Key and workspace lengths are checked before drawing a nonce.
+
+| Bytes | FN-DSA-512 | FN-DSA-1024 |
+|---|---:|---:|
+| Basis | 2,048 | 4,096 |
+| L | 4,096 | 8,192 |
+| D00 | 2,048 | 4,096 |
+| **Expanded key payload** | **8,192** | **16,384** |
+| Previous regenerated payload | 12,288 | 24,576 |
+| **Modeled signing RAM** | **11,523** | **18,281** |
+
+The sizes use binary KiB and exclude credential metadata, authentication
+tags and storage padding. As before, the model assumes direct access to
+the protected key. Host fixture generation decodes and expands outside the
+device budget. There is no persistent credential migration.
+
+For each i the signer computes coefficient i of (-F + f L)/q by negacyclic
+convolution and immediately accumulates its contributions to the existing
+Q24.40 target. It retains no extra polynomial. Each partial sum is checked
+and rounded. This changes rounding order relative to the stored filter.
+Tests check every regenerated coefficient within two Q8.56 units of the
+stored filter and compare complete signatures. These are empirical checks
+on public keys. They do not bound all possible partial sums or establish
+constant-time behavior. The streamed target frame was 152 bytes on both
+Arm targets. The coefficient helper used 128 and 120 bytes respectively.
+These frames belong to the provisional stack reserve.
+
+### Prepared signing benchmark
+
+One release run on an Arm64 macOS host with Rust 1.99.1, default
+small_context enabled. Times are microseconds, median / nearest-rank p95.
+For each degree, three public keys each have one warm-up and seven timed
+signatures per backend. Order rotates each round. The timer starts from a
+prepared seed and message representative and includes nonce generation,
+sampling, retries, reconstruction and encoding. Inputs and scratch buffers
+are prepared outside the timer. Each round compares every signature with
+binary64 after timing. The emulated binary64 row uses the float_emu build.
+The fixed rows are from the native build.
+
+| Backend | 512 | 1024 |
+|---|---:|---:|
+| Native binary64 | 155 / 168 | 301 / 369 |
+| Emulated binary64 | 1,672 / 1,778 | 3,703 / 3,922 |
+| Q64.64 | 2,947 / 3,011 | 6,918 / 7,196 |
+| Q32.64 | 2,995 / 3,100 | 6,919 / 7,171 |
+| Compact | 1,764 / 1,847 | 5,559 / 5,690 |
+| Compact with reuse | 1,714 / 1,732 | 5,369 / 5,535 |
+| Regenerated tree | 6,810 / 6,928 | 22,834 / 23,629 |
+| Streamed filter | 7,770 / 7,878 | 26,371 / 27,361 |
+
+The streamed version saves a third of the regenerated payload. Median host
+time increased by 14.1% and 15.5% respectively. Host timings do not predict
+SC300 performance. A vendor build and device measurements are still needed
+for stack high water, protected storage access and latency.
+
 ## Reproduction
 
 Use a copy of the libraries directory outside the nightly root manifest
@@ -216,6 +276,9 @@ for stable Cargo, as the binary64 CI jobs do. Run from this crate.
 
 ```sh
 python3 tools/fixed_roots.py --check
+for features in experimental_fixed experimental_fixed,float_emu; do
+    cargo +1.99.1 test --locked --release --lib --features "$features" prepared_signing -- --ignored --nocapture --test-threads=1
+done
 for profile in small_context div_emu,sqrt_emu float_emu; do
     vectors=$(mktemp)
     FN_DSA_FIXED_VECTORS="$vectors" cargo +stable test --locked --release --lib --features "$profile,experimental_fixed"
@@ -242,9 +305,8 @@ spectral component, matching rounded coefficients and matching subsequent
 
 The signature test compares complete encodings against binary64 for
 32 public keys per degree in release mode. Q32, Q64, compact, compact with reuse
-and the regenerated tree must
-match both sampled vectors, the successful attempt counter and the next
-32 stream bytes. Each also matches binary64 signature bytes. The 320 rows
+and both regenerated variants must match both sampled vectors, the successful attempt counter and the next
+32 stream bytes. Each also matches binary64 signature bytes. The 384 rows
 represent 64 distinct inputs. The independent Python verifier checks
 each row against the original message and a wrong message.
 

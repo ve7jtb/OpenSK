@@ -85,7 +85,7 @@ jobs:
           python3 tools/fixed_roots.py --check
           vectors=$(mktemp)
           FN_DSA_FIXED_VECTORS="$vectors" cargo +stable test --locked --release --lib --features "$sign,experimental_fixed" fixed::
-          test "$(wc -l < "$vectors")" -eq 320
+          test "$(wc -l < "$vectors")" -eq 384
           python3 ../../opensk/tools/check_fndsa.py vectors < "$vectors"
           if [[ "${{ matrix.os }}" == ubuntu-latest && "${{ matrix.profile }}" == hardened ]]; then
             rustup target add thumbv7em-none-eabi --toolchain stable

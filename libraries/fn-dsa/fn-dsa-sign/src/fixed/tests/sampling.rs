@@ -259,6 +259,10 @@ fn recursive_sampler_matches_reference() {
             let basis = [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]];
             let roots = signing::expand_roots(basis).unwrap();
             assert_eq!(roots.len() * 8 + 4 * n, 24 * n);
+            let streamed = signing::expand_stream(basis).unwrap();
+            assert_eq!(streamed, &roots[n..]);
+            compact::stream::compare_filter(basis, &roots);
+            assert_eq!(streamed.len() * 8 + 4 * n, 16 * n);
             compact::regenerate::compare(&roots, &signing::expand(basis).unwrap(), n);
             let seed = [i; 41];
             let mut rng = Sampler::new(n, &seed).unwrap();
@@ -359,7 +363,7 @@ fn signature_vectors() {
                 &mut reference,
             )
             .unwrap();
-            use signing::Backend::{Compact, Full, Reused, Roots};
+            use signing::Backend::{Compact, Full, Reused, Roots, Stream};
             macro_rules! compare {
                 ($t:ty,$variant:ident,$len:expr,$lane:ty) => {{
                     let mut sig = vec![0; reference.len()];
@@ -398,6 +402,7 @@ fn signature_vectors() {
             assert_eq!(packed, compare!(compact::Word, Compact, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Reused, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Roots, n, Q32));
+            assert_eq!(packed, compare!(compact::Limbs, Stream, n, Q32));
         }
     }
 }
@@ -431,3 +436,5 @@ fn reconstruction_checks() {
         assert_eq!(reconstruct(basis, [&z, &z], &hm, &mut out), Ok(false));
     }
 }
+
+mod benchmark;
