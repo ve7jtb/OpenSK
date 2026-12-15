@@ -61,6 +61,8 @@
 //!
 //! [`OsRng`]: https://docs.rs/rand_core/0.6.4/rand_core/struct.OsRng.html
 
+#[cfg(feature = "experimental_compact")]
+pub mod compact;
 mod fxp;
 mod gauss;
 mod mp31;

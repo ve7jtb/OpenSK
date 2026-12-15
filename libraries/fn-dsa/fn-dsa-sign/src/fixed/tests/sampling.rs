@@ -352,6 +352,21 @@ fn signature_vectors() {
             let mut key = vec![0; crate::sign_key_size(logn)];
             let mut pk = vec![0; crate::vrfy_key_size(logn)];
             fn_dsa_kgen::keygen_with_alloc(logn, &mut Fixture(i), &mut key, &mut pk);
+            // The QEMU keygen harness supplies public deterministic pairs.
+            // Check the host oracle before using the guest bytes for signing.
+            if let Some(dir) = std::env::var_os("FN_DSA_QEMU_KEYS") {
+                if i <= 8 {
+                    let pair = std::fs::read(
+                        std::path::Path::new(&dir).join(std::format!("pair-{n}-{i}.bin")),
+                    )
+                    .unwrap();
+                    let (guest_sk, guest_pk) = pair.split_at(key.len());
+                    assert_eq!(guest_sk, key);
+                    assert_eq!(guest_pk, pk);
+                    key.copy_from_slice(guest_sk);
+                    pk.copy_from_slice(guest_pk);
+                }
+            }
             let mut reference = vec![0; crate::signature_size(logn)];
             let r = 255 - i;
             crate::sign_with_alloc(

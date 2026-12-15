@@ -15,6 +15,7 @@ use zeroize::DefaultIsZeroes;
 // For an internal 64-bit signed representation x, the represented real
 // number is x/2^32.
 #[derive(Clone, Copy, Debug, Eq)]
+#[repr(transparent)]
 pub(crate) struct FXR(pub(crate) u64);
 
 impl Default for FXR {

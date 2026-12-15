@@ -48,7 +48,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def build(work, out):
+def prepare(work):
     # Use the same isolated, locked builds as tools/thumb_bench.sh.
     for name in ("fn-dsa-comm", "fn-dsa-kgen", "fn-dsa-sign"):
         src = SIGN.parent / name
@@ -67,12 +67,19 @@ path = "tools/qemu/main.rs"
 required-features = ["experimental_fixed"]
 test = false
 """)
+    return crate
+
+
+def build(work, out, keys=None):
+    crate = prepare(work)
     flags = ["--release", "--locked", "--offline"]
     env = dict(
         os.environ,
         FN_DSA_ARM_FIXTURES=str(out),
         FN_DSA_FIXED_VECTORS=str(out / "host.vectors"),
     )
+    if keys is not None:
+        env["FN_DSA_QEMU_KEYS"] = str(keys)
     subprocess.run(
         [
             "cargo",
@@ -114,7 +121,7 @@ test = false
         shutil.copy(crate / "target" / TARGET / "release/qemu", out / f"sign-{n}.elf")
 
 
-def check_elf(image):
+def check_elf(image, limit=LIMIT, reserve=4096):
     # Count all loaded RAM, including alignment and NOLOAD storage.
     # ELF32 little-endian Arm, including every PT_LOAD emitted by the linker.
     data = image.read_bytes()
@@ -138,23 +145,23 @@ def check_elf(image):
         else:
             require(
                 RAM <= addr
-                and addr + memsz <= RAM + LIMIT
+                and addr + memsz <= RAM + limit
                 and not flags & 1
                 and filesz == 0,
                 "unexpected RAM segment",
             )
             ram_end = max(ram_end, addr + memsz)
-    require(0 < code and RAM < ram_end <= RAM + LIMIT - 4096, "bad memory layout")
+    require(0 < code and RAM < ram_end <= RAM + limit - reserve, "bad memory layout")
     return code, ram_end - RAM
 
 
-def boot(out, n, image, mode):
+def boot(out, n, image, mode, prefix="sign"):
     name = f"input-{n}.bin"
     (out / name).write_bytes(image + struct.pack("<I", mode))
     cmd = [
         *QEMU,
         "-kernel",
-        f"sign-{n}.elf",
+        f"{prefix}-{n}.elf",
         "-device",
         f"loader,file={name},addr={KEY:#x},force-raw=on",
     ]

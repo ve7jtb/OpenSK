@@ -60,6 +60,12 @@ const MOD_LARGE_BL: [usize; 10] = [ 1, 2, 3, 6, 11, 21, 40, 78, 155, 308 ];
 // Minimum depth for which intermediate (f,g) values are saved.
 const MIN_SAVE_FG: [u32; 11] = [ 0, 0, 1, 2, 2, 2, 2, 2, 3, 3, 4 ];
 
+// In a four-word-per-coefficient arena, recompute one extra level
+// so the deepest Bezout workspace never overwrites saved resultants.
+fn save_depth(logn: u32, len: usize) -> u32 {
+    MIN_SAVE_FG[logn as usize] + u32::from(len == 4 << logn)
+}
+
 // When log(n) >= MIN_LOGN_FGNTT, we use the NTT to subtract (k*f,k*g)
 // from (F,G) during the reduction.
 const MIN_LOGN_FGNTT: u32 = 4;
@@ -102,12 +108,8 @@ pub(crate) fn solve_NTRU(logn: u32,
     }
 
     // Solution is in the first 2*n slots of tmp_u32.
-    // We must check that all coefficients are in [-127,+127].
-    for i in 0..(2 * n) {
-        let z = tmp_u32[i] as i32;
-        if z < -127 || z > 127 {
-            return false;
-        }
+    if !in_range(&tmp_u32[..2*n]) {
+        return false;
     }
 
     // Success! Return the result.
@@ -116,6 +118,29 @@ pub(crate) fn solve_NTRU(logn: u32,
         G[i] = (tmp_u32[i + n] as i32) as i8;
     }
     return true;
+}
+
+fn in_range(coeffs: &[u32]) -> bool {
+    coeffs.iter().all(|&x| (-127..=127).contains(&(x as i32)))
+}
+
+// The compact solver leaves F and G in the first 2n words. The caller
+// encodes F directly and discards G only after checking both ranges.
+#[cfg(feature = "experimental_compact")]
+pub(crate) fn solve_compact(logn: u32, f: &[i8], g: &[i8], words: &mut [u32]) -> bool {
+    assert!(matches!(logn, 9 | 10));
+    let n = 1usize << logn;
+    assert_eq!(words.len(), 4 * n);
+    if !solve_NTRU_deepest(logn, f, g, words) {
+        return false;
+    }
+    for depth in (1..logn).rev() {
+        fn_dsa_comm::progress();
+        if !solve_NTRU_intermediate(logn, f, g, depth, words, &mut []) {
+            return false;
+        }
+    }
+    solve_NTRU_depth0(logn, f, g, words, &mut []) && in_range(&words[..2*n])
 }
 
 // Solving the NTRU equation, deepest level.
@@ -132,6 +157,16 @@ fn solve_NTRU_deepest(logn: u32,
     // since degree is 1 at the deepest level, then NTT is a no-op and
     // we have (f,g) in RNS.
     make_fg_deepest(logn, f, g, tmp);
+    #[cfg(feature = "experimental_compact")]
+    if tmp.len() == 4 << logn {
+        // Four resultants and four Bezout temporaries must fit before
+        // the shallowest live saved pair. Check the layout explicitly.
+        let mut end = tmp.len();
+        for d in save_depth(logn, tmp.len())..logn {
+            end -= MOD_SMALL_BL[d as usize] << (logn + 1 - d);
+        }
+        assert!(end >= 8 * slen);
+    }
 
     // Reorganize work area:
     //   Fp   output F (slen)
@@ -189,7 +224,7 @@ fn solve_NTRU_intermediate(logn_top: u32,
     // Fd is in plain representation.
 
     // Get (f,g) for this level.
-    let min_sav = MIN_SAVE_FG[logn_top as usize];
+    let min_sav = save_depth(logn_top, tmp_u32.len());
     if depth < min_sav {
         // (f,g) were not saved previously, recompute them.
         make_fg_intermediate(logn_top, f, g, depth,
@@ -351,6 +386,22 @@ fn solve_NTRU_intermediate(logn_top: u32,
     let use_sub_ntt = depth > 1 && logn >= MIN_LOGN_FGNTT;
     let slen_adj = if use_sub_ntt { slen + 1 } else { slen };
 
+    // An empty external FFT buffer selects the compact workspace.
+    // Protect all shallower saved levels. Reserve only rt3,
+    // borrowing the subtraction workspace for rt1 between uses.
+    #[cfg(feature = "experimental_compact")]
+    let (tmp_u32, tmp_fxr) = if tmp_fxr.is_empty() {
+        let mut end = tmp_u32.len();
+        for d in min_sav..depth {
+            end -= MOD_SMALL_BL[d as usize] << (logn_top + 1 - d);
+        }
+        let count = 2 * n;
+        let (words, fixed) = tmp_u32[..end].split_at_mut(end - count);
+        (words, crate::compact::fixed(fixed))
+    } else {
+        (tmp_u32, tmp_fxr)
+    };
+
     // Current memory layout:
     //   Ft    F from this level (unreduced) (llen * n) (plain)
     //   ft    f from this level (slen_adj * n) (plain)
@@ -435,11 +486,13 @@ fn solve_NTRU_intermediate(logn_top: u32,
     //   k,t2 can share the same space as rt1
     {
         let (Ft, work) = tmp_u32.split_at_mut(llen * n);
-        let (ft, work) = work.split_at_mut(slen_adj * n);
+        // At depth one subtraction reads the original f, so k
+        // can overwrite the now obsolete transformed f.
+        let keep = if depth == 1 && tmp_fxr.len() == n { 0 } else { slen_adj * n };
+        let (ft, work) = work.split_at_mut(keep);
         let (k, t2) = work.split_at_mut(n);
 
         let (rt3, work) = tmp_fxr.split_at_mut(n);
-        let (rt1, _) = work.split_at_mut(n);
 
         // Ft, ft and rt3 are already set.
         // If we use poly_sub_scaled_ntt(), then we convert f to NTT.
@@ -467,6 +520,14 @@ fn solve_NTRU_intermediate(logn_top: u32,
         let reduce_bits = REDUCE_BITS[logn_top as usize];
         loop {
             fn_dsa_comm::progress();
+            #[cfg(feature = "experimental_compact")]
+            let rt1 = if work.is_empty() {
+                crate::compact::fixed(&mut t2[..2*n])
+            } else {
+                &mut work[..n]
+            };
+            #[cfg(not(feature = "experimental_compact"))]
+            let rt1 = &mut work[..n];
             // Convert F into fixed-point. We want to apply scaling
             // scale_FG + scale_x.
             let (sch, coff) = divrem31(scale_FG);
@@ -554,7 +615,7 @@ fn solve_NTRU_depth0(logn: u32,
     let (t2, work) = work.split_at_mut(n);
     let (t3, work) = work.split_at_mut(n);
     let (t4, work) = work.split_at_mut(n);
-    let (t5, _) = work.split_at_mut(n);
+    let t5 = work;
 
     // Convert Fd to RNS+NTT, into t3.
     mp_mkgm(logn, P0.g, p, p0i, t4);
@@ -654,6 +715,47 @@ fn solve_NTRU_depth0(logn: u32,
         t3[i] = mp_norm(t3[i], p) as u32;
     }
 
+    // A compact solve uses four arrays. Expand t3 backward into
+    // t3:t4, move its real half to t4, then expand t2 into t2:t3.
+    #[cfg(feature = "experimental_compact")]
+    if tmp_fxr.is_empty() {
+        fn expand(logn: u32, buf: &mut [u32]) {
+            for i in (0..1usize << logn).rev() {
+                let v = ((buf[i] as i32 as i64) << 22) as u64;
+                crate::compact::fixed(buf)[i] = FXR::from_u64_scaled32(v);
+            }
+            vect_FFT(logn, crate::compact::fixed(buf));
+        }
+        let (_, work) = tmp_u32.split_at_mut(n);
+        expand(logn, &mut work[n..]);
+        work.copy_within(n..2*n, 2*n);
+        let (num, den) = work.split_at_mut(2*n);
+        expand(logn, num);
+        vect_div_selfadj_fft(logn, crate::compact::fixed(num), crate::compact::fixed(den));
+        vect_iFFT(logn, crate::compact::fixed(num));
+        for i in 0..n {
+            num[i] = mp_set(crate::compact::fixed(num)[i].round(), p);
+        }
+        let (t1, work) = tmp_u32.split_at_mut(n);
+        let (t2, work) = work.split_at_mut(n);
+        let (t3, t4) = work.split_at_mut(n);
+        // Transform k and f first. Once F is reduced, g replaces k.
+        mp_mkgm(logn, P0.g, p, p0i, t4);
+        poly_mp_set_small(logn, f, p, t3);
+        mp_NTT(logn, t2, t4, p, p0i);
+        mp_NTT(logn, t3, t4, p, p0i);
+        for i in 0..n {
+            let mf = mp_mmul(t3[i], R2, p, p0i);
+            t1[i] = mp_sub(t1[i], mp_mmul(mf, t2[i], p, p0i), p);
+        }
+        poly_mp_set_small(logn, g, p, t2);
+        mp_NTT(logn, t2, t4, p, p0i);
+        for i in 0..n {
+            let mg = mp_mmul(t2[i], R2, p, p0i);
+            t2[i] = mp_div(mp_add(Q, mp_mmul(mg, t1[i], p, p0i), p), t3[i], p);
+        }
+        return finish(logn, t1, t2, t3, p, p0i);
+    }
     let SCALE = 32 - 10;
     // We need to divide t2 by t3, and round the result. We convert
     // them to FFT representation, downscaled by 2^10 (to avoid overflows).
@@ -717,6 +819,10 @@ fn solve_NTRU_depth0(logn: u32,
         t2[i] = tG;
     }
 
+    finish(logn, t1, t2, t3, p, p0i)
+}
+
+fn finish(logn: u32, t1: &mut [u32], t2: &mut [u32], t3: &mut [u32], p: u32, p0i: u32) -> bool {
     // Convert back F and G into normal representation.
     mp_mkigm(logn, PRIMES[0].ig, p, p0i, t3);
     mp_iNTT(logn, t1, t3, p, p0i);
@@ -773,7 +879,7 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
     // inverse NTT as we go, so that we get the sources in RNS (non-NTT).
     {
         let (fs, gs) = fgs.split_at_mut(n * slen);
-        let (igm, _) = data.split_at_mut(n);
+        let igm = &mut *data;
         for i in 0..slen {
             let p = PRIMES[i].p;
             let p0i = PRIMES[i].p0i;
@@ -788,9 +894,12 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
                     mp_mmul(gs[ks + 2 * j], gs[ks + 2 * j + 1], p, p0i),
                     R2, p, p0i);
             }
-            mp_mkigm(logn, PRIMES[i].ig, p, p0i, igm);
-            mp_iNTT(logn, &mut fs[ks..], igm, p, p0i);
-            mp_iNTT(logn, &mut gs[ks..], igm, p, p0i);
+            // If there are no additional moduli, fs and gs are dead.
+            if tlen > slen || igm.len() >= n {
+                mp_mkigm(logn, PRIMES[i].ig, p, p0i, igm);
+                mp_iNTT(logn, &mut fs[ks..], igm, p, p0i);
+                mp_iNTT(logn, &mut gs[ks..], igm, p, p0i);
+            }
         }
     }
 
@@ -853,6 +962,7 @@ fn make_fg_intermediate(logn_top: u32,
 // computed); otherwise, this function returns true. There is no such
 // test on g.
 fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
+    let min_sav = save_depth(logn, work.len());
     make_fg_depth0(logn, f, g, work);
 
     // Compute all the reduced (f,g) values, saving the intermediate
@@ -861,7 +971,7 @@ fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
         fn_dsa_comm::progress();
         make_fg_step(logn, d, work);
         let d2 = d + 1;
-        if d2 < logn && d2 >= MIN_SAVE_FG[logn as usize] {
+        if d2 < logn && d2 >= min_sav {
             let slen = MOD_SMALL_BL[d2 as usize];
             let fglen = slen << (logn + 1 - d2);
             let sav_off = work.len() - fglen;

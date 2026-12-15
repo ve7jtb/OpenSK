@@ -80,9 +80,15 @@ regions:
     // RBAR, RASR. Read-only normal memory, RAM XN, device windows XN.
     .word 0,          0x0602c027   // 1 MiB minus two subregions = 768 KiB
     .word key,        0x1602001d   // 32 KiB for the key and public inputs
+    .ifdef LARGE_RAM
+    .word 0x20000000, 0x1303001f   // diagnostic baseline only, 64 KiB
+    .word 0, 0
+    .word 0, 0
+    .else
     .word 0x20000000, 0x1303001b   // 16,384
     .word 0x20004000, 0x13038017   // + 3,584
     .word 0x20004e00, 0x13030009   // + 32 = 20,000
+    .endif
     .word guard,      0x10000009   // deny 32 bytes above static buffers
     .word 0x40000000, 0x13010009   // timer 0
     .word 0x40004000, 0x13010009   // UART 0
@@ -127,7 +133,7 @@ normal:
     subs r5, r5, r1
     str r5, [r4, #4]
 
-    // Check the complete 12n-byte scratch wipe and stack restoration.
+    // Check the scratch wipe up to the output and stack restoration.
     ldr r0, =workspace
     ldr r1, =signature
 6:  ldr r2, [r0], #4
@@ -154,7 +160,11 @@ normal:
     str r0, [r4, #24]
     ldr r0, =degree
     str r0, [r4, #28]
+    .ifdef KEYGEN
+    ldr r0, =0x4e45474b       // KGEN
+    .else
     ldr r0, =0x4e474953       // SIGN
+    .endif
     str r0, [r4]
     mov r0, r4
     movs r1, #32

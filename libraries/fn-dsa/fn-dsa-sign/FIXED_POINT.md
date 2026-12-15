@@ -345,6 +345,64 @@ sampler and nested frames. Interleaved SHAKE previously added
 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
+### Compact key generation on Cortex-M3
+
+From `libraries/fn-dsa/fn-dsa-sign`, run
+`python3 tools/qemu/keygen.py`. This test exports deterministic private
+keys over UART. Use public fixtures only. The experimental generator
+is opt-in through `fn-dsa-kgen/experimental_compact`. The application
+must clear the arena after consuming the two encoded keys.
+
+The compact generator uses 18n bytes including both outputs. The first
+2n bytes hold f and g. The other 16n bytes serve as an invertibility
+buffer, a pair of fixed-point spectra and a four-word-per-coefficient
+NTRU workspace at different times. Orthogonalization consumes each
+reciprocal immediately. The solver recomputes one extra level to leave
+room for the deepest Bezout step. Intermediate transforms borrow the
+subtraction buffer. At the top level, expanding coefficients backward
+allows the numerator and denominator to share storage. Once F is reduced,
+g replaces k. Key encoding reuses the last 8n bytes of the arena.
+
+The reference image uses a diagnostic 64 KiB window. The compact image
+enforces 20,000 bytes with the linker and MPU. Both images check faults
+above RAM, on the guard and on read-only input. Mode bit 0 enables
+SysTick and bit 1 chooses the complementary stack fill. The first seed
+uses both fills. Run the compact image with interrupts on and off for
+every seed because interrupt alignment varies with keygen retries.
+
+| Degree | Reference peak RAM | Compact static | Compact peak stack | Compact peak RAM | Remaining |
+|---|---:|---:|---:|---:|---:|
+| 512 | 28,480 | 9,408 | 1,264 | 10,672 | 9,328 |
+| 1024 | 54,976 | 18,624 | 1,264 | 19,888 | 112 |
+
+These are observed peaks in bytes, including the two keys, test inputs,
+report, guard and stack. A separate block-entry stack trace on seed 1
+confirmed 1,228 bytes without interrupts. That seed missed the 1,264-byte
+interrupt peak at 1024. The compact 1024 image reserves 1,376 bytes for
+the stack. Its margin is too small to assume room for platform code,
+nested interrupts or another compiler configuration.
+
+| Degree | Reference median | Compact median | Compact range | Compact host median |
+|---|---:|---:|---:|---:|
+| 512 | 491.3 ms | 487.9 ms | 429.2–730.6 ms | 0.190 s |
+| 1024 | 1,655.9 ms | 1,640.1 ms | 1,436.1–2,993.5 ms | 3.799 s |
+
+The first three timing columns use QEMU 11.1.4 AN385 virtual time
+at eight nanoseconds per guest instruction. Each median uses eight
+public 32-byte seeds filled with byte values 1 through 8, SysTick off.
+The host column includes emulator startup and UART output. Different
+MPU mappings make host timings across builds difficult to compare.
+Key generation has variable rejection counts. These samples establish
+neither a maximum runtime nor physical SLC38IMA800A8 performance.
+
+Each guest pair must equal the standard host generator's encoded bytes.
+The signing test uses the guest pairs and expands them on the host.
+The first pair for each degree also signs in QEMU with its 8,192 or
+16,384 byte read-only expanded key. The independent Python verifier
+checks guest and host signatures and rejects wrong messages. Timing
+and RAM above exclude expansion, persistence and signing. A combined
+on-card key provisioning path remains unmeasured.
+
 ### Bare-metal Cortex-M3 benchmark for SLC38IMA800A8
 
 Run the following from `libraries/fn-dsa/fn-dsa-sign` for **public
