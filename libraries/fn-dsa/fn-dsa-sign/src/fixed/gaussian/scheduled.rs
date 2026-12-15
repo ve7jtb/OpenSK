@@ -12,7 +12,14 @@ mod thumb2;
 const PROPOSALS: usize = 64;
 // Keep one Horner chain live on microcontrollers.
 const WIDE: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
-const BATCH: usize = if WIDE { 8 } else { 4 };
+// Four 288-byte reads on Arm retain the exact 64-proposal stream.
+const BATCH: usize = if WIDE {
+    8
+} else if cfg!(target_arch = "arm") {
+    16
+} else {
+    4
+};
 
 #[cfg(all(
     target_arch = "arm",

@@ -284,7 +284,7 @@ The proposal loop keeps drawing after success. If none succeeded, carry
 a placeholder through the remaining work and reject the entire candidate.
 The scalar oracle compares the arithmetic, first success and exact stream
 position after 1,152 bytes per draw. The Arm microcontroller path uses
-16 reads of four draws each, initializing the block once. It evaluates
+four reads of 16 proposals each, initializing the block once. It evaluates
 one polynomial at a time and selects each result immediately with a
 mask. The Thumb-2 kernels use bounded register shifts. The portable compact path retains six masked fixed-distance
 shifts. AArch64 and x86-64 use eight batches of eight and a native
@@ -379,19 +379,19 @@ The three-phase column is the median of per-seed time sums.
 
 | Degree | Keygen ms | Expansion ms | Sign ms | Three phases ms |
 |---|---:|---:|---:|---:|
-| 512 | 498.05 | 119.91 | 2,887.44 | 3,505.44 |
-| 1024 | 1,664.14 | 244.75 | 8,620.41 | 10,529.79 |
+| 512 | 498.05 | 119.91 | 2,868.77 | 3,486.77 |
+| 1024 | 1,664.14 | 244.75 | 8,556.12 | 10,465.51 |
 
 | Degree | Slot bytes | Static RAM | Keygen peak | Expansion peak | Sign peak | Remaining |
 |---|---:|---:|---:|---:|---:|---:|
-| 512 | 8,192 | 8,384 | 9,616 | 9,792 | 10,008 | 9,992 |
-| 1024 | 16,384 | 16,576 | 17,808 | 17,984 | 18,200 | 1,800 |
+| 512 | 8,192 | 8,384 | 9,616 | 9,792 | 10,216 | 9,784 |
+| 1024 | 16,384 | 16,576 | 17,808 | 17,984 | 18,408 | 1,592 |
 
-Compared with `1049cf6`, median signing time fell by 120.50 ms
-(1.38%) for 1024 and 26.61 ms (0.91%) for 512. Each of the eight
-seeds improved for both degrees. All 36 guest signatures matched
-the baseline byte for byte. Peak signing stack use fell by eight
-bytes while code and constants grew by 1,792 bytes.
+Compared with `58464ac`, median signing time fell by 64.29 ms
+(0.75%) for 1024 and 18.67 ms (0.65%) for 512. All eight seeds
+improved for both degrees. All 36 guest signatures matched the
+baseline byte for byte. Peak signing stack use grew by 208 bytes
+and code and constants grew by 2,816 bytes.
 
 The first target shares loads across four coefficients. Unsigned
 hash coefficients use blocks of at most 256 terms to keep each sum
@@ -400,11 +400,11 @@ also swaps the middle bytes of each SHAKE output word with REV,
 LSR and BFI and carries the streamed rounding bit directly into
 the high sum. The number of attempts and proposals is unchanged.
 
-The linked image uses 187,269 bytes of code and constants. All
+The linked image uses 190,085 bytes of code and constants. All
 phases pay for the same arena, input block, report and guard. The
-peak stacks were 1,232, 1,408 and 1,624 bytes respectively. Separate
-block-entry stack-pointer traces confirmed the peaks and detected
-four untouched bytes during signing without interrupts.
+peak stacks were 1,232, 1,408 and 1,832 bytes respectively. Separate
+block-entry stack-pointer traces confirmed signing depths of
+1,796 bytes without SysTick and 1,832 bytes with SysTick.
 
 QEMU 11.1.4 ran eight distinct seeds per degree, with SysTick off
 and on and a second stack fill for seed 1. Times use the eight
@@ -421,6 +421,37 @@ separate MPU region. It consumes no bytes from the SRAM window.
 There is no simulation of erase granularity, write latency, power
 loss or retention across resets. The experiment does not establish
 physical card latency, safe provisioning or side-channel resistance.
+
+#### Ten signing trials against 58464ac
+
+These are signing-only QEMU instruction counts for a single fixture
+per degree with SysTick off. Stack is the fill watermark in bytes.
+The integrated figures above include the full static workspace and
+interrupt tests. All 20 experimental signatures matched the two
+baseline signatures and passed independent verification with
+wrong-message controls.
+
+| Round | Parent | Change | 512 | 1024 | Stack |
+|---|---|---|---:|---:|---:|
+| 0 | - | Baseline (58464ac) | 360,939,065 | 1,077,521,955 | 1,588 |
+| 1 | 0 | Two groups per loop | 360,589,095 | 1,075,628,420 | 1,588 |
+| 2 | 0 | Four groups per loop | 360,415,070 | 1,074,686,305 | 1,588 |
+| 3 | 0 | Eight groups per loop | 360,333,210 | 1,074,237,250 | 1,588 |
+| 4 | 0 | Eight proposals per read | 359,740,990 | 1,074,327,090 | 1,652 |
+| 5 | 0 | Sixteen proposals per read | 359,264,290 | 1,073,055,890 | 1,796 |
+| 6 | 0 | Signed fraction correction | 361,347,640 | 1,078,746,660 | 1,604 |
+| 7 | 6 | Separate fraction function | 365,010,230 | 1,089,713,700 | 1,580 |
+| 8 | 0 | Batched hash extraction | 361,762,350 | 1,079,961,200 | 1,620 |
+| 9 | 0 | Sixteen groups, shared loop tail | 360,279,605 | 1,073,952,100 | 1,588 |
+| 10 | 9 | Rounds 5 and 9 combined | 358,604,830 | 1,069,486,035 | 1,796 |
+
+Round 10 retains the four 288-byte reads and the Thumb-2 loop
+over 16 groups of four samples. The public group count selects
+the entry into the first pass. The cursor adjustment cancels
+the skipped offsets, so each sample and basis read stays in range.
+The loop applies to both unsigned targets and signed reconstruction.
+The signed fraction and hash extraction experiments cost more
+instructions for both degrees and were discarded.
 
 ### Compact key generation on Cortex-M3
 
