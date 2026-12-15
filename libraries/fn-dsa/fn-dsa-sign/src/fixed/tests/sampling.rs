@@ -355,37 +355,43 @@ fn signature_vectors() {
                 &mut reference,
             )
             .unwrap();
+            use signing::Backend::{Compact, Full};
             macro_rules! compare {
-                ($t:ty) => {{
+                ($t:ty,$variant:ident,$len:expr,$lane:ty) => {{
                     let mut sig = vec![0; reference.len()];
-                    let mut work = vec![<$t>::default(); len];
+                    let mut work = vec![<$t>::default(); $len];
                     if i == 1 {
                         assert_eq!(
-                            signing::sign(
+                            signing::sign::<$lane>(
                                 &key,
                                 &[r; 40],
                                 &ctx,
                                 msg,
                                 &mut sig,
-                                &mut work[..len - 1]
+                                $variant(&mut work[..$len - 1])
                             ),
                             Err(Error::ScratchTooSmall)
                         );
                     }
-                    let counter =
-                        signing::sign(&key, &[r; 40], &ctx, msg, &mut sig, &mut work).unwrap();
-                    assert!(
-                        sig == reference,
-                        "{} logn={logn} key={i} attempt={counter}",
-                        stringify!($t)
-                    );
+                    let trace = signing::sign::<$lane>(
+                        &key,
+                        &[r; 40],
+                        &ctx,
+                        msg,
+                        &mut sig,
+                        $variant(&mut work),
+                    )
+                    .unwrap();
+                    assert!(sig == reference, "{} logn={logn} key={i}", stringify!($t));
                     if let Some(file) = vectors.as_mut() {
                         writeln!(file, "{}{}", hex::encode(&pk), hex::encode(&sig)).unwrap();
                     }
-                    counter
+                    trace
                 }};
             }
-            assert_eq!(compare!(Q32), compare!(Q64));
+            let packed = compare!(Q32, Full, len, Q32);
+            assert_eq!(packed, compare!(Q64, Full, len, Q64));
+            assert_eq!(packed, compare!(compact::Word, Compact, n, Q32));
         }
     }
 }

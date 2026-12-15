@@ -53,14 +53,26 @@ pub(super) fn prepare<T: Lane>(
     Ok(())
 }
 
+pub(super) enum Backend<'a, T> {
+    Full(&'a mut [T]),
+    Compact(&'a mut [compact::Word]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Trace {
+    counter: u8,
+    samples: [alloc::vec::Vec<i16>; 2],
+    tail: [u8; 32],
+}
+
 pub(super) fn sign<T: Lane>(
     key: &[u8],
     random: &[u8; 40],
     ctx: &DomainContext,
     msg: &[u8],
     sig: &mut [u8],
-    work: &mut [T],
-) -> Result<u8, Error> {
+    mut backend: Backend<T>,
+) -> Result<Trace, Error> {
     let logn = match key.first() {
         Some(0x59) => 9,
         Some(0x5a) => 10,
@@ -70,8 +82,10 @@ pub(super) fn sign<T: Lane>(
     if sig.len() != signature_size(logn) || ctx.0.len() > 255 {
         return Err(Error::Degree);
     }
-    if work.len() < 7 * n - 4 {
-        return Err(Error::ScratchTooSmall);
+    match &backend {
+        Backend::Full(w) if w.len() < 7 * n - 4 => return Err(Error::ScratchTooSmall),
+        Backend::Compact(w) if w.len() < n => return Err(Error::ScratchTooSmall),
+        _ => {}
     }
     let mut f = vec![0; n];
     let mut g = vec![0; n];
@@ -104,33 +118,110 @@ pub(super) fn sign<T: Lane>(
     sh.flip();
     sh.extract(&mut seed[..40]);
     let hm = &mut tmp[..n];
-    let (a, w) = work.split_at_mut(n);
-    let (b, w) = w.split_at_mut(n);
-    let (c, w) = w.split_at_mut(n);
-    let (t0, w) = w.split_at_mut(n);
-    let (t1, w) = w.split_at_mut(n);
+    let expanded = match &backend {
+        Backend::Compact(_) => expand(basis)?,
+        Backend::Full(_) => vec![],
+    };
     let mut z0 = vec![0; n];
     let mut z1 = vec![0; n];
     let mut s2 = vec![0; n];
     for counter in 0..27 {
         seed[40] = counter;
         let mut s = Sampler::new(n, &seed)?;
-        let mut nonce = [0; 40];
-        s.next_bytes(&mut nonce);
-        hash_to_point(&nonce, &mu, hm);
-        prepare(basis, hm, [a, b, c], [t0, t1])?;
-        tree::sample_tree(&mut s, t0, t1, a, b, c, w)?;
-        for (src, dst) in [(&mut *t0, &mut z0), (&mut *t1, &mut z1)] {
-            transform(src, true)?;
-            for (&v, d) in src.iter().zip(dst) {
-                *d = i16::try_from(scale_down(v.raw(), 64)?).map_err(|_| Error::Overflow)?;
+        let accepted = match &mut backend {
+            Backend::Compact(work) => compact::candidate(
+                &mut s,
+                basis,
+                &expanded,
+                &mu,
+                sig,
+                compact::Buffers {
+                    work,
+                    point: hm,
+                    samples: [&mut z0, &mut z1],
+                    s2: &mut s2,
+                },
+            )?,
+            Backend::Full(work) => {
+                let mut nonce = [0; 40];
+                s.next_bytes(&mut nonce);
+                hash_to_point(&nonce, &mu, hm);
+                let (a, w) = work.split_at_mut(n);
+                let (b, w) = w.split_at_mut(n);
+                let (c, w) = w.split_at_mut(n);
+                let (t0, w) = w.split_at_mut(n);
+                let (t1, w) = w.split_at_mut(n);
+                prepare(basis, hm, [a, b, c], [t0, t1])?;
+                tree::sample_tree(&mut s, t0, t1, a, b, c, w)?;
+                for (src, dst) in [(&mut *t0, &mut z0), (&mut *t1, &mut z1)] {
+                    transform(src, true)?;
+                    for (&v, d) in src.iter().zip(dst) {
+                        *d =
+                            i16::try_from(scale_down(v.raw(), 64)?).map_err(|_| Error::Overflow)?;
+                    }
+                }
+                if reconstruct(basis, [&z0, &z1], hm, &mut s2)?
+                    && codec::comp_encode(&s2, &mut sig[41..])
+                {
+                    sig[0] = 0x30 + logn as u8;
+                    sig[1..41].copy_from_slice(&nonce);
+                    true
+                } else {
+                    false
+                }
             }
-        }
-        if reconstruct(basis, [&z0, &z1], hm, &mut s2)? && codec::comp_encode(&s2, &mut sig[41..]) {
-            sig[0] = 0x30 + logn as u8;
-            sig[1..41].copy_from_slice(&nonce);
-            return Ok(counter);
+        };
+        if accepted {
+            let mut tail = [0; 32];
+            s.next_bytes(&mut tail);
+            return Ok(Trace {
+                counter,
+                samples: [z0, z1],
+                tail,
+            });
         }
     }
     Err(Error::RetryLimit)
+}
+
+// Host-side expansion for public fixtures. Only the resulting slice is needed
+// by the compact sampler. No message or nonce enters this computation.
+fn expand_branch(d: &[Q32], out: &mut alloc::vec::Vec<Q32>) -> Result<(), Error> {
+    if d.len() == 2 {
+        out.push(d[0]);
+        return Ok(());
+    }
+    let mut halves = vec![Q32::default(); d.len()];
+    tree::split(d, &mut halves, true)?;
+    let (a, b) = halves.split_at_mut(d.len() / 2);
+    let mut c = a.to_vec();
+    tree::ldl(a, b, &mut c)?;
+    out.extend_from_slice(b);
+    expand_branch(&c, out)?;
+    expand_branch(a, out)
+}
+
+pub(super) fn expand(basis: [&[i8]; 4]) -> Result<alloc::vec::Vec<Q32>, Error> {
+    let n = basis[0].len();
+    let mut out = alloc::vec::Vec::with_capacity(compact::expanded_len(n)?);
+    let mut unit = vec![0; n];
+    unit[0] = 1;
+    let mut a = vec![Q32::default(); n];
+    let mut b = a.clone();
+    let mut c = a.clone();
+    let mut t0 = a.clone();
+    let mut t1 = a.clone();
+    prepare(basis, &unit, [&mut a, &mut b, &mut c], [&mut t0, &mut t1])?;
+    tree::ldl(&a, &mut b, &mut c)?;
+    for j in 0..n / 2 {
+        let filter = add(load(&t0, j), complex(load(&t1, j), load(&b, j))?)?;
+        save(&mut t0, j, filter)?;
+    }
+    Q32::ifft(&mut t0)?;
+    Q32::ifft(&mut b)?;
+    out.extend_from_slice(&t0);
+    out.extend_from_slice(&b);
+    expand_branch(&c, &mut out)?;
+    expand_branch(&a, &mut out)?;
+    Ok(out)
 }

@@ -4,6 +4,7 @@
 //! Enabling this module does not change key generation or select a new signer.
 
 mod arithmetic;
+pub mod compact;
 mod gaussian;
 pub use gaussian::Sampler;
 mod reconstruct;

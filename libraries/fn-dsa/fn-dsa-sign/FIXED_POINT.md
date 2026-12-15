@@ -114,11 +114,48 @@ both thumbv7m-none-eabi and thumbv7em-none-eabi with the nightly below
 services, USB buffers, interrupts and application stack. No vendor SDK,
 linker map or device measurements were used.
 
-Replay public fixtures only on the controller and compare the returned
-s2 with the host result. Never export actual signing intermediates.
-Even the smallest full sampling workspace exceeds total chip RAM.
-Full on-chip signing needs a different sampling schedule or representation.
-NVM is not counted as scratch RAM.
+## Compact sampling for the 24 kB target
+
+The compact backend trades per-key nonvolatile storage and quadratic
+convolutions for RAM. Only use public fixtures. Host test setup expands the
+basis once using Q32. A unit point gives the root target filters. Store the
+coefficient polynomials (-F + f L)/q and L, then the right and left LDL
+trees in preorder, with one real pivot per leaf. This costs
+n (log2(n) + 2) Q32 entries plus 4n bytes of basis. The expansion is
+key-dependent and requires the same protection as the signing key.
+
+The allocation-free `compact::candidate` starts with a counter-seeded
+sampler and a message representative. It hashes the nonce, computes hm f/q,
+samples z1, then computes hm ((-F + f L)/q) - z1 L for the left branch.
+Both convolutions use the negacyclic ring. Each branch reuses a single
+Q24.40 polynomial with checked narrowing and ties-to-even rounding.
+An index rotation separates even and odd spectra in place. Adding t1 L
+before visiting the right child and subtracting z1 L afterwards avoids
+saving the original target. These changes alter rounding. Agreement on
+the fixtures does not establish precision bounds or distributional safety.
+
+| Bytes | 512 | 1024 |
+|---|---:|---:|
+| Q24.40 work | 4,096 | 8,192 |
+| Point, z0, z1, s2 | 4,096 | 8,192 |
+| Encoded signature | 666 | 1,280 |
+| Sampler allowance, mu and seed | 617 | 617 |
+| Provisional stack reserve | 4,096 | 4,096 |
+| **Modeled RAM** | **13,571** | **22,377** |
+| Remaining from 24,000 | 10,429 | 1,623 |
+| Read-only tree and filters | 67,584 | 147,456 |
+| Read-only basis | 2,048 | 4,096 |
+
+The test checks the budget against 24,000 bytes and compilation limits
+sampler state to 512 bytes. On thumbv7m-none-eabi, compiler frame sizes
+were 144 bytes for candidate, 184 for sample and 80 per recursive walk
+(up to ten levels). The 4 KiB reserve is an assumption, not a high-water
+measurement. Direct reads from protected NVM are essential. The model
+excludes host decoding and expansion, application state, interrupts and
+USB services. The host harness retains additional allocations for the
+reference comparisons. A vendor linker map, stack watermark and latency
+measurements are required before treating this as a device fit.
+Never export actual signing intermediates or expanded credentials.
 
 ## Reproduction
 
@@ -152,7 +189,9 @@ spectral component, matching rounded coefficients and matching subsequent
 32 PRNG bytes. These checks do not validate a signature distribution.
 
 The signature test compares complete encodings against binary64 for
-32 public keys per degree and layout in release mode. The 128 rows
+32 public keys per degree in release mode. Q32, Q64 and compact must
+match both sampled vectors, the successful attempt counter and the next
+32 stream bytes. Each also matches binary64 signature bytes. The 192 rows
 represent 64 distinct inputs. The independent Python verifier checks
 each row against the original message and a wrong message.
 
