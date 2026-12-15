@@ -90,7 +90,7 @@ The fixed-point sampler has not been measured on a live board.
 
 ## Signature tests and constrained reconstruction
 
-Only test builds include the end-to-end fixed signer. It uses the existing
+Only test builds include signing from an encoded key. The legacy comparison uses the existing
 key decoder, raw-message transcript, nonce derivation, 27-attempt limit
 and compression. Five spectra become three Gram entries and two targets
 in place. After sampling, both inverse transforms round to nearest with
@@ -160,9 +160,9 @@ with a fresh sampler and overwrites the work area.
 
 Tests require less than 20,000 bytes with reuse, and compilation limits
 sampler state to 512 bytes. For the regenerated tree the compiler reports
-80 bytes per recursive walk (up to ten levels) and 224 bytes for the
+80 bytes per recursive walk (up to ten levels) and 112 bytes for the
 separate leaf on both thumbv7m-none-eabi and thumbv7em-none-eabi.
-The shared attempt body uses 344 and 336 bytes respectively. These are
+The shared reused_inner frame is 136 bytes on both targets. These are
 individual frames. The 4 KiB reserve is an assumption pending a high-water
 measurement. Direct reads from protected NVM are essential. The model
 excludes host decoding and expansion, application state, interrupts and
@@ -263,66 +263,109 @@ still covers the remaining stack, including two extra walk frames when
 restarting. These estimates exclude platform services, interrupts and the
 host fixture generator. A device stack watermark is still required.
 
+### Scheduled Gaussian and signing rejection
+
+`compact::scheduled::sign` is a separate public-fixture experiment. It
+accepts the cached layout, a 64-byte message representative and a 40-byte
+seed already bound to the key, message and fresh randomness by the caller.
+The prefix `FXGS-v01` separates this SHAKE input from legacy streams.
+The new transcript consumes different bytes even for identical inputs.
+Do not reuse this test domain for credential deployment.
+
+For each scalar, evaluate 64 proposals. Each uses the original ten-byte
+base draw and an eight-byte big-endian acceptance draw. Select the first
+success by mask. Nine fixed steps reduce the exponent modulo ln(2), then
+six power-of-two shifts implement the saturated exponent adjustment.
+The proposal loop keeps drawing after success. If none succeeded, carry
+a placeholder through the remaining work and reject the entire candidate.
+The scalar oracle compares the arithmetic, first success and exact stream
+position after 1,152 bytes per draw.
+
+For valid inputs, run two complete counter-separated attempts even if the
+first one succeeds. Each scans 3n/2 SHAKE words for hash-to-point with
+masked placement, reconstructs every coefficient and scans all packed
+destinations for every codeword. The old z1 buffer stages the signature.
+Masked selection keeps the first valid result. Both failures produce
+RetryLimit and a zeroed signature. The caller must handle this failure.
+There is no automatic retry or fallback. The scheduled wrapper wipes the
+used polynomial buffers after processing. Malformed inputs, arithmetic
+errors and invalid scale factors can still exit early.
+
+These limits are experimental engineering choices. The legacy 27-attempt
+failure bound does not apply. Exhaustion probability, distributional effects
+and conformance need separate analysis. A fixed schedule consumes much
+more randomness and CPU time. Both attempts together draw 4,608n bytes
+from the Gaussian PRNG, in addition to the nonces.
+
+| Scheduled signing budget in bytes | 512 | 1024 |
+|---|---:|---:|
+| Expanded payload including basis | 8,192 | 16,384 |
+| Polynomial buffers, 12n | 6,144 | 12,288 |
+| Signature | 666 | 1,280 |
+| Sampler, mu and domain-separated input allowances | 625 | 625 |
+| Provisional stack plus checkpoint frames | 4,496 | 4,496 |
+| **Modeled signing RAM** | **11,931** | **18,689** |
+| Headroom below 20,000 | 8,069 | 1,311 |
+
+The 952-byte attempt frame includes sampler storage. The model also
+charges the sampler allowance separately for conservatism. The recursive
+walk frame was 80 bytes. The scheduled scalar frame was 152 bytes on
+thumbv7m and 144 on thumbv7em. No device high-water measurement is available.
+
 ### Prepared signing benchmark
 
-One release run on an Arm64 macOS host with Rust 1.99.1, default small_context.
-Times are microseconds, median / nearest-rank p95. Three keys per degree,
-one warm-up then eight measured signatures per key and backend, 24 samples
-per cell. The order rotates each round. The timer starts from a prepared
-seed and message representative. Nonce generation, sampling, retries,
-reconstruction and encoding are timed. Key expansion and allocation are
-excluded. All eight outputs are compared after each round. The emulated
-binary64 row uses float_emu. Other rows come from the native build.
+Arm64 macOS host with Rust 1.99.1, release, default small_context.
+Microseconds, median / nearest-rank p95. Three keys per degree with one
+warm-up and nine measured signatures per key and backend, 27 samples per
+cell. Order rotates. Timings include nonce generation, sampling, retries,
+reconstruction and encoding from a prepared seed and message representative.
+Preparation and allocation are excluded. Scheduled signing includes both
+attempts and workspace wiping. The emulated row uses float_emu. Other
+rows use the native build. Host results do not predict SC300 latency.
 
 | Backend | 512 | 1024 |
 |---|---:|---:|
-| Native binary64 | 144 / 186 | 297 / 382 |
-| Emulated binary64 | 1,602 / 1,734 | 3,566 / 3,881 |
-| Q64.64 | 2,695 / 3,307 | 6,657 / 9,242 |
-| Q32.64 | 2,739 / 3,678 | 6,581 / 12,005 |
-| Compact | 1,622 / 1,866 | 5,342 / 6,481 |
-| Compact with reuse | 1,613 / 1,933 | 5,210 / 7,768 |
-| Regenerated tree | 6,555 / 7,531 | 22,584 / 28,082 |
-| Streamed filter | 7,188 / 8,112 | 24,723 / 34,549 |
-| Cached streamed filter | 3,821 / 4,176 | 12,167 / 14,590 |
-
-Compared with the same-size streamed payload, median host latency fell
-46.8% and 50.8%. The host results do not predict SC300 timings.
+| Native binary64 | 158 / 170 | 313 / 330 |
+| Emulated binary64 | 1,622 / 1,721 | 3,566 / 3,669 |
+| Q64.64 | 2,951 / 3,138 | 7,022 / 7,290 |
+| Q32.64 | 3,000 / 3,068 | 7,127 / 7,275 |
+| Compact | 1,770 / 1,848 | 5,635 / 5,726 |
+| Compact with reuse | 1,771 / 1,857 | 5,623 / 5,759 |
+| Regenerated tree | 7,038 / 7,233 | 23,973 / 24,698 |
+| Streamed filter | 7,787 / 7,923 | 26,539 / 27,322 |
+| Cached streamed filter | 4,119 / 4,316 | 13,149 / 13,481 |
+| Scheduled signing | 20,296 / 20,825 | 50,805 / 51,513 |
 
 ### Side-channel assessment for public fixtures
 
-**Keep the backend experimental.** The fixed schedule covers only specific
-arithmetic. In the cached tree, 128-by-64 division uses 64 restoring steps
-and rounds ties to even. The two divisions by 12289 use eight base-65536
-digits. On thumbv7m-none-eabi and thumbv7em-none-eabi, release object
-inspection found no divide instruction or division helper call in
-`fixed_quotient` or `div_q`. Conditional instructions remain. The former
-also has input checks, a loop branch and an overflow exit. Compiler changes
-or the final vendor link can change these observations.
+**Keep this experimental.** The Arm release objects for both targets had
+no conditional jump in the new threshold helper. The inner proposal loop
+had a fixed back edge. The first build optimized the masked copy into a
+skip on rejection. After making the mask opaque with core::hint::black_box,
+both objects performed masked byte updates. This is a compiler-specific
+observation. The [Rust documentation](https://doc.rust-lang.org/std/hint/fn.black_box.html)
+provides no cryptographic guarantee for this barrier. Reinspect
+the final linked firmware, especially after compiler or LTO changes.
 
-| Area | Remaining concern |
-|---|---|
-| Gaussian sampler | Exponent reduction count, byte comparison exit, random consumption and proposal count vary with intermediate values. |
-| Fixed arithmetic | Sign handling, rounding, square-root comparisons, invalid pivots and overflow exits need review on the final target. |
-| Reconstruction and encoding | Early norm rejection, variable compression and retries can vary execution time. |
-| Memory and physical leakage | Checkpoint wiping does not wipe all other intermediates, registers or caller buffers. Fixed addresses do not establish resistance to power or EM leakage. |
+The fixed schedule addresses proposal count, early byte comparisons,
+hash rejection, norm rejection, compression and signature selection.
+Conditional instructions, checked arithmetic, square root, error paths,
+compiler transformations and operand-dependent power remain concerns.
+The old comparison paths still have variable-time Gaussian and retry loops.
+No physical timing, power, EM, fault or USB analysis was performed.
 
-The host timing screen uses eight warm-up pairs then 128 measured pairs
-per degree. It compares a fixed fixture to 16 cycling fixtures copied
-into the same buffers outside timing. Public seeds and message representatives
-match within pairs. A deterministic pseudorandom bit chooses order. The
-timed region covers one attempt. No attempts rejected in this run.
+The host screen used eight warm-ups then 128 pairs per degree. A fixed
+fixture was paired with 16 cycling fixtures at the same addresses, in
+pseudorandom order, with equal public seeds and mu within each pair.
+Each observation timed the complete two-attempt scheduled signer.
 
-| Degree | Mean fixed minus varying (microseconds) | Paired t |
-|---|---:|---:|
-| 512 | -45.44 | -1.736 |
-| 1024 | 229.20 | 0.561 |
+| Degree | Fixed minus varying (µs) | Paired t | Fixed failures | Varying failures |
+|---|---:|---:|---:|---:|
+| 512 | -9.65 | -0.320 | 0 | 0 |
+| 1024 | 17.64 | 0.359 | 0 | 0 |
 
-These small, noisy samples do not establish constant time or exclude
-leakage. The screen does not cover rare retries, provisioning or USB.
-Before using secrets, address the variable-time sampler and rejection
-paths, review compiled code and run timing, power and EM assessments
-on the actual device with the final protected storage and USB stack.
+This limited screen cannot establish constant time or exclude leakage.
+It does not characterize rare exhaustion events or protected NVM access.
 
 ## Reproduction
 
@@ -331,7 +374,7 @@ for stable Cargo, as the binary64 CI jobs do. Run from this crate.
 
 ```sh
 python3 tools/fixed_roots.py --check
-cargo +1.99.1 test --locked --release --lib --features experimental_fixed cached_timing_screen -- --ignored --nocapture --test-threads=1
+cargo +1.99.1 test --locked --release --lib --features experimental_fixed scheduled_timing_screen -- --ignored --nocapture --test-threads=1
 for features in experimental_fixed experimental_fixed,float_emu; do
     cargo +1.99.1 test --locked --release --lib --features "$features" prepared_signing -- --ignored --nocapture --test-threads=1
 done
@@ -363,15 +406,18 @@ spectral component, matching rounded coefficients and matching subsequent
 The signature test compares complete encodings against binary64 for
 32 public keys per degree in release mode. Q32, Q64, compact, compact with reuse
 and all three regenerated variants must match both sampled vectors,
-the successful attempt counter and the next
-32 stream bytes. Each also matches binary64 signature bytes. The 448 rows
-represent 64 distinct inputs. The independent Python verifier checks
-each row against the original message and a wrong message.
+the successful attempt counter and the next 32 stream bytes. Each also matches binary64 signature bytes. The scheduled path uses a separate
+Q64 replay of its new stream with ordinary hash-to-point and compression.
+The 514 rows include 64 standard fixtures with seven matching legacy
+encodings and one scheduled encoding each. Two additional public seeds
+exercise natural first rejection and second acceptance, one per degree.
+The independent Python verifier checks every output against the original
+message and a wrong message.
 
 ## Next steps
 
 1. Establish intermediate bounds for the packed targets and i16 samples.
-   Add deterministic fixtures that exercise retries and exhaustion.
+   Quantify the two-attempt failure rate and the effect of bounded sampling.
 2. Reconcile rounding and key eligibility with the selected specification.
    Keep v1 expansion stable. A new acceptance procedure needs a distinct
    credential version. Do not silently reinterpret legacy keys.

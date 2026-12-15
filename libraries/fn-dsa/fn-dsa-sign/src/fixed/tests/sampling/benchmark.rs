@@ -8,11 +8,19 @@ use std::{hint::black_box, time::Instant};
 #[ignore = "manual prepared signing benchmark, use release and one test thread"]
 fn prepared_signing() {
     let names = [
-        "binary64", "Q64", "Q32", "compact", "reuse", "roots", "stream", "cached",
+        "binary64",
+        "Q64",
+        "Q32",
+        "compact",
+        "reuse",
+        "roots",
+        "stream",
+        "cached",
+        "scheduled",
     ];
     for logn in [9, 10] {
         let n = 1usize << logn;
-        let mut times: [Vec<u128>; 8] = core::array::from_fn(|_| Vec::new());
+        let mut times: [Vec<u128>; 9] = core::array::from_fn(|_| Vec::new());
         for id in 1..=3u8 {
             let mut key = vec![0; crate::sign_key_size(logn)];
             let mut pk = vec![0; crate::vrfy_key_size(logn)];
@@ -32,12 +40,12 @@ fn prepared_signing() {
             let mut z0 = vec![0; n];
             let mut z1 = vec![0; n];
             let mut s2 = vec![0; n];
-            let mut sigs = vec![vec![0; crate::signature_size(logn)]; 8];
-            for round in 0..=8 {
+            let mut sigs = vec![vec![0; crate::signature_size(logn)]; 9];
+            for round in 0..=9 {
                 let seed = [id * 17 + round as u8; 40];
                 let mu = [round as u8; 64];
-                for offset in 0..8 {
-                    let index = (offset + round) % 8;
+                for offset in 0..9 {
+                    let index = (offset + round) % 9;
                     let sig = &mut sigs[index];
                     let start = Instant::now();
                     let ok = if index == 0 {
@@ -56,6 +64,20 @@ fn prepared_signing() {
                             &mut point,
                             &mut flr,
                         )
+                    } else if index == 8 {
+                        compact::scheduled::sign(
+                            basis,
+                            &stream,
+                            &mu,
+                            &seed,
+                            sig,
+                            compact::Reused {
+                                work: &mut limbs,
+                                point: &mut point[..n],
+                                z1: &mut z1,
+                            },
+                        )
+                        .is_ok()
                     } else {
                         let mut input = [0; 41];
                         input[..40].copy_from_slice(&seed);
@@ -132,15 +154,15 @@ fn prepared_signing() {
                         times[index].push(elapsed);
                     }
                 }
-                assert!(sigs.iter().all(|sig| sig == &sigs[0]));
+                assert!(sigs[..8].iter().all(|sig| sig == &sigs[0]));
             }
         }
         for (name, mut samples) in names.into_iter().zip(times) {
             samples.sort_unstable();
             std::println!(
                 "n={n} {name} median_us={} p95_us={} count={}",
-                (samples[11] + samples[12]) / 2000,
-                samples[22] / 1000,
+                samples[13] / 1000,
+                samples[25] / 1000,
                 samples.len()
             );
         }
@@ -153,6 +175,16 @@ fn prepared_signing() {
 #[test]
 #[ignore = "manual host timing screen, run in isolation"]
 fn cached_timing_screen() {
+    screen(false);
+}
+
+#[test]
+#[ignore = "manual host timing screen, run in isolation"]
+fn scheduled_timing_screen() {
+    screen(true);
+}
+
+fn screen(scheduled: bool) {
     for logn in [9, 10] {
         let n = 1usize << logn;
         let make = |id| {
@@ -191,19 +223,22 @@ fn cached_timing_screen() {
                 let mut s = Sampler::new(n, &[i as u8; 41]).unwrap();
                 let mu = [i as u8; 64];
                 let start = Instant::now();
-                let accepted = compact::stream::cached_candidate(
-                    &mut s,
-                    basis,
-                    &key,
-                    &mu,
-                    &mut sig,
-                    compact::Reused {
-                        work: &mut work,
-                        point: &mut point,
-                        z1: &mut z1,
-                    },
-                )
-                .unwrap();
+                let buf = compact::Reused {
+                    work: &mut work,
+                    point: &mut point,
+                    z1: &mut z1,
+                };
+                let accepted = if scheduled {
+                    match compact::scheduled::sign(basis, &key, &mu, &[i as u8; 40], &mut sig, buf)
+                    {
+                        Ok(()) => true,
+                        Err(Error::RetryLimit) => false,
+                        Err(e) => panic!("{e:?}"),
+                    }
+                } else {
+                    compact::stream::cached_candidate(&mut s, basis, &key, &mu, &mut sig, buf)
+                        .unwrap()
+                };
                 black_box((&sig, accepted));
                 ns[class] = start.elapsed().as_nanos() as f64;
                 if i >= 8 && !accepted {

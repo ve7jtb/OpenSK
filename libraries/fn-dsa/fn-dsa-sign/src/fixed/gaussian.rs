@@ -1,6 +1,9 @@
-//! Public test streams only. The comparison and rejection loop are variable time.
+//! Public test streams only. The original sampler retains its variable-time loop.
+//! The scheduled experiment uses a distinct domain and fixed proposal count.
 use super::{arithmetic::sqrt, mul, scale_down, Error, Lane};
 use fn_dsa_comm::shake::SHAKE256_PRNG;
+
+mod scheduled;
 
 const ONE: i128 = 1 << 64;
 const LN2: i128 = 12786308645202655660;
@@ -29,6 +32,8 @@ const EXP: [u64; 13] = [
 pub struct Sampler {
     source: crate::sampler::Sampler<SHAKE256_PRNG>,
     pub(super) n: usize,
+    scheduled: bool,
+    pub(super) exhausted: bool,
     min_sigma: i128,
     inv_sigma: i128,
 }
@@ -45,6 +50,8 @@ impl Sampler {
         Ok(Self {
             source: crate::sampler::Sampler::new(n.trailing_zeros(), seed),
             n,
+            scheduled: false,
+            exhausted: false,
             min_sigma,
             inv_sigma,
         })
@@ -107,7 +114,12 @@ impl Sampler {
     pub(super) fn pair<T: Lane>(&mut self, t: &mut [T], pivot: T) -> Result<(), Error> {
         let inv = mul(sqrt(pivot.raw())?, self.inv_sigma)?;
         for x in t {
-            *x = T::store(i128::from(self.sample(x.raw(), inv)?) << 64)?;
+            let v = if self.scheduled {
+                self.scheduled_sample(x.raw(), inv)?
+            } else {
+                self.sample(x.raw(), inv)?
+            };
+            *x = T::store(i128::from(v) << 64)?;
         }
         Ok(())
     }

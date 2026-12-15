@@ -1,6 +1,7 @@
 //! Public fixtures only. The caller supplies a trusted read-only expanded key.
 //! The expansion is key-dependent and must never be exported for real credentials.
 pub mod regenerate;
+pub mod scheduled;
 pub mod stream;
 use super::{
     add, arithmetic, complex, load, root, save, scale_down, sub, transform, Error, Lane, Sampler,

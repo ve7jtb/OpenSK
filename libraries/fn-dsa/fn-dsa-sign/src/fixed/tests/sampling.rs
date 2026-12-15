@@ -404,6 +404,80 @@ fn signature_vectors() {
             assert_eq!(packed, compare!(compact::Limbs, Roots, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Stream, n, Q32));
             assert_eq!(packed, compare!(compact::Limbs, Cached, n, Q32));
+            let sk = SigningKeyStandard::decode(&key).unwrap();
+            let basis = [&sk.f[..n], &sk.g[..n], &sk.F[..n], &sk.G[..n]];
+            let stream = signing::expand_stream(basis).unwrap();
+            let mu = crate::compute_mu(&sk.hashed_vrfy_key, &ctx, &crate::HASH_ID_RAW, msg);
+            let mut sh = crate::SHAKE256::new();
+            sh.inject(&sk.hashed_sign_key);
+            sh.inject(&mu);
+            sh.inject(&[r; 40]);
+            sh.flip();
+            let mut seed = [0; 40];
+            sh.extract(&mut seed);
+            let mut check_scheduled = |seed: [u8; 40]| {
+                let mut sig = vec![0; reference.len()];
+                let mut work = vec![compact::Limbs::default(); n];
+                let mut hm = vec![0; n];
+                let mut z1 = vec![0; n];
+                compact::scheduled::sign(
+                    basis,
+                    &stream,
+                    &mu,
+                    &seed,
+                    &mut sig,
+                    compact::Reused {
+                        work: &mut work,
+                        point: &mut hm,
+                        z1: &mut z1,
+                    },
+                )
+                .unwrap();
+                assert!(
+                    work.as_flattened().iter().all(|&v| v == 0)
+                        && hm.iter().all(|&v| v == 0)
+                        && z1.iter().all(|&v| v == 0)
+                );
+                // Replay the new randomness schedule through the original Q64
+                // tree, ordinary hash-to-point and ordinary compressor.
+                let mut expected = vec![0; sig.len()];
+                let mut accepted = None;
+                for counter in 0..2 {
+                    let mut s = Sampler::scheduled(n, &seed, counter).unwrap();
+                    if signing::full_candidate(
+                        &mut s,
+                        basis,
+                        &mu,
+                        &mut expected,
+                        &mut vec![Q64::default(); len],
+                        &mut hm,
+                        [&mut vec![0; n], &mut z1, &mut vec![0; n]],
+                    )
+                    .unwrap()
+                        && !s.exhausted
+                    {
+                        accepted = Some(counter);
+                        break;
+                    }
+                }
+                assert!(
+                    accepted.is_some() && sig == expected,
+                    "scheduled logn={logn} key={i}"
+                );
+                if let Some(file) = vectors.as_mut() {
+                    writeln!(file, "{}{}", hex::encode(&pk), hex::encode(&sig)).unwrap();
+                }
+                accepted.unwrap()
+            };
+            check_scheduled(seed);
+            // Public prepared seeds chosen for a natural first rejection.
+            // The independent verifier also receives the second signatures.
+            if i == 1 {
+                let index: u32 = if logn == 9 { 7819 } else { 306 };
+                let mut retry_seed = [0; 40];
+                retry_seed[..4].copy_from_slice(&index.to_le_bytes());
+                assert_eq!(check_scheduled(retry_seed), 1);
+            }
         }
     }
 }

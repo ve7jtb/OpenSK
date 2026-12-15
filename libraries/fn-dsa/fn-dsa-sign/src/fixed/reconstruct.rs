@@ -22,6 +22,7 @@ pub fn reconstruct(
     let [f, g, big_f, big_g] = basis;
     let [z0, z1] = samples;
     let mut norm = 0u64;
+    let mut valid = true;
     for k in 0..n {
         if k % 16 == 0 {
             fn_dsa_comm::progress();
@@ -38,11 +39,14 @@ pub fn reconstruct(
             x -= a * i64::from(g[i]) + b * i64::from(big_g[i]);
             y += a * i64::from(f[i]) + b * i64::from(big_f[i]);
         }
-        if x.abs() > i64::from(B_INF) || y.abs() > i64::from(B_INF) {
-            return Ok(false);
-        }
+        // Scan every coefficient even after rejection. Mask before squaring
+        // so malformed public fixtures cannot overflow the accumulator.
+        let bounded = (x.abs() <= i64::from(B_INF)) & (y.abs() <= i64::from(B_INF));
+        valid &= bounded;
+        let mask = -i64::from(bounded);
+        let (x, y) = (x & mask, y & mask);
         norm += (x * x + y * y) as u64;
         s2[k] = y as i16;
     }
-    Ok(norm <= u64::from(mq::SQBETA[n.trailing_zeros() as usize]))
+    Ok(valid & (norm <= u64::from(mq::SQBETA[n.trailing_zeros() as usize])))
 }

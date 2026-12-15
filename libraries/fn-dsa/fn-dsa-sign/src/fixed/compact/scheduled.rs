@@ -1,0 +1,228 @@
+//! Bounded-work signing experiment for public fixtures only.
+//! No claim of constant-time execution, conformance or production safety.
+use super::*;
+use zeroize::Zeroize;
+
+const ATTEMPTS: u8 = 2;
+
+// Fixed SHAKE draw count. Scan every output slot, including after the
+// polynomial fills. Underfill invalidates the attempt, never the next nonce.
+#[inline(never)]
+fn point(nonce: &[u8; 40], mu: &[u8; 64], hm: &mut [u16]) -> bool {
+    let mut sh = crate::SHAKE256::new();
+    sh.inject(nonce);
+    sh.inject(mu);
+    sh.flip();
+    hm.fill(0);
+    let mut count = 0usize;
+    for j in 0..hm.len() * 3 / 2 {
+        if j % 32 == 0 {
+            fn_dsa_comm::progress();
+        }
+        let mut b = [0; 2];
+        sh.extract(&mut b);
+        let v = u16::from_le_bytes(b);
+        let take = v < 61445;
+        let x = (v % 12289) & 0u16.wrapping_sub(u16::from(take));
+        for (i, d) in hm.iter_mut().enumerate() {
+            *d |= x & 0u16.wrapping_sub(u16::from(i == count));
+        }
+        count += usize::from(take);
+    }
+    count >= hm.len()
+}
+
+// Use the old z1 buffer as a staging area after reconstruction. Emit
+// every codeword across all public destinations. At most 15 bits plus
+// a 15-bit shift fit in two consecutive 16-bit words.
+#[inline(never)]
+fn pack(s2: &[i16], words: &mut [i16], bytes: usize) -> bool {
+    let words = &mut words[..bytes.div_ceil(2)];
+    words.fill(0);
+    let mut pos = 0usize;
+    let mut valid = true;
+    for (j, &v) in s2.iter().enumerate() {
+        if j % 32 == 0 {
+            fn_dsa_comm::progress();
+        }
+        let mag = u32::from(v.unsigned_abs());
+        valid &= mag <= crate::codec::B_INF as u32;
+        let high = (mag >> 7) & 7;
+        let code = (u32::from(v < 0) | ((mag & 127) << 1) | (1 << (8 + high))) << (pos & 15);
+        let at = pos >> 4;
+        for (i, d) in words.iter_mut().enumerate() {
+            let lo = -i16::from(i == at);
+            let hi = -i16::from(i == at + 1);
+            *d |= (lo & code as i16) | (hi & (code >> 16) as i16);
+        }
+        pos += 9 + high as usize;
+    }
+    valid & (pos <= bytes * 8)
+}
+
+#[inline(never)]
+fn select(sig: &mut [u8], header: u8, nonce: &[u8; 40], words: &[i16], take: bool) {
+    // LLVM otherwise specialized the entire copy into a skip on rejection.
+    // This barrier is best-effort. Inspect the final linked code for each build.
+    let mask = core::hint::black_box(0u8.wrapping_sub(u8::from(take)));
+    let src = core::iter::once(header)
+        .chain(nonce.iter().copied())
+        .chain(words.iter().flat_map(|v| v.to_le_bytes()));
+    for (d, v) in sig.iter_mut().zip(src) {
+        *d ^= mask & (*d ^ v);
+    }
+}
+
+/// Sign a prepared public fixture with two complete counter-separated
+/// attempts. Accepts the same stored key as stream::cached_candidate.
+/// The seed must already bind the signing key, mu and fresh randomness.
+/// On exhaustion return RetryLimit. Never fall back to the legacy stream.
+#[inline(never)]
+pub fn sign(
+    basis: [&[i8]; 4],
+    key: &[i64],
+    mu: &[u8; 64],
+    seed: &[u8; 40],
+    sig: &mut [u8],
+    buf: Reused<'_>,
+) -> Result<(), Error> {
+    sig.fill(0);
+    let Reused {
+        work,
+        point: hm,
+        z1,
+    } = buf;
+    let n = hm.len();
+    if key.len() != stream::words(n)?
+        || basis.iter().any(|p| p.len() != n)
+        || z1.len() != n
+        || sig.len() != crate::signature_size(n.trailing_zeros())
+    {
+        return Err(Error::Degree);
+    }
+    let t = work.get_mut(..n).ok_or(Error::ScratchTooSmall)?;
+    let result = attempts(basis, key, mu, seed, sig, t, hm, z1);
+    t.as_flattened_mut().zeroize();
+    hm.zeroize();
+    z1.zeroize();
+    if result.is_err() {
+        sig.zeroize();
+    }
+    result
+}
+
+#[inline(never)]
+fn attempts(
+    basis: [&[i8]; 4],
+    key: &[i64],
+    mu: &[u8; 64],
+    seed: &[u8; 40],
+    sig: &mut [u8],
+    t: &mut [Limbs],
+    hm: &mut [u16],
+    z1: &mut [i16],
+) -> Result<(), Error> {
+    let n = hm.len();
+    let mut found = false;
+    for counter in 0..ATTEMPTS {
+        let mut s = Sampler::scheduled(n, seed, counter)?;
+        let mut nonce = [0; 40];
+        s.next_bytes(&mut nonce);
+        let filled = point(&nonce, mu, hm);
+        sample_into_work(&mut s, basis[0], Source::Cached(key, basis[2]), hm, z1, t)?;
+        let (z0, s2) = compact_left(t)?;
+        let short = super::super::reconstruct(basis, [z0, z1], hm, s2)?;
+        let fits = pack(s2, z1, sig.len() - 41);
+        let valid = filled & !s.exhausted & short & fits;
+        select(
+            sig,
+            0x30 + n.trailing_zeros() as u8,
+            &nonce,
+            z1,
+            valid & !found,
+        );
+        found |= valid;
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(Error::RetryLimit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    #[test]
+    fn point_pack_and_selection() {
+        for n in [512usize, 1024] {
+            let mut hm = vec![0; n];
+            let mut expected = hm.clone();
+            let mut words = vec![0; n];
+            let mut input = vec![0; n];
+            let size = crate::signature_size(n.trailing_zeros());
+            let mut sig = vec![0; size];
+            let arrays = n * (core::mem::size_of::<Limbs>() + 4);
+            // 512 sampler allowance, mu, seed with domain/counter, 4 KiB
+            // general stack and separately charged checkpoint frames.
+            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400;
+            assert_eq!(budget, if n == 512 { 11931 } else { 18689 });
+            assert!(budget < 20000);
+            let mut reference = vec![0; size];
+            for i in 0..8 {
+                let nonce = [i; 40];
+                assert!(point(&nonce, &[i; 64], &mut hm));
+                crate::hash_to_point(&nonce, &[i; 64], &mut expected);
+                assert_eq!(hm, expected);
+                for (j, x) in input.iter_mut().enumerate() {
+                    *x = if j % 11 == 0 {
+                        840
+                    } else {
+                        (j as i16 % 255) - 127
+                    };
+                }
+                assert!(pack(&input, &mut words, size - 41));
+                assert!(crate::codec::comp_encode(&input, &mut reference[41..]));
+                reference[0] = 0x30 + n.trailing_zeros() as u8;
+                reference[1..41].copy_from_slice(&nonce);
+                select(&mut sig, reference[0], &nonce, &words, true);
+                assert_eq!(sig, reference);
+                input.fill(-840);
+                assert!(!pack(&input, &mut words, size - 41));
+                select(&mut sig, 0, &[255; 40], &words, false);
+                assert_eq!(sig, reference);
+                input.fill(0);
+                input[n - 1] = i16::MIN;
+                assert!(!pack(&input, &mut words, size - 41));
+            }
+            let mut work = vec![[1; 4]; n];
+            let mut z1 = vec![1; n];
+            let f = vec![0; n];
+            let mut key = vec![0; stream::words(n).unwrap()];
+            key[n..].fill(12289i64 << 40);
+            // A zero basis produces s1=hm and fails the bound on both attempts.
+            assert_eq!(
+                sign(
+                    [&f; 4],
+                    &key,
+                    &[4; 64],
+                    &[9; 40],
+                    &mut sig,
+                    Reused {
+                        work: &mut work,
+                        point: &mut hm,
+                        z1: &mut z1
+                    }
+                ),
+                Err(Error::RetryLimit)
+            );
+            assert!(sig.iter().all(|&x| x == 0));
+            assert!(
+                hm.iter().all(|&x| x == 0)
+                    && z1.iter().all(|&x| x == 0)
+                    && work.as_flattened().iter().all(|&x| x == 0)
+            );
+        }
+    }
+}
