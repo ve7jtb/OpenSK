@@ -1,5 +1,13 @@
 //! Public fixtures only. Keep L and D00, derive (-F+fL)/q as needed.
 use super::*;
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    target_endian = "little",
+    target_feature = "thumb2",
+    target_feature = "mclass"
+))]
+pub(super) mod thumb2;
 
 /// Number of signed 64-bit entries excluding the 4n-byte basis.
 /// L occupies n Q8.56 coefficients, followed by n/2 real Q24.40 bins.
@@ -125,7 +133,7 @@ fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> 
 // Split the factors once per contiguous span. Share one update loop
 // across both signs and keep its temporaries out of the caller.
 #[inline(never)]
-fn apply<T: CompactLane>(
+pub(super) fn apply<T: CompactLane>(
     span: &mut [T],
     hm: &[u16],
     z1: &[i16],
@@ -163,8 +171,8 @@ pub(super) fn target<T: CompactLane, const FAST: bool>(
         // signs on both factors at that public boundary and visit each
         // output once, preserving the per-output accumulation order.
         let (head, tail) = t.split_at_mut(i);
-        apply(tail, &hm[..n - i], &z1[..n - i], a, b)?;
-        apply(head, &hm[n - i..], &z1[n - i..], -a, -b)?;
+        T::apply(tail, &hm[..n - i], &z1[..n - i], a, b)?;
+        T::apply(head, &hm[n - i..], &z1[n - i..], -a, -b)?;
     }
     Ok(())
 }

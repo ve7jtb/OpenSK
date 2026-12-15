@@ -286,8 +286,7 @@ The scalar oracle compares the arithmetic, first success and exact stream
 position after 1,152 bytes per draw. The Arm microcontroller path uses
 16 reads of four draws each, initializing the block once. It evaluates
 one polynomial at a time and selects each result immediately with a
-mask. Thumb-2 uses a masked word selection and bounded register
-shifts. The portable compact path retains six masked fixed-distance
+mask. The Thumb-2 kernels use bounded register shifts. The portable compact path retains six masked fixed-distance
 shifts. AArch64 and x86-64 use eight batches of eight and a native
 shift by the clamped exponent. Both overwrite remainders with thresholds once the
 Horner chains have consumed them. The final masked selection
@@ -387,7 +386,57 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
-#### Cached factors and four-coefficient reconstruction
+#### Thumb-2 Gaussian and streamed target profile
+
+QEMU 11.1.4 on AN385, primary public fixture, compared with `8b71c40`.
+The timer estimates below exclude SysTick. Peak RAM includes SysTick,
+the alignment padding, report and MPU guard. These are emulator work
+counts. The actual SLC38IMA800A8 signing time remains unknown.
+
+| Degree | Instructions before | Instructions after | Reduction | Peak RAM | Margin below 20,000 |
+|---|---:|---:|---:|---:|---:|
+| 512 | 423,430,335 | 397,911,170 | 6.03% | 9,832 | 10,168 |
+| 1024 | 1,306,624,540 | 1,211,310,540 | 7.29% | 16,584 | 3,416 |
+
+The stack fell from 2,800 to 2,792 bytes without interrupts and from
+2,832 to 2,824 with interrupts on both degrees. Separate QEMU block-entry
+SP measurements agreed. Static costs stayed at 7,008 and 13,760 bytes.
+The test image grew from 65,519 to 67,301 bytes excluding the key.
+Retain the full planning reserve above. At 1024 the conservative model
+leaves only 75 bytes. The 8 KiB and 16 KiB keys remain in place.
+Each scalar still uses 64 proposals, and the signer completes three
+attempts at 512 and four at 1024.
+
+The linked Unicorn M3 profiles show the following exclusive instruction
+slots. The Gaussian sum includes the draw, cutoff scan and threshold
+helpers, accounting for inlining. The span sum includes its wrapper.
+
+| Component | 512 before → after | 1024 before → after |
+|---|---:|---:|
+| Gaussian sampling | 109,949,952 → 94,611,456 | 293,199,872 → 252,297,216 |
+| Streamed target update | 33,945,525 → 23,764,854 | 180,699,036 → 126,287,688 |
+| Keccak permutation | 183,268,050 unchanged | 488,686,632 unchanged |
+| SHAKE extraction | 23,940,768 unchanged | 63,840,912 unchanged |
+
+The optimized paths require little-endian bare-metal M-class Thumb-2.
+The cutoff scan accumulates borrows across all 18 comparisons. The
+Horner kernel propagates both cross-product carries before adding the
+high product. It also handles a scale of exactly one, saturation at zero
+and shifts through 63. The aligned target loop loads six factor words
+together and uses the parity of the floor to set the increment at ties.
+It checks signed overflow before each store. Halfword-only alignment
+uses the portable update.
+
+In addition to the QEMU matrix, `sh tools/thumb_bench.sh` directly
+calls all three routines on M3 and M4. It checks callee-saved registers,
+all cutoff boundaries, all shift counts, saturation, rounding ties and
+overflow against Python integer calculations. All 16 QEMU outputs
+matched the baseline and passed independent verification with wrong-message
+controls. All three host profiles reproduced the same 517 vectors.
+These public tests cannot establish constant-time behavior or physical
+side-channel resistance.
+
+#### Previous cached factors and four-coefficient reconstruction (8b71c40)
 
 The fixed-point signer uses the same 8,192 and 16,384 byte expanded keys
 and runs three and four full attempts respectively. Each scalar still

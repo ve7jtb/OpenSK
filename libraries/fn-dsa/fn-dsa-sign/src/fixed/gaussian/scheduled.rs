@@ -1,6 +1,14 @@
 //! Fixed-work proposal selection for public fixtures. A different byte
 //! schedule requires its own domain. Never reuse the legacy nonce stream.
 use super::*;
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    target_endian = "little",
+    target_feature = "thumb2",
+    target_feature = "mclass"
+))]
+mod thumb2;
 const PROPOSALS: usize = 64;
 // Keep one Horner chain live on microcontrollers.
 const WIDE: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
@@ -71,8 +79,20 @@ fn table<const NATIVE: bool, T>(data: &T) -> &T {
 
 // Overwrite remainders with cutoffs after their last use. On 32-bit
 // targets, smaller groups keep fewer 64-bit products live at once.
-#[inline(never)]
+#[cfg_attr(target_feature = "thumb2", inline(always))]
+#[cfg_attr(not(target_feature = "thumb2"), inline(never))]
 fn evaluate<const N: usize, const NATIVE: bool>(r: &mut [u64; N], shifts: &[u8; N], scale: i128) {
+    #[cfg(all(
+        target_arch = "arm",
+        target_os = "none",
+        target_endian = "little",
+        target_feature = "thumb2",
+        target_feature = "mclass"
+    ))]
+    if !NATIVE && N == 1 {
+        r[0] = thumb2::cutoff(r[0], scale, shifts[0]);
+        return;
+    }
     let mut y = [EXP[0]; N];
     for &c in &table::<NATIVE, _>(&EXP)[1..] {
         for j in 0..N {
@@ -124,6 +144,16 @@ fn proposal<const NATIVE: bool>(bytes: &[u8; 18], cuts: &[u128; 18]) -> (i32, i3
     let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let hi = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
     let v = (u128::from(hi) << 63) | u128::from(lo >> 1);
+    #[cfg(all(
+        target_arch = "arm",
+        target_os = "none",
+        target_endian = "little",
+        target_feature = "thumb2",
+        target_feature = "mclass"
+    ))]
+    if !NATIVE {
+        return (thumb2::count(v), (lo & 1) as i32);
+    }
     let mut base = 0;
     // The last eleven cutoffs fit in one limb. Scan all of them
     // every time and mask their sum once if the high limb is nonzero.

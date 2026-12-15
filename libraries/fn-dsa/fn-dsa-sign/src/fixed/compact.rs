@@ -38,6 +38,9 @@ pub type Limbs = [i16; 4];
 
 // The streamed target updates the Q24.40 accumulator in its stored scale.
 trait CompactLane: Lane {
+    fn apply(span: &mut [Self], hm: &[u16], z1: &[i16], a: i128, b: i128) -> Result<(), Error> {
+        stream::apply(span, hm, z1, a, b)
+    }
     fn bits(self) -> i64;
     fn from_bits(v: i64) -> Self;
 }
@@ -52,6 +55,16 @@ impl CompactLane for Word {
 }
 
 impl CompactLane for Limbs {
+    #[cfg(all(
+        target_arch = "arm",
+        target_os = "none",
+        target_endian = "little",
+        target_feature = "thumb2",
+        target_feature = "mclass"
+    ))]
+    fn apply(span: &mut [Self], hm: &[u16], z1: &[i16], a: i128, b: i128) -> Result<(), Error> {
+        stream::thumb2::apply(span, hm, z1, a, b)
+    }
     fn bits(self) -> i64 {
         let [a, b, c, d] = self;
         i64::from(a as u16)

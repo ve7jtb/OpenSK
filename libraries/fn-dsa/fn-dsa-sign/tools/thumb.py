@@ -109,6 +109,93 @@ def check_keccak(m, functions):
     print("Thumb-2 Keccak-f[1600], SHAKE256, register preservation and scratch checks passed")
 
 
+def check_fixed_kernels(m, functions):
+    """Call the linked kernels directly, after collecting the signing profile."""
+    import random
+    import re
+    import struct
+
+    rng = random.Random(0x5A17)
+    sp = TOP - 32
+    saved = [getattr(arm, f"UC_ARM_REG_R{i}") for i in range(4, 12)]
+    args = [arm.UC_ARM_REG_R0, arm.UC_ARM_REG_R1, arm.UC_ARM_REG_R2, arm.UC_ARM_REG_R3]
+    mask = (1 << 64) - 1
+
+    def invoke(name, *words):
+        entry, = [pc for pc, (_, sym) in functions.items() if sym.endswith(name)]
+        m.reg_write(arm.UC_ARM_REG_SP, sp)
+        m.reg_write(arm.UC_ARM_REG_LR, STOP | 1)
+        for i, reg in enumerate(saved):
+            m.reg_write(reg, 0x87650000 + i)
+        for reg, value in zip(args, words):
+            m.reg_write(reg, value & 0xffffffff)
+        m.mem_write(sp, struct.pack("<" + "I" * (len(words)-4),
+                                    *(v & 0xffffffff for v in words[4:])))
+        m.emu_start(entry | 1, STOP, count=20000)
+        assert m.reg_read(arm.UC_ARM_REG_PC) == STOP
+        assert m.reg_read(arm.UC_ARM_REG_SP) == sp
+        assert all(m.reg_read(reg) == 0x87650000 + i for i, reg in enumerate(saved))
+        return m.reg_read(args[0]), m.reg_read(args[1])
+
+    src = Path(__file__).resolve().parents[1] / "src"
+    table = (src / "sampler.rs").read_text().split("const GAUSS0:")[1].split("= [")[1].split("];")[0]
+    parts = list(map(int, re.findall(r"\d+", table)))
+    assert len(parts) == 54
+    cuts = [(h << 48) | (a << 24) | b for h, a, b in zip(parts[::3], parts[1::3], parts[2::3])]
+    m.mem_write(RAM, b"".join(c.to_bytes(12 if i < 7 else 8, "little")
+                              for i, c in enumerate(cuts)))
+    for c in [*cuts, 1, 1 << 64, (1 << 79)-2]:
+        for v in (c-1, c, c+1):
+            got, _ = invoke("4scan", v, v >> 32, v >> 64, RAM)
+            assert got == sum(v < cut for cut in cuts)
+
+    table = (src / "fixed/gaussian.rs").read_text().split("const EXP:")[1].split("= [")[1].split("];")[0]
+    coefficients = [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", table)]
+    m.mem_write(RAM, struct.pack("<13Q", *coefficients))
+    ln2 = 12786308645202655660
+    for shift in range(64):
+        for r, scale in [(0, 1 << 64), (ln2-1, mask), (1, 0), (rng.randrange(ln2), rng.getrandbits(64))]:
+            y = coefficients[0]
+            for c in coefficients[1:]:
+                y = c - ((r*y) >> 64)
+            want = max(0, 2*((y*scale) >> 64)-1) >> shift
+            a, b = invoke("6horner", r, r >> 32, RAM, shift, scale, scale >> 32, scale >> 64)
+            assert a + (b << 32) == want
+
+    def split(x):
+        mid = ((x >> 24) + (1 << 31)) % (1 << 32) - (1 << 31)
+        return x & 0xffffff, mid, ((x >> 24)-mid) >> 32
+
+    def update(a, b, rows):
+        coeffs = [v for pair in zip(split(a), split(b)) for v in pair]
+        m.mem_write(RAM, struct.pack("<6i", *coeffs))
+        dst, hp, zp = RAM+256, RAM+1024, RAM+1280
+        wanted = []
+        failed = False
+        for i, (old, h, z) in enumerate(rows):
+            m.mem_write(dst+i*8, struct.pack("<q", old))
+            m.mem_write(hp+i*2, struct.pack("<H", h))
+            m.mem_write(zp+i*2, struct.pack("<h", z))
+            value, rem = divmod((old << 24) + a*h + b*z, 1 << 24)
+            value += rem > (1 << 23) or (rem == (1 << 23) and value & 1)
+            failed |= not -(1 << 63) <= value < (1 << 63)
+            wanted.append(old if failed else value)
+        status, _ = invoke("11update_span", dst, hp, zp, RAM, dst+8*len(rows))
+        assert status == int(not failed)
+        assert m.mem_read(dst, 8*len(rows)) == struct.pack(f"<{len(rows)}q", *wanted)
+
+    for sign in (-1, 1):
+        for delta in (-1, 0, 1):
+            for old in [-(1 << 63), -1, 0, 1, 0xffffffff, (1 << 63)-1]:
+                update(sign*((1 << 23)+delta), 0, [(old, 1, 0)])
+    for i in range(256):
+        bits = 75 if i % 4 == 0 else 61
+        a, b = (rng.randrange(1-(1 << bits), 1 << bits) for _ in range(2))
+        update(a, b, [(rng.randrange(-(1 << 63), 1 << 63), rng.getrandbits(16),
+                        rng.randrange(-32768, 32768)) for _ in range(16)])
+    print("Thumb-2 Gaussian scan, Horner thresholds and span arithmetic passed")
+
+
 def run(image, cpu, n, fixture):
     m = uc.Uc(uc.UC_ARCH_ARM, uc.UC_MODE_THUMB | uc.UC_MODE_MCLASS)
     m.ctl_set_cpu_model(cpu)
@@ -176,12 +263,13 @@ def run(image, cpu, n, fixture):
         # the compiler outlines it. SHAKE refill is profiled separately.
         gaussian = sum(slots for slots, _, _, name, _ in rows
                        if "8gaussian9scheduled" in name
-                       and any(part in name for part in ("4draw", "8evaluate", "8proposal")))
+                       and any(part in name for part in ("4draw", "8evaluate", "8proposal", "4scan", "6horner")))
     print("slots", lib.total(FLASH, DATA), "Gaussian draw/eval/proposal", gaussian)
     print(image.name, n, f"{elapsed:.3f}s", "stack touched", stack, "buffers+stack", 12*n+size+stack)
     result = fixture[16*n+104:] + m.mem_read(RAM+12*n, size)
     if n == 512:
         check_keccak(m, functions)
+        check_fixed_kernels(m, functions)
     return result
 
 
