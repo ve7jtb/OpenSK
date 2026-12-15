@@ -69,17 +69,17 @@ fn coefficient<const FAST: bool>(
             hi += i64::from(a) * (b >> 32);
             sum += i32::from(a);
         };
-        // Read the wider words forward in pairs. Reversing the byte
-        // span instead gives the same exact dot product. For odd spans
-        // the first byte pairs with the last word.
-        let bytes = x.rchunks_exact(2);
-        let words = y.chunks_exact(2);
-        if let ([a], [b]) = (bytes.remainder(), words.remainder()) {
-            step(*a, *b);
+        // Walk the words forward and the bytes backward. The first
+        // 0..3 bytes pair in reverse order with the trailing words.
+        let bytes = x.rchunks_exact(4);
+        let words = y.chunks_exact(4);
+        for (&a, &b) in bytes.remainder().iter().rev().zip(words.remainder()) {
+            step(a, b);
         }
         for (xs, ys) in bytes.zip(words) {
-            step(xs[1], ys[0]);
-            step(xs[0], ys[1]);
+            for j in 0..4 {
+                step(xs[3 - j], ys[j]);
+            }
         }
         i128::from(lo + (i64::from(sum) << 31)) + (i128::from(hi) << 32)
     }

@@ -226,7 +226,9 @@ impl Sampler {
         const { assert!(PROPOSALS % N == 0) };
         let cuts = table::<NATIVE, _>(&CUTOFFS);
         // next_bytes overwrites the entire block on every iteration.
-        let mut block = [[0u8; 18]; N];
+        #[repr(align(4))]
+        struct Aligned<const M: usize>([[u8; 18]; M]);
+        let block = &mut Aligned([[0u8; 18]; N]).0;
         for _ in 0..PROPOSALS / N {
             self.next_bytes(block.as_flattened_mut());
             let mut rs = [0; N];

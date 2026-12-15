@@ -63,24 +63,37 @@
 
     // Convert only at the permutation boundaries. All angles are
     // assembler constants. No standalone rotations in the round loop.
+    // Transfer five lanes at once. Use lr to exchange the two
+    // halves on odd rotations, keeping the store order fixed.
+    .macro rotate_pair j,e,o,direction
+        .set .Lang, (64+\direction*.Ls\j)
+        .if (.Lang & 1)
+            mov lr, \e
+            ror \e, \o, #(32-(((.Lang+1)/2)&31))%32
+            ror \o, lr, #(32-((.Lang/2)&31))%32
+        .elseif .Ls\j
+            ror \e, \e, #(32-((.Lang/2)&31))
+            ror \o, \o, #(32-((.Lang/2)&31))
+        .endif
+    .endm
+
     .macro orient direction
-        .irp j,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24
-            .if .Ls\j
-                ldrd r2, r3, [r0, #(8*\j)]
-                .set .Lang, (64+\direction*.Ls\j)
-                .if ((.Lang/2)&31)
-                    ror r2, r2, #(32-((.Lang/2)&31))
-                .endif
-                .if (((.Lang+1)/2)&31)
-                    ror r3, r3, #(32-(((.Lang+1)/2)&31))
-                .endif
-                .if (.Ls\j & 1)
-                    strd r3, r2, [r0, #(8*\j)]
-                .else
-                    strd r2, r3, [r0, #(8*\j)]
-                .endif
-            .endif
-        .endr
+        mov r12, r0
+        .macro rowpair a,b,c,d,e
+            ldmia.w r12, {r2-r11}
+            rotate_pair \a,r2,r3,\direction
+            rotate_pair \b,r4,r5,\direction
+            rotate_pair \c,r6,r7,\direction
+            rotate_pair \d,r8,r9,\direction
+            rotate_pair \e,r10,r11,\direction
+            stmia.w r12!, {r2-r11}
+        .endm
+        rowpair 0,1,2,3,4
+        rowpair 5,6,7,8,9
+        rowpair 10,11,12,13,14
+        rowpair 15,16,17,18,19
+        rowpair 20,21,22,23,24
+        .purgem rowpair
     .endm
 
     // Pi sends (x,y) to (y,2x+3y) modulo 5. Each chi row reads
@@ -269,6 +282,7 @@
     .purgem mix
     .purgem theta
     .purgem column
+    .purgem rotate_pair
     .purgem orient
     .purgem combine
     .purgem word

@@ -94,14 +94,18 @@ impl PRNG for Stream {
         let sh = &mut self.0;
         // Scheduled nonce and proposal reads are whole lanes. Use
         // the sponge cursor directly, leaving the state interleaved.
-        if (sh.ptr | out.len()) & 7 == 0 {
+        if (sh.ptr | out.len()) & 7 == 0 && out.as_ptr().cast::<u32>().is_aligned() {
+            // SAFETY: the slice is word-aligned with a whole number of
+            // lane pairs. All bit patterns are valid, including on entry.
+            let (_, lanes, _) = unsafe { out.align_to_mut::<[u32; 2]>() };
             let mut i = sh.ptr >> 3;
-            for dst in out.chunks_exact_mut(8) {
+            for dst in lanes {
                 if i == SHAKE256::RATE / 8 {
                     permute(&mut sh.state.0);
                     i = 0;
                 }
-                dst.copy_from_slice(&join(sh.state.0[i]).to_le_bytes());
+                let lane = join(sh.state.0[i]);
+                *dst = [(lane as u32).to_le(), ((lane >> 32) as u32).to_le()];
                 i += 1;
             }
             sh.ptr = i * 8;
@@ -153,6 +157,22 @@ mod tests {
             ordinary.process();
             permute(&mut packed);
             assert_eq!(packed.map(join), ordinary.0);
+        }
+    }
+
+    #[test]
+    fn whole_lanes_at_every_word_alignment() {
+        #[repr(align(4))]
+        struct Output([u8; 291]);
+        let seed = [0x27; 48];
+        let mut expected = [0u8; 288];
+        BufferedShake::<true>::new(&seed).next_bytes(&mut expected);
+        for offset in 0..4 {
+            let mut out = Output([0xa5; 291]);
+            Stream::new(&seed).next_bytes(&mut out.0[offset..offset + 288]);
+            assert_eq!(out.0[offset..offset + 288], expected);
+            assert!(out.0[..offset].iter().all(|&b| b == 0xa5));
+            assert!(out.0[offset + 288..].iter().all(|&b| b == 0xa5));
         }
     }
 

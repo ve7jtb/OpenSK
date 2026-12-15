@@ -386,6 +386,38 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
+#### Five signing optimizations after 790270d
+
+Each row includes all preceding changes. Counts are estimated instructions
+for the primary fixture with SysTick off on QEMU 11.1.4 AN385. Each pair
+of signatures matched the Q64 replay byte for byte and passed the
+independent Python verifier and wrong-message checks.
+
+| Change | FN-DSA-512 | FN-DSA-1024 | 1024 saved in this step |
+|---|---:|---:|---:|
+| 790270d | 397,911,170 | 1,211,310,540 | |
+| Transfer five lanes together at Keccak entry and exit | 396,505,820 | 1,207,563,155 | 3,747,385 |
+| Write whole SHAKE lanes as two aligned words | 396,112,590 | 1,206,514,560 | 1,048,595 |
+| Group loads of Gaussian cutoffs | 393,556,685 | 1,199,698,820 | 6,815,740 |
+| Process four terms per streamed dot product iteration | 393,031,605 | 1,196,725,940 | 2,972,880 |
+| Load three Horner coefficients together | 391,458,740 | 1,192,531,635 | 4,194,305 |
+
+The total reductions were 1.62% and 1.55%. Unicorn M3 attributed
+484,939,248 instruction slots (40.7%) of the final 1024 run to Keccak
+and 241,287,168 (20.2%) to Gaussian drawing, cutoff comparisons and
+thresholds. The sampler still checks all 18 cutoffs for each of 64
+proposals. The extra saved registers in the scan and Horner routines
+fit below the existing peak. Both degrees still use the full schedule
+of three or four signing attempts.
+
+The final image used 67,269 bytes excluding the read-only 8,192 or
+16,384 byte key. The stack watermark was 2,792 bytes without SysTick
+and 2,824 with it. Block-entry SP sampling agreed. Peak RAM including
+interrupts and guard was 9,832 and 16,584 bytes respectively. Keep the
+planning allowances above, including the 19,925 byte model at 1024.
+Multi-register loads can cost several cycles on hardware. These counts
+alone cannot predict latency on the SLC38IMA800A8.
+
 #### Thumb-2 Gaussian and streamed target profile
 
 QEMU 11.1.4 on AN385, primary public fixture, compared with `8b71c40`.
