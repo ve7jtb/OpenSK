@@ -205,6 +205,33 @@ fn complex((a, b): Pair, (c, d): Pair) -> Result<Pair, Error> {
     ))
 }
 
+// Multiply by a signed Q64 fraction with |y| < 1. Decompose x into
+// floor(x / 2^64) and its unsigned low word. Only the latter can
+// contribute a rounding remainder. Even for i128::MIN, multiplying
+// by at most (2^64 - 1) / 2^64 leaves room to round and negate.
+fn mul_fraction(x: i128, y: i128) -> i128 {
+    debug_assert!(y.unsigned_abs() <= u128::from(u64::MAX));
+    let mag = y.unsigned_abs() as u64;
+    let low = u128::from(x as u64) * u128::from(mag);
+    let q = (x >> 64) * i128::from(mag) + (low >> 64) as i128;
+    // At an exact half, only an odd floor rounds up.
+    let q = q + i128::from(((low as u64) | (q as u64 & 1)) > 1 << 63);
+    let mask = y >> 127;
+    (q ^ mask) - mask
+}
+
+#[inline(never)]
+fn complex_fraction((a, b): Pair, (c, d): Pair) -> Result<Pair, Error> {
+    Ok((
+        mul_fraction(a, c)
+            .checked_sub(mul_fraction(b, d))
+            .ok_or(Error::Overflow)?,
+        mul_fraction(a, d)
+            .checked_add(mul_fraction(b, c))
+            .ok_or(Error::Overflow)?,
+    ))
+}
+
 // Butterfly indices exclude the axes. Fold the second quadrant onto the first.
 fn root(k: usize, inverse: bool) -> Pair {
     let angle = k.reverse_bits() >> (usize::BITS - 10);
@@ -243,9 +270,9 @@ fn transform<T: Lane>(f: &mut [T], inverse: bool) -> Result<(), Error> {
                 let k = j + stride / 2;
                 let (a, b) = (load(f, j), load(f, k));
                 let (u, v) = if inverse {
-                    (add(a, b)?, complex(sub(a, b)?, w)?)
+                    (add(a, b)?, complex_fraction(sub(a, b)?, w)?)
                 } else {
-                    let t = complex(b, w)?;
+                    let t = complex_fraction(b, w)?;
                     (add(a, t)?, sub(a, t)?)
                 };
                 save(f, j, u)?;

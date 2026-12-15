@@ -1,11 +1,10 @@
     // Little-endian Thumb-2, AAPCS. r0 points at 25 even/odd lane pairs.
-    // r1 initially points at the 24 split round constants. The scratch
-    // frame holds a second state, five theta masks and two pointers.
+    // r1 advances through 24 split round constants. Keep only five theta
+    // masks and the public end pointer on the stack.
     push.w {r4-r11, lr}
-    sub sp, sp, #252
+    sub sp, sp, #44
     add.w r3, r1, #192
-    strd r1, r3, [sp, #240]
-    mov r1, sp
+    str r3, [sp, #40]
 
     // A[j] = ROTL64(stored[j], s[j]). Follow the 24-lane pi cycle
     // and absorb each rho rotation into the next lane's orientation.
@@ -84,28 +83,73 @@
         .endr
     .endm
 
-    // C[x] uses the orientation of the first lane in the column.
+    // Pi sends (x,y) to (y,2x+3y) modulo 5. Each chi row reads
+    // the five inputs with a common 2x+3y before storing any of them.
+    // Give the output at (u,v) slot T(u,v)=(2u+v,2u+3v). Since
+    // (2,3)T=(0,1), all five stores reuse exactly those input slots.
+    // T*T is the identity, so the next round restores ordinary order.
+    .macro layout odd
+        .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24
+            .set .Lx, \i%5
+            .set .Ly, \i/5
+            .set .Lslot, (2*.Lx+.Ly)%5 + 5*((2*.Lx+3*.Ly)%5)
+            .if \odd
+                .set .Lsrc\i, .Lslot
+                .set .Ldst\i, \i
+            .else
+                .set .Lsrc\i, \i
+                .set .Ldst\i, .Lslot
+            .endif
+        .endr
+    .endm
+
+    // Start all five parities with a single load of physical row 0.
+    // In the alternate layout these are the logical diagonal lanes.
+    // The seed lane also determines the orientation of each parity.
     .macro column e,o,x,left,p,q,r,t
         .irp j,\x,\p,\q,\r,\t
-            .set .Lmask\j, .Ls\left-.Ls\j
-        .endr
-        ldrd \e, \o, [r0, #(8*\x)]
-        .irp j,\p,\q,\r,\t
-            ldrd r12, lr, [r0, #(8*\j)]
-            combine eor,\e,\o,\e,\o,r12,lr,(.Ls\j-.Ls\x)
+            .set .Lmask\j, .Lc\left-.Ls\j
+            .if .Lsrc\j>=5
+                ldrd r12, lr, [r0, #(8*.Lsrc\j)]
+                combine eor,\e,\o,\e,\o,r12,lr,(.Ls\j-.Lc\x)
+            .endif
         .endr
     .endm
 
     // D[x] = C[x-1] XOR rot(C[x+1], 1). Store D[x] in the orientation of C[x-1].
     .macro theta x,ae,ao,be,bo,left,right
-        combine eor,r10,r11,\ae,\ao,\be,\bo,(.Ls\right+1-.Ls\left)
-        strd r10, r11, [sp, #(200+8*\x)]
+        combine eor,r12,lr,\ae,\ao,\be,\bo,(.Lc\right+1-.Lc\left)
+        strd r12, lr, [sp, #(8*\x)]
+    .endm
+
+    // Load the five D[x] pairs together. Each row consumes every
+    // column mask exactly once, so replace each mask with its lane.
+    // An odd relative rotation swaps the result registers. Naming
+    // the halves here avoids a move and preserves both mask inputs.
+    .macro mix e,o,i,me,mo
+        .if (.Lmask\i & 1)
+            \e .req \mo
+            \o .req \me
+        .else
+            \e .req \me
+            \o .req \mo
+        .endif
+        ldrd r12, lr, [r0, #(8*.Lsrc\i)]
+        combine eor,\e,\o,r12,lr,\me,\mo,.Lmask\i
     .endm
 
     .macro lane e,o,i
-        ldrd \e, \o, [r0, #(8*\i)]
-        ldrd r12, lr, [sp, #(200+8*(\i%5))]
-        combine eor,\e,\o,\e,\o,r12,lr,.Lmask\i
+        .if (\i%5)==0
+            mix \e,\o,\i,r2,r3
+        .elseif (\i%5)==1
+            mix \e,\o,\i,r4,r5
+        .elseif (\i%5)==2
+            mix \e,\o,\i,r6,r7
+        .elseif (\i%5)==3
+            mix \e,\o,\i,r8,r9
+        .else
+            mix \e,\o,\i,r10,r11
+        .endif
     .endm
 
     // Align B to C for (~B & C), then combine with A. Except at
@@ -114,82 +158,115 @@
         combine bic,r12,lr,\ce,\co,\be,\bo,(\sb-\sc)
         .if \i==3
             combine eor,r12,lr,r12,lr,\ae,\ao,(\sa-\sc)
-            strd r12, lr, [r1, #(8*\i)]
+            strd r12, lr, [r0, #(8*.Ldst\i)]
         .elseif ((\sc-\sa) & 1)
             // Write the first result to lr so neither input is lost.
             combine eor,lr,r12,\ae,\ao,r12,lr,(\sc-\sa)
-            strd lr, r12, [r1, #(8*\i)]
+            strd lr, r12, [r0, #(8*.Ldst\i)]
         .else
             combine eor,r12,lr,\ae,\ao,r12,lr,(\sc-\sa)
-            strd r12, lr, [r1, #(8*\i)]
+            .if \i==0
+                // Chi computes lane zero last in its row. Its inputs
+                // can now be reused for iota before the single store.
+                ldrd r2, r3, [r1], #8
+                eor r12, r12, r2
+                eor lr, lr, r3
+            .endif
+            strd r12, lr, [r0, #(8*.Ldst\i)]
         .endif
     .endm
 
     .macro row a,b,c,d,e,i0,i1,i2,i3,i4
-        lane r2,r3,\i0
-        lane r4,r5,\i1
-        lane r6,r7,\i2
-        lane r8,r9,\i3
-        lane r10,r11,\i4
+        ldmia.w sp, {r2-r11}
+        lane ae,ao,\i0
+        lane be,bo,\i1
+        lane ce,co,\i2
+        lane de,do,\i3
+        lane ee,eo,\i4
         .set .LrotD, .Ls\d
         .if \d==3
             .set .LrotD, .Ls_in3
         .endif
-        chi \a,r2,r3,r4,r5,r6,r7,.Ls\a,.Ls\b,.Ls\c
-        chi \b,r4,r5,r6,r7,r8,r9,.Ls\b,.Ls\c,.LrotD
-        chi \c,r6,r7,r8,r9,r10,r11,.Ls\c,.LrotD,.Ls\e
-        chi \d,r8,r9,r10,r11,r2,r3,.LrotD,.Ls\e,.Ls\a
-        chi \e,r10,r11,r2,r3,r4,r5,.Ls\e,.Ls\a,.Ls\b
+        chi \b,be,bo,ce,co,de,do,.Ls\b,.Ls\c,.LrotD
+        chi \c,ce,co,de,do,ee,eo,.Ls\c,.LrotD,.Ls\e
+        chi \d,de,do,ee,eo,ae,ao,.LrotD,.Ls\e,.Ls\a
+        chi \e,ee,eo,ae,ao,be,bo,.Ls\e,.Ls\a,.Ls\b
+        chi \a,ae,ao,be,bo,ce,co,.Ls\a,.Ls\b,.Ls\c
+        .irp name,ae,ao,be,bo,ce,co,de,do,ee,eo
+            .unreq \name
+        .endr
+    .endm
+
+    .macro round odd
+        layout \odd
+        ldmia.w r0, {r2-r11}
+        .set .Lc0, .Ls0
+        .if \odd
+            // T(x,0) = (2x,2x), hence C0,C2,C4,C1,C3.
+            .set .Lc1, .Ls6
+            .set .Lc2, .Ls12
+            .set .Lc3, .Ls18
+            .set .Lc4, .Ls24
+            column r2,r3,0,4,5,10,15,20
+            column r4,r5,2,1,7,12,17,22
+            column r6,r7,4,3,9,14,19,24
+            column r8,r9,1,0,6,11,16,21
+            column r10,r11,3,2,8,13,18,23
+            theta 0,r6,r7,r8,r9,4,1
+            theta 1,r2,r3,r4,r5,0,2
+            theta 2,r8,r9,r10,r11,1,3
+            theta 3,r4,r5,r6,r7,2,4
+            theta 4,r10,r11,r2,r3,3,0
+        .else
+            .set .Lc1, .Ls1
+            .set .Lc2, .Ls2
+            .set .Lc3, .Ls3
+            .set .Lc4, .Ls4
+            column r2,r3,0,4,5,10,15,20
+            column r4,r5,1,0,6,11,16,21
+            column r6,r7,2,1,7,12,17,22
+            column r8,r9,3,2,8,13,18,23
+            column r10,r11,4,3,9,14,19,24
+            theta 0,r10,r11,r4,r5,4,1
+            theta 1,r2,r3,r6,r7,0,2
+            theta 2,r4,r5,r8,r9,1,3
+            theta 3,r6,r7,r10,r11,2,4
+            theta 4,r8,r9,r2,r3,3,0
+        .endif
+
+        row 0,1,2,3,4,       0,6,12,18,24
+        row 5,6,7,8,9,       3,9,10,16,22
+        row 10,11,12,13,14,  1,7,13,19,20
+        row 15,16,17,18,19,  4,5,11,17,23
+        row 20,21,22,23,24,  2,8,14,15,21
     .endm
 
     orient -1
 2:
-    column r2, r3, 0,4,5,10,15,20
-    column r4, r5, 2,1,7,12,17,22
-    theta 1, r2, r3, r4, r5, 0,2
-    column r6, r7, 4,3,9,14,19,24
-    theta 3, r4, r5, r6, r7, 2,4
-    column r4, r5, 1,0,6,11,16,21
-    theta 0, r6, r7, r4, r5, 4,1
-    column r6, r7, 3,2,8,13,18,23
-    theta 2, r4, r5, r6, r7, 1,3
-    theta 4, r6, r7, r2, r3, 3,0
-
-    row 0,1,2,3,4,       0,6,12,18,24
-    row 5,6,7,8,9,       3,9,10,16,22
-    row 10,11,12,13,14,  1,7,13,19,20
-    row 15,16,17,18,19,  4,5,11,17,23
-    row 20,21,22,23,24,  2,8,14,15,21
-
-    ldrd r4, r5, [sp, #240]
-    ldrd r2, r3, [r1]
-    ldrd r6, r7, [r4], #8
-    eor r2, r2, r6
-    eor r3, r3, r7
-    strd r2, r3, [r1]
-    str r4, [sp, #240]
-    // Alternate source and destination. Round 24 lands in the caller.
-    mov r2, r0
-    mov r0, r1
-    mov r1, r2
-    cmp r4, r5
+    round 0
+    round 1
+    ldr r2, [sp, #40]
+    cmp r1, r2
     bne 2b
     orient 1
 
-    // Erase both the temporary state and theta masks.
+    // Erase all five masks.
     mov r0, sp
     movs r2, #0
     movs r3, #0
     movs r4, #0
     movs r5, #0
-    .rept 15
-        stmia r0!, {r2-r5}
-    .endr
-    add sp, sp, #252
+    movs r6, #0
+    stmia r0!, {r2-r6}
+    stmia r0!, {r2-r6}
+    add sp, sp, #44
     pop.w {r4-r11, pc}
+    .purgem round
+    .purgem layout
     .purgem row
     .purgem chi
     .purgem lane
+    .purgem mix
     .purgem theta
     .purgem column
     .purgem orient

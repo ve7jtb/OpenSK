@@ -6,11 +6,13 @@ const PROPOSALS: usize = 64;
 const WIDE: bool = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
 const BATCH: usize = if WIDE { 8 } else { 4 };
 
-// Compute the high limb of a 64x64 product, ties to even. The integer
-// cross terms are included before rounding to preserve the low parity bit.
+// Round a*b / 2^64 to nearest, ties to even. The widest left
+// operand is a squared distance of at most 19^2 in Q64, so a single
+// u32 holds its integer part. Include it before testing parity.
 fn product(a: u128, b: u64) -> u128 {
+    debug_assert!(a >> 96 == 0);
     let p = u128::from(a as u64) * u128::from(b);
-    let q = (a >> 64) * u128::from(b) + (p >> 64);
+    let q = u128::from((a >> 64) as u32) * u128::from(b) + (p >> 64);
     let r = p as u64;
     // Setting the bottom bit can only change the comparison at a tie.
     q + u128::from((r | (q as u64 & 1)) > (1 << 63))
@@ -29,10 +31,16 @@ fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
 // estimate is never high and needs at most one exact correction.
 fn reduce(x: i128) -> (u32, u64) {
     const RECIP: u64 = ((1i128 << 88) / LN2) as u64;
-    let q = i128::from(((x >> 48) as u64 * RECIP) >> 40);
-    let r = x - q * LN2;
-    let carry = i128::from(r >= LN2);
-    ((q + carry) as u32, (r - (LN2 & -carry)) as u64)
+    debug_assert!((0..1i128 << 72).contains(&x));
+    let q = i128::from((u64::from((x >> 48) as u32) * RECIP) >> 40);
+    let r = (x - q * LN2) as u128;
+    // 0 <= r < 2*LN2. Bit 64 or a low word >= LN2 means
+    // one subtraction. The corrected result always fits u64.
+    let carry = (r >> 64) as u64 | u64::from(r as u64 >= LN2 as u64);
+    (
+        (q as u32 + carry as u32),
+        (r as u64).wrapping_sub(LN2 as u64 & carry.wrapping_neg()),
+    )
 }
 
 // Right shift by 0..63. Select the word pair with bit 5, then shift
@@ -264,7 +272,7 @@ mod tests {
     #[test]
     fn product_halfway_cases() {
         // Exercise even and odd quotients, including high cross terms.
-        for high in [0, 1, 2, 323] {
+        for high in [0, 1, 2, 323, 361, u128::from(u32::MAX)] {
             for lo in [1, 3, 5, 1 << 63, u64::MAX] {
                 for b in [1, 3, (1u64 << 63) - 1, 1 << 63, (1 << 63) + 1] {
                     let p = u128::from(lo) * u128::from(b);
@@ -366,6 +374,9 @@ mod tests {
 
     #[test]
     fn reduction_and_table_boundaries() {
+        for x in [(1i128 << 72) - 1, (1i128 << 72) - (1 << 48), 1i128 << 71] {
+            assert_eq!(reduce(x), ((x / LN2) as u32, (x % LN2) as u64));
+        }
         for k in 0..=260 {
             for x in [k * LN2, k * LN2 + 1, (k + 1) * LN2 - 1] {
                 assert_eq!(reduce(x), (k as u32, (x % LN2) as u64));

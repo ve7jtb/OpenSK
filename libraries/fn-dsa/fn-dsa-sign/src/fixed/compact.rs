@@ -115,11 +115,11 @@ fn butterfly<T: Lane>(t: &mut [T], merge: bool) -> Result<(), Error> {
         let (a, b) = (load(t, 2 * j), load(t, 2 * j + 1));
         let w = root(h + j, !merge);
         let (u, v) = if merge {
-            let p = complex(b, w)?;
+            let p = super::complex_fraction(b, w)?;
             (add(a, p)?, sub(a, p)?)
         } else {
             let u = add(a, b)?;
-            let v = complex(sub(a, b)?, w)?;
+            let v = super::complex_fraction(sub(a, b)?, w)?;
             (
                 (scale_down(u.0, 1)?, scale_down(u.1, 1)?),
                 (scale_down(v.0, 1)?, scale_down(v.1, 1)?),
@@ -135,6 +135,9 @@ fn butterfly<T: Lane>(t: &mut [T], merge: bool) -> Result<(), Error> {
 }
 
 trait Branch: Copy {
+    // Only regenerated nodes guarantee both components are below
+    // one in magnitude. Stored Q32 factors use full multiplication.
+    const FRACTIONAL_FACTOR: bool = false;
     fn children(self, h: usize) -> (Self, Self);
     fn pivot(self) -> Result<Q32, Error>;
     fn factor(self, h: usize, j: usize) -> Result<super::Pair, Error>;
@@ -154,10 +157,15 @@ impl Branch for &[Q32] {
 }
 
 #[inline(never)]
-fn adjust<T: Lane>(t: &mut [T], tree: impl Branch, subtract: bool) -> Result<(), Error> {
+fn adjust<T: Lane, B: Branch>(t: &mut [T], tree: B, subtract: bool) -> Result<(), Error> {
     let (a, b) = t.split_at_mut(t.len() / 2);
     for j in 0..a.len() / 2 {
-        let p = complex(load(b, j), tree.factor(a.len(), j)?)?;
+        let f = tree.factor(a.len(), j)?;
+        let p = if B::FRACTIONAL_FACTOR {
+            super::complex_fraction(load(b, j), f)?
+        } else {
+            complex(load(b, j), f)?
+        };
         let x = load(a, j);
         save(a, j, if subtract { sub(x, p)? } else { add(x, p)? })?;
     }

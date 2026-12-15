@@ -27,6 +27,43 @@ fn checked_rounding_and_limits() {
 }
 
 #[test]
+fn fractional_products_match_wide_arithmetic() {
+    for x in [
+        i128::MIN,
+        i128::MIN + 1,
+        -ONE - 1,
+        -ONE,
+        -3,
+        -1,
+        0,
+        1,
+        3,
+        ONE - 1,
+        ONE,
+        i128::MAX,
+    ] {
+        for y in [1 - ONE, -ONE / 2, -1, 0, 1, ONE / 2, ONE - 1] {
+            assert_eq!(Ok(mul_fraction(x, y)), mul(x, y));
+        }
+    }
+    let mut seed = 0x822a_cf6d_ee31_9817u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for k in 0..16_384 {
+        let a = ((i128::from(next())) << 64) | i128::from(next());
+        let b = ((i128::from(next())) << 64) | i128::from(next());
+        let c = i128::from(next());
+        let d = i128::from(next());
+        let f = if k & 1 == 0 { (-c, d) } else { (c, -d) };
+        assert_eq!(complex_fraction((a, b), f), complex((a, b), f));
+    }
+}
+
+#[test]
 fn nordic_storage_and_errors() {
     assert_eq!(core::mem::size_of::<[Q32; 1024]>(), 12288);
     assert_eq!(core::mem::size_of::<[Q64; 1024]>(), 16384);

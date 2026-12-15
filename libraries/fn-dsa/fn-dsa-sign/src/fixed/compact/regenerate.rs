@@ -1,7 +1,7 @@
 //! Public-fixture backend. Store only two Q8.56 filters and D00 in Q24.40.
 //! A valid NTRU basis has Gram determinant q², hence D11 = q² / D00.
 use super::*;
-use crate::fixed::{mul, Pair};
+use crate::fixed::{mul_fraction, Pair};
 
 /// Number of i64 entries, excluding the four n-byte basis polynomials.
 /// Layout: (-F+fL)/q, L (each n coefficients), then n/2 real D00 bins.
@@ -131,43 +131,74 @@ impl<const CACHE: bool> Node<'_, CACHE> {
     // D11 and reciprocate only at the leaf. This also negates the L ratio.
     #[inline(never)]
     fn value(self, index: usize) -> Result<u64, Error> {
+        // Checkpoints limit depth to log2(1024/64), log2(64/8)
+        // or log2(8/2). The uncached path can reach log2(1024/2).
+        if CACHE {
+            self.reduce::<4>(index)
+        } else {
+            self.reduce::<9>(index)
+        }
+    }
+
+    #[inline(always)]
+    fn reduce<const N: usize>(self, index: usize) -> Result<u64, Error> {
         let depth = self.path.ilog2() as usize;
+        debug_assert!(depth <= N);
         let width = 1 << depth;
-        let mut pending = [0u64; 10];
-        for (j, &v) in self.diagonal[index * width..(index + 1) * width]
-            .iter()
-            .enumerate()
-        {
-            if j != 0 && j % 64 == 0 {
+        let mut pending = [0u64; N];
+        let bins = &self.diagonal[index * width..(index + 1) * width];
+        if width == 1 {
+            return if bins[0] > 0 {
+                Ok(bins[0] as u64)
+            } else {
+                Err(Error::NonPositivePivot)
+            };
+        }
+        // The first pair consumes the top path bit. Further pairs
+        // close one level per trailing zero in the completed count.
+        // Complement all path bits for the reciprocal diagonal.
+        let harmonic =
+            (self.path ^ (0u16.wrapping_sub(u16::from(self.reciprocal)))) << (16 - depth);
+        for (j, pair) in bins.chunks_exact(2).enumerate() {
+            if j != 0 && j % 32 == 0 {
                 fn_dsa_comm::progress();
             }
-            if v <= 0 {
+            if pair[0] <= 0 || pair[1] <= 0 {
                 return Err(Error::NonPositivePivot);
             }
-            let mut y = v as u64;
+            let mut y = Self::mean(pair[0] as u64, pair[1] as u64, harmonic >> 15 != 0)?;
             let levels = (j + 1).trailing_zeros() as usize;
             for (level, &x) in pending[..levels].iter().enumerate() {
-                let right = (self.path >> (depth - 1 - level)) & 1 != 0;
-                // Both means stay between the inputs, so 2xy fits in 127 bits.
-                let sum = u128::from(x) + u128::from(y);
-                y = if right ^ self.reciprocal {
-                    let product = 2 * u128::from(x) * u128::from(y);
-                    if CACHE {
-                        fixed_quotient(product, sum as u64)?
-                    } else {
-                        quotient(product, sum)?
-                    }
-                } else {
-                    ((sum >> 1) + ((sum >> 1) & sum & 1)) as u64
-                };
+                y = Self::mean(x, y, (harmonic << (1 + level)) >> 15 != 0)?;
             }
             pending[levels] = y;
         }
-        Ok(pending[depth])
+        Ok(pending[depth - 1])
+    }
+
+    #[inline(always)]
+    fn mean(x: u64, y: u64, harmonic: bool) -> Result<u64, Error> {
+        // The positive inputs and both rounded means stay in
+        // 1..=i64::MAX. The sum fits u64 and 2xy fits u128.
+        let sum = x + y;
+        if harmonic {
+            let product = 2 * u128::from(x) * u128::from(y);
+            if CACHE {
+                fixed_quotient(product, sum)
+            } else {
+                quotient(product, u128::from(sum))
+            }
+        } else {
+            Ok((sum >> 1) + ((sum >> 1) & sum & 1))
+        }
     }
 }
 
 impl<const CACHE: bool> Branch for Node<'_, CACHE> {
+    // The ratio magnitude is 1 - 2*min(x,y)/(x+y). Positive i64
+    // bins keep it strictly below one even after rounding. Each root
+    // component is a signed fraction, so both products are too.
+    const FRACTIONAL_FACTOR: bool = true;
     fn children(self, _: usize) -> (Self, Self) {
         (
             Self {
@@ -195,18 +226,22 @@ impl<const CACHE: bool> Branch for Node<'_, CACHE> {
         Q32::store(i128::from(p) << 24)
     }
     fn factor(self, h: usize, j: usize) -> Result<Pair, Error> {
-        let x = i128::from(self.value(2 * j)?);
-        let y = i128::from(self.value(2 * j + 1)?);
-        let diff = if self.reciprocal { y - x } else { x - y };
+        let x = self.value(2 * j)?;
+        let y = self.value(2 * j + 1)?;
+        let (a, b) = if self.reciprocal { (y, x) } else { (x, y) };
+        let diff = a as i64 - b as i64;
         let ratio = if CACHE {
-            let magnitude = i128::from(fixed_quotient(diff.unsigned_abs() << 64, (x + y) as u64)?);
-            let mask = diff >> 127;
+            let magnitude = i128::from(fixed_quotient(
+                u128::from(diff.unsigned_abs()) << 64,
+                x + y,
+            )?);
+            let mask = i128::from(diff >> 63);
             (magnitude ^ mask) - mask
         } else {
-            arithmetic::div(diff, x + y)?
+            arithmetic::div(i128::from(diff), i128::from(x + y))?
         };
         let (r, i) = root(h + j, false);
-        Ok((mul(ratio, r)?, mul(ratio, i)?))
+        Ok((mul_fraction(ratio, r), mul_fraction(ratio, i)))
     }
 }
 
@@ -343,10 +378,10 @@ pub(in crate::fixed) fn compare(key: &[i64], full: &[Q32], n: usize) {
     check(l, b, n);
 
     // Compare the iterative traversal directly with the recursive one
-    // using identical arithmetic. Check every lane before the inverse
+    // using the uncached division oracle. Check every lane before the inverse
     // transform, plus the random stream position for both polarities.
     let (right, left) = cached(&key[2 * n..]);
-    for tree in [right, left] {
+    for (tree, original) in [(right, r), (left, l)] {
         let mut expected = alloc::vec![Limbs::default(); n];
         for (j, x) in expected.iter_mut().enumerate() {
             *x = Limbs::store((j as i128 - (n / 2) as i128) << 54).unwrap();
@@ -354,7 +389,7 @@ pub(in crate::fixed) fn compare(key: &[i64], full: &[Q32], n: usize) {
         let mut actual = expected.clone();
         let mut reference = Sampler::new(n, b"tree-walk").unwrap();
         let mut trial = Sampler::new(n, b"tree-walk").unwrap();
-        super::walk(&mut reference, &mut expected, tree).unwrap();
+        super::walk(&mut reference, &mut expected, original).unwrap();
         tree.walk(&mut trial, &mut actual).unwrap();
         assert_eq!(actual, expected);
         let mut a = [0; 32];

@@ -1,6 +1,7 @@
-// One round at a time, with public source indices and rotation distances.
+// Interleaved SHAKE256 uses public source indices and rotation distances.
 // The five outputs of each chi row must all read the pre-chi values.
-use super::KeccakState;
+use super::{KeccakState, SHAKE256};
+use crate::PRNG;
 
 const fn swap(x: u64, mask: u64, n: u32) -> u64 {
     let t = ((x >> n) ^ x) & mask;
@@ -17,11 +18,22 @@ pub(super) const fn split(x: u64) -> u64 {
 }
 
 pub(super) fn join(x: u64) -> u64 {
-    let x = swap(x, 0x00000000ffff0000, 16);
-    let x = swap(x, 0x0000ff000000ff00, 8);
-    let x = swap(x, 0x00f000f000f000f0, 4);
-    let x = swap(x, 0x0c0c0c0c0c0c0c0c, 2);
-    swap(x, 0x2222222222222222, 1)
+    // Pair the two low halves and then the two high halves. Each
+    // remaining swap is local to a u32, including the final bit swap.
+    fn zip(mut x: u32) -> u32 {
+        for (n, mask) in [
+            (8, 0x0000_ff00),
+            (4, 0x00f0_00f0),
+            (2, 0x0c0c_0c0c),
+            (1, 0x2222_2222),
+        ] {
+            let t = (x ^ (x >> n)) & mask;
+            x ^= t ^ (t << n);
+        }
+        x
+    }
+    let (e, o) = (x as u32, (x >> 32) as u32);
+    u64::from(zip((e & 0xffff) | (o << 16))) | (u64::from(zip((e >> 16) | (o & 0xffff_0000))) << 32)
 }
 
 const RC: [u64; 24] = {
@@ -48,11 +60,74 @@ const RC: [u64; 24] = {
 mod rounds;
 pub(super) use rounds::permute;
 
+/// Squeeze interleaved SHAKE256 lanes directly into the caller's buffer.
+/// The SHAKE instance owns the state, its byte cursor and the zeroizing drop.
+#[derive(Clone)]
+pub struct Stream(SHAKE256);
+
+impl PRNG for Stream {
+    fn new(seed: &[u8]) -> Self {
+        let mut sh = SHAKE256::new();
+        sh.inject(seed);
+        sh.flip();
+        for lane in &mut sh.state.0 {
+            *lane = split(*lane);
+        }
+        Self(sh)
+    }
+    fn next_u8(&mut self) -> u8 {
+        let mut b = [0];
+        self.next_bytes(&mut b);
+        b[0]
+    }
+    fn next_u16(&mut self) -> u16 {
+        let mut b = [0; 2];
+        self.next_bytes(&mut b);
+        u16::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0; 8];
+        self.next_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn next_bytes(&mut self, mut out: &mut [u8]) {
+        let sh = &mut self.0;
+        // Scheduled nonce and proposal reads are whole lanes. Use
+        // the sponge cursor directly, leaving the state interleaved.
+        if (sh.ptr | out.len()) & 7 == 0 {
+            let mut i = sh.ptr >> 3;
+            for dst in out.chunks_exact_mut(8) {
+                if i == SHAKE256::RATE / 8 {
+                    permute(&mut sh.state.0);
+                    i = 0;
+                }
+                dst.copy_from_slice(&join(sh.state.0[i]).to_le_bytes());
+                i += 1;
+            }
+            sh.ptr = i * 8;
+            return;
+        }
+        // Mixed reads can straddle both lane and rate boundaries.
+        // Preserve unconsumed bytes by advancing only the cursor.
+        while !out.is_empty() {
+            if sh.ptr == SHAKE256::RATE {
+                permute(&mut sh.state.0);
+                sh.ptr = 0;
+            }
+            let off = sh.ptr & 7;
+            let bytes = join(sh.state.0[sh.ptr >> 3]).to_le_bytes();
+            let n = out.len().min(8 - off);
+            out[..n].copy_from_slice(&bytes[off..off + n]);
+            out = &mut out[n..];
+            sh.ptr += n;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shake::{SHAKE256, SHAKE256_PRNG32};
-    use crate::PRNG;
+    use crate::shake::{BufferedShake, SHAKE256_PRNG32};
 
     #[test]
     fn lane_round_trip() {
@@ -78,6 +153,34 @@ mod tests {
             ordinary.process();
             permute(&mut packed);
             assert_eq!(packed.map(join), ordinary.0);
+        }
+    }
+
+    #[test]
+    fn direct_squeeze_boundaries_and_clone() {
+        assert!(
+            core::mem::size_of::<Stream>() + SHAKE256::RATE
+                <= core::mem::size_of::<BufferedShake<true>>()
+        );
+        let seed = [0x5a; 273];
+        for offset in 0..=SHAKE256::RATE {
+            let mut direct = Stream::new(&seed);
+            let mut reference = BufferedShake::<true>::new(&seed);
+            let mut a = [0; 281];
+            let mut b = [0; 281];
+            direct.next_bytes(&mut a[..offset]);
+            reference.next_bytes(&mut b[..offset]);
+            assert_eq!(a, b);
+            let mut clone = direct.clone();
+            direct.next_bytes(&mut []);
+            for len in [72, 8, 1, 135, 136, 137, 281] {
+                direct.next_bytes(&mut a[..len]);
+                reference.next_bytes(&mut b[..len]);
+                assert_eq!(a, b);
+                for &expected in &b[..len] {
+                    assert_eq!(clone.next_u8(), expected);
+                }
+            }
         }
     }
 

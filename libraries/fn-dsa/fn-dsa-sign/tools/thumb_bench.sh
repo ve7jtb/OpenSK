@@ -29,9 +29,10 @@ for target in thumbv7m-none-eabi thumbv7em-none-eabi; do
         -- -C link-arg=-Ttext=0x10000 -C link-arg=-e -C link-arg=bench
     cp "target/$target/release/thumb" "$out/run-$target.elf"
 done
+headers=$(python3 -c 'from pathlib import Path; import unicorn; print(Path(unicorn.__file__).parent / "include")')
 case "$(uname -s)" in
-    Darwin) cc -O3 -dynamiclib tools/thumb_count.c -o "$out/counter.dylib" ;;
-    *) cc -O3 -shared -fPIC tools/thumb_count.c -o "$out/counter.dylib" ;;
+    Darwin) cc -I"$headers" -O3 -dynamiclib tools/thumb_count.c -o "$out/counter.dylib" ;;
+    *) cc -I"$headers" -O3 -shared -fPIC tools/thumb_count.c -o "$out/counter.dylib" ;;
 esac
 python3 tools/thumb.py "$out" run
 test "$(wc -l < "$out/run.vectors")" -eq 4

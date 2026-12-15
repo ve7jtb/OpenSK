@@ -690,7 +690,7 @@ impl<const SZ: usize> SHAKE<SZ> {
 pub type SHAKE256_PRNG = BufferedShake<false>;
 
 /// Experimental bit-interleaved stream for 32-bit fixed-point fixtures.
-pub type SHAKE256_PRNG32 = BufferedShake<true>;
+pub use interleaved::Stream as SHAKE256_PRNG32;
 
 #[doc(hidden)]
 #[derive(Clone)]

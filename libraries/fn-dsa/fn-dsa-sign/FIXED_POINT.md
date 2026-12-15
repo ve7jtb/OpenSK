@@ -297,9 +297,10 @@ cutoffs in each batch against individual wide calculations. The sampler computes
 once per scalar. The remaining terms in the expanded square are even
 integers in Q64 units, preserving ties to even. On 32-bit Arm the experimental fixed sampler uses
 the bit-interleaved SHAKE256 stream. The ordinary PRNG used by the
-floating-point signer is still the default. Both serialize 17 little-endian
-lanes per refill. The generic SHAKE extractor
-remains the test oracle for mixed reads across rate boundaries.
+floating-point signer is still the default. The interleaved stream
+writes whole little-endian lanes directly into the caller's buffer.
+Short reads advance the sponge cursor by exactly the bytes consumed.
+The generic SHAKE extractor remains the test oracle across rate boundaries.
 
 For valid inputs, run three complete attempts for 512 (counters 0–2)
 and four for 1024 (0–3), even if the first succeeds. The public degree
@@ -343,6 +344,116 @@ was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
 ### Scheduled signing on Cortex-M3 and Cortex-M4
+
+Compared with `5e3ecad`, the complete fixed-point signer used
+**8.07–8.95% fewer Thumb instruction slots**. Both degrees ran 64
+proposals per scalar and all three or four attempts on the same public
+fixtures. The expanded keys are unchanged at 8,192 and 16,384 bytes.
+
+| Emulated core / degree | Slots at `5e3ecad` | Slots after | Reduction | Stack bytes before → after | 12n + signature + observed stack |
+|---|---:|---:|---:|---:|---:|
+| M3 / 512 | 471,820,310 | 429,580,108 | 8.95% | 2,128 → 1,800 | 8,610 |
+| M3 / 1024 | 1,447,920,787 | 1,329,630,638 | 8.17% | 2,128 → 1,800 | 15,368 |
+| M4 / 512 | 466,787,303 | 425,412,604 | 8.86% | 2,128 → 1,808 | 8,618 |
+| M4 / 1024 | 1,433,661,127 | 1,318,018,998 | 8.07% | 2,128 → 1,808 | 15,376 |
+
+Run `sh tools/thumb_bench.sh` from this crate. Unicorn counts translated
+instruction slots including predicated slots. Multi-register loads count
+as one slot. Hardware cycles and latency depend on the CPU, flash and
+memory system. The linked benchmark text shrank from 63,051 to 61,979
+bytes on M3 and from 62,455 to 61,443 bytes on M4.
+
+The runner samples SP at translated block entries and checks the deepest
+byte changed in the stack fill pattern. It charges the larger value in
+its live-buffer check. The two measurements agreed for all eight runs
+including the first-rejection cases. Either can miss a transient peak.
+Keep the allowances in the budget above, including the historical SHAKE
+allowance. **12,167 and 18,925 bytes** assume that the key can be read
+in place. The 1,075 bytes remaining at 1024 must cover any additional
+platform use within 20,000 bytes. These runs exclude interrupts, USB and
+other firmware. Physical stack measurements are still needed.
+
+#### In-place Keccak and fixed-point arithmetic
+
+Each Thumb-2 permutation used 7,042 slots, down from 7,811 (9.85%).
+At 26,025 and 69,396 permutations per signature, this saves 20.01 and
+53.37 million slots. Keccak alone still takes 37–43% of signing work.
+The streamed target span update costs another 180.70 million at 1024.
+
+Pi maps (x,y) to (y,2x+3y) modulo five. Each chi row reads all five
+input lanes before storing its results. Put output (u,v) in slot
+T(u,v) = (2u+v,2u+3v). Since (2,3)T = (0,1), the five stores reuse
+exactly the five slots just read. T² is the identity, so the second
+round restores ordinary order. The routine loads the five theta masks
+together and applies iota before storing lane zero. Its frame fell from
+288 to 80 bytes, including 40 bytes of masks cleared on return. The
+only conditional branch in each linked permutation repeats the round
+pair twelve times.
+
+The experimental `SHAKE256_PRNG32` now names a direct stream with the
+same PRNG interface. It saves the 136-byte staging buffer. A pair of
+32-bit shuffles joins each interleaved lane. The ordinary buffered
+PRNG and floating-point signer are unchanged.
+
+Regenerated diagonals reduce the first pair directly. Checkpoints limit
+pending means to four for the cached traversal, down from ten. The
+uncached traversal needs nine. For complex products by roots or
+regenerated factors, each multiplier component has magnitude below one.
+Splitting the multiplicand into its signed floor and unsigned low word
+leaves just one product with a rounding remainder. Its tie decision uses
+the parity of the full result. The complex sum and difference retain
+overflow checks. Stored factors still use the full multiply.
+
+The scheduled Gaussian squared distance is at most 361. Its Q64 integer
+part fits in a u32. The provisional exponential remainder is below
+twice ln(2), so bit 64 and one low-word comparison determine the single
+correction. Neither change reduces the number of draws.
+
+| Exclusive slots, millions | 512 before → after | 1024 before → after |
+|---|---:|---:|
+| Keccak permutation only, either core | 203.28 → 183.27 | 542.05 → 488.69 |
+| Gaussian draw, proposal and threshold, M3 | 115.88 → 109.95 | 309.02 → 293.20 |
+| Gaussian draw, proposal and threshold, M4 | 112.39 → 107.39 | 299.70 → 286.37 |
+| Complex multiply, M3 | 21.61 → 12.17 | 64.83 → 36.50 |
+| Complex multiply, M4 | 20.62 → 12.02 | 61.85 → 36.05 |
+
+#### Verification and host reference
+
+Each host release profile (`small_context`, `div_emu,sqrt_emu` and
+`float_emu`) passed 38 tests and reproduced all 517 rows from
+`5e3ecad`. The independent Python verifier accepted every signature
+and rejected every wrong-message control. The fixed arithmetic tests
+include boundary cases, 16,384 complex products against wide arithmetic
+and cached tree traversal against the uncached division oracle.
+
+On each emulated core, 32 full Keccak states matched a separate
+64-bit implementation across all 25 lanes. SHAKE256 matched Python
+hashlib for 12 message lengths and three output blocks. Checks cover
+callee-saved registers, stack restoration, scratch clearing and guard
+bytes. Host tests compare mixed reads and clones at every byte offset
+from 0 through 136 against the buffered stream.
+
+The four Arm signatures matched the baseline. For four further runs
+replace the 40-byte seed at offset 16n + 64 in each fixture with the
+little-endian u32 7819 (512) or 306 (1024) and 36 zeros. The first
+attempt rejects and the second succeeds. These signatures matched Q64
+replay and the baseline. All eight passed independent verification
+including wrong-message controls. Slot totals varied slightly by seed
+despite the fixed attempt count. This is experimental code without a
+constant-time guarantee.
+
+For context, two Arm64 Mac runs per revision in baseline / revised /
+revised / baseline order gave these median ranges in microseconds
+(27 prepared signatures per run). This host uses portable Keccak and
+the wide sampler. Native binary64 stops at the first successful attempt.
+
+| Host signer | 512 | 1024 |
+|---|---:|---:|
+| Scheduled at `5e3ecad` | 13,686–13,775 | 43,478–43,831 |
+| Scheduled after | 12,913–13,080 | 41,065–41,650 |
+| Native binary64 after | 147–150 | 290–294 |
+
+### Previous scheduled signing measurements (5e3ecad)
 
 The complete fixed-point signer used **9.42–10.41% fewer Thumb instruction
 slots** than `80e7a53`. Both degrees reached the same 2,128-byte stack
@@ -549,12 +660,14 @@ Gaussian batches. Binary64 stops at the first successful attempt.
 
 Run `sh tools/thumb_bench.sh` from this crate with Rust 1.99.1,
 nightly-2026-06-03 with rust-src, a C compiler, Python 3, unicorn==2.1.4
-and pyelftools==0.33. The optional runner uses Unicorn's Python binding
+including its C headers, and pyelftools==0.33. The optional runner
+uses Unicorn's Python binding
 internals to install a native block counter, so keep the pinned version.
 It prints a private temporary directory containing the generated test
 fixtures, linked ELFs and one CSV per image and degree. Each CSV has
-exclusive slots, percent of total, address and the ELF symbol. Aliases
-at the same address share one entry. It checks workspace clearing, matches every
+exclusive slots, percent of total, address, ELF symbol and maximum
+sampled stack depth from the entry SP, including callers. Aliases at
+the same address share one entry. It checks workspace clearing, matches every
 signature against host vectors and runs the independent Python verifier.
 Use only the deterministic test fixtures. No device is flashed.
 
@@ -869,8 +982,9 @@ No physical timing, power, EM, fault or USB analysis was performed.
 
 With the current three- and four-attempt limits, the Arm64 Mac screen
 used eight warm-ups and 128 fixed-versus-varying pairs per degree.
-The mean differences were +2.18 µs (paired t = 0.093) for 512 and
-+180.55 µs (paired t = 1.063) for 1024. Neither group had failures.
+After the in-place Keccak changes, the mean differences were +2.74 µs
+(paired t = 0.117) for 512 and +16.00 µs (paired t = 0.328) for 1024.
+Neither group had failures.
 The host exercises the wide Gaussian path. This screen cannot assess
 the leakage of the Thumb-2 implementation.
 
