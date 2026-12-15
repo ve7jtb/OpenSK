@@ -82,6 +82,12 @@ jobs:
           fi
           cd libraries/fn-dsa/fn-dsa-sign
           cargo +stable test --locked --lib --features "$sign"
+          python3 tools/fixed_roots.py --check
+          cargo +stable test --locked --release --lib --features "$sign,experimental_fixed" fixed::tests
+          if [[ "${{ matrix.os }}" == ubuntu-latest && "${{ matrix.profile }}" == hardened ]]; then
+            rustup target add thumbv7em-none-eabi --toolchain stable
+            cargo +stable build --locked --release --lib --target thumbv7em-none-eabi --features "$sign,experimental_fixed,stack_scratch"
+          fi
           cd ../../opensk
           cargo +stable test --locked --lib --features "$api" fndsa
           if [[ "${{ github.event_name }}" == schedule ]]; then

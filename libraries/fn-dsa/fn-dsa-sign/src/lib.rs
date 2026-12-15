@@ -59,6 +59,8 @@
 //! sk.sign(&mut OsRng, &DOMAIN_NONE, &HASH_ID_RAW, b"message", &mut sig)?;
 //! ```
 
+#[cfg(feature = "experimental_fixed")]
+pub mod fixed;
 mod flr;
 mod poly;
 mod sampler;
