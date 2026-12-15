@@ -104,8 +104,9 @@ infinity bounds before narrowing, checks the joint squared norm and
 retains only s2. This quadratic implementation favors small working
 storage and a simple oracle over throughput.
 
-[Infineon lists](https://www.infineon.com/part/SLC38DUL800A8) a 32-bit
-SC300, 24 kB RAM and 800 kB NVM. For an isolated reconstruction test,
+[Infineon lists](https://www.infineon.com/part/SLC38DUL800A8) the related
+SLC38DUL800A8 with a 32-bit SC300, 24 kB RAM and 800 kB NVM.
+For an isolated reconstruction test,
 four i8 basis polynomials, two i16 samples, a u16 point and an i16 result
 total 12n bytes (6 or 12 KiB). A separate encoded signature adds 666 or
 1,280 bytes. The compiler reported an 88-byte reconstruction frame on
@@ -342,6 +343,107 @@ The budget keeps the previous 4 KiB reserve and allowances for the
 sampler and nested frames. The largest measured watermark increase
 was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
+
+### Bare-metal Cortex-M3 benchmark for SLC38IMA800A8
+
+Run the following from `libraries/fn-dsa/fn-dsa-sign` for **public
+test fixtures only**.
+
+```sh
+python3 tools/qemu/bench.py
+```
+
+The runner builds two independent `thumbv7m-none-eabi` images and boots
+them on [QEMU's MPS2 AN385](https://www.qemu.org/docs/master/system/arm/mps2.html).
+This is a Cortex-M3 approximation for the SLC38IMA800A8 project. The
+SC300 and Cortex-M3 share [Armv7-M](https://developer.arm.com/Tools%20and%20Software/Arm%20Toolchain%20for%20Embedded).
+The exact IMA part's CPU configuration, available RAM, NVM mapping and
+runtime reservations still require confirmation. The provisional 24 KiB
+RAM and 800 KiB storage assumptions come from related SLC38 devices.
+There is no Infineon cache, protected NVM, security engine, flash delay,
+card OS or transport model. These ELFs are for QEMU only.
+
+#### Setup and outputs
+
+These runs used Python 3.15.2, Homebrew QEMU 11.1.4 (`qemu-system-arm`),
+Rust 1.99.1 for host vectors and nightly-2026-06-03 with rust-src for the
+firmware. Cargo uses the crate lockfile and offline cache, including the
+build-std dependencies. The runner uses the Python standard library.
+It copies only the crates and test sources to an isolated build directory.
+No guest OS, network access or semihosting is needed.
+
+Each run creates a directory under
+`~/.local/share/opensk/qemu-slc38ima800a8/`. Use `--output PATH` to
+choose a new directory. Retained files include the following.
+
+- `sign-{512,1024}.elf` and `input-{512,1024}.bin` are the boot images
+  and matching public inputs. The last saved inputs use SysTick and the
+  ordinary seed.
+- `runs.csv` records all timer, stack, memory and emulator wall-time
+  measurements. `qemu-version.txt` identifies the emulator.
+- `fixture-*`, `host.vectors` and `signatures.vectors` contain public
+  regression data. To repeat the independent verification from this
+  crate, set `out` to the printed directory and run
+  `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
+
+#### Results with the signer from 13c1b39
+
+| Degree | Key bytes in read-only memory | Estimated instructions, SysTick off | Estimated instructions, SysTick on | Interrupts | Peak RAM with SysTick |
+|---|---:|---:|---:|---:|---:|
+| 512 | 8,192 | 429,580,110 | 429,621,340 | 3,436 | 8,840 B |
+| 1024 | 16,384 | 1,329,630,640 | 1,329,758,295 | 10,638 | 15,592 B |
+
+These figures use the fixture that succeeds on the first attempt, with
+three or four full attempts respectively and 64 proposals per scalar.
+The timer brackets the signing call including workspace wiping.
+It excludes reset, fixture preparation and UART output. With
+[QEMU instruction counting](https://www.qemu.org/docs/master/devel/tcg-icount.html)
+at shift 3, each instruction advances virtual time by 8 ns. The [AN385
+APB timer](https://github.com/qemu/qemu/blob/master/hw/arm/mps2.c)
+runs at 25 MHz, giving five instructions per tick, with endpoint
+quantization. SysTick fires every 25,000 ticks when enabled.
+`host_seconds` includes emulator startup and shutdown. Neither metric
+predicts physical signing time or establishes constant-time execution.
+
+| RAM accounting in bytes | 512 | 1024 |
+|---|---:|---:|
+| Workspace | 6,144 | 12,288 |
+| Signature | 666 | 1,280 |
+| Message representative and seed | 104 | 104 |
+| Report, alignment and 32-byte guard | 94 | 88 |
+| **Static total charged** | **7,008** | **13,760** |
+| Stack without SysTick | 1,800 | 1,800 |
+| Stack including SysTick | 1,832 | 1,832 |
+| **Static + stack with SysTick** | **8,840** | **15,592** |
+| **Remaining below 20,000** | **11,160** | **4,408** |
+
+The runner checks every loadable ELF segment, including zero-initialized
+RAM. A null allocator prevents heap use. The linker reserves at least
+4,096 bytes of stack space. The table charges the deepest observed use
+of that space. Keep the separate conservative estimates above when
+planning integration. Any additional handlers, application state and communication buffers
+must also fit the system budget.
+
+#### Runtime checks
+
+- The reset vector starts with SP at `0x20004e20`. The MPU allows
+  20,000 bytes at `0x20000000` minus the guard, read-only code below
+  `0x000c0000`, a read-only 32 KiB input window there, and two peripheral
+  windows. The core's private peripheral bus provides SysTick and MPU
+  control. The runner requires faults at the exact expected addresses for
+  writes to the key, the first byte beyond RAM and the stack guard.
+- The guest fills unused stack with 0xa5 or 0x5a before signing, checks
+  SP restoration and checks that the entire workspace was cleared. It
+  reports the deepest changed byte and the maximum exception entry depth
+  over UART. The larger measurement determines reported RAM. Separate
+  block-entry SP sampling on the two ordinary images agreed with all four
+  stack measurements. These checks can still miss a transient peak.
+- Each degree uses both fill patterns, with and without interrupts, for
+  two seeds. The second seed selects the second attempt after a natural
+  first rejection. All 16 signatures matched host Q64 replay and the
+  independently derived nonce for the expected attempt. The independent
+  Python verifier accepted each signature and rejected its wrong-message
+  control.
 
 ### Scheduled signing on Cortex-M3 and Cortex-M4
 
