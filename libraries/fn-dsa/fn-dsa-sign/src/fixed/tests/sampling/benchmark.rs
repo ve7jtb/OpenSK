@@ -265,7 +265,7 @@ fn screen(scheduled: bool) {
 fn retry_frequency() {
     for logn in [9, 10] {
         let n = 1usize << logn;
-        let mut rejects = 0;
+        let mut selected = [0usize; 4];
         let mut exhausted = 0;
         for id in 1..=4u8 {
             let mut key = vec![0; crate::sign_key_size(logn)];
@@ -282,9 +282,6 @@ fn retry_frequency() {
                 let mut seed = [0x53; 40];
                 seed[..2].copy_from_slice(&[id, i]);
                 let mut nonce = [0; 40];
-                Sampler::scheduled(n, &seed, 0)
-                    .unwrap()
-                    .next_bytes(&mut nonce);
                 match compact::scheduled::sign(
                     basis,
                     &stream,
@@ -297,23 +294,25 @@ fn retry_frequency() {
                         z1: &mut z1,
                     },
                 ) {
-                    Ok(()) if sig[1..41] != nonce => {
-                        Sampler::scheduled(n, &seed, 1)
-                            .unwrap()
-                            .next_bytes(&mut nonce);
-                        assert_eq!(sig[1..41], nonce);
-                        rejects += 1;
+                    Ok(()) => {
+                        let counter = (0..compact::scheduled::attempt_count(n))
+                            .find(|&c| {
+                                Sampler::scheduled(n, &seed, c)
+                                    .unwrap()
+                                    .next_bytes(&mut nonce);
+                                sig[1..41] == nonce
+                            })
+                            .unwrap();
+                        selected[counter as usize] += 1;
                     }
-                    Ok(()) => {}
                     Err(Error::RetryLimit) => {
                         assert!(sig.iter().all(|&b| b == 0));
-                        rejects += 1;
                         exhausted += 1;
                     }
                     Err(e) => panic!("unexpected error {e:?}"),
                 }
             }
         }
-        std::println!("n={n} trials=1024 first_rejected={rejects} both_rejected={exhausted}");
+        std::println!("n={n} trials=1024 selected={selected:?} exhausted={exhausted}");
     }
 }

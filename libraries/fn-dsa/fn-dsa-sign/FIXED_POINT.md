@@ -282,11 +282,13 @@ a placeholder through the remaining work and reject the entire candidate.
 The scalar oracle compares the arithmetic, first success and exact stream
 position after 1,152 bytes per draw.
 
-For valid inputs, run two complete counter-separated attempts even if the
-first one succeeds. Each scans 3n/2 SHAKE words for hash-to-point with
+For valid inputs, run three complete attempts for 512 (counters 0–2)
+and four for 1024 (0–3), even if the first succeeds. The public degree
+determines the count. Each attempt reuses the same buffers.
+Each scans 3n/2 SHAKE words for hash-to-point with
 masked placement, reconstructs every coefficient and scans all packed
 destinations for every codeword. The old z1 buffer stages the signature.
-Masked selection keeps the first valid result. Both failures produce
+Masked selection keeps the first valid result. Exhausting all attempts produces
 RetryLimit and a zeroed signature. The caller must handle this failure.
 There is no automatic retry or fallback. The scheduled wrapper wipes the
 used polynomial buffers after processing. Malformed inputs, arithmetic
@@ -294,8 +296,10 @@ errors and invalid scale factors can still exit early.
 
 These limits are experimental engineering choices. The legacy 27-attempt
 failure estimate does not apply. See the analysis below. A fixed schedule consumes much
-more randomness and CPU time. Both attempts together draw 4,608n bytes
-from the Gaussian PRNG, in addition to the nonces.
+more randomness and CPU time. Each attempt consumes 2,304n bytes from
+the Gaussian PRNG in addition to its 40-byte nonce. The total proposal
+stream is 3,538,944 bytes for 512 and 9,437,184 for 1024. It is consumed
+incrementally.
 
 | Scheduled signing budget in bytes | 512 | 1024 |
 |---|---:|---:|
@@ -320,30 +324,32 @@ Microseconds, median / nearest-rank p95. Three keys per degree with one
 warm-up and nine measured signatures per key and backend, 27 samples per
 cell. Order rotates. Timings include nonce generation, sampling, retries,
 reconstruction and encoding from a prepared seed and message representative.
-Preparation and allocation are excluded. Scheduled signing includes both
+Preparation and allocation are excluded. Scheduled signing includes all
 attempts and workspace wiping. The emulated row uses float_emu. Other
 rows use the native build. Host results do not predict SC300 latency.
 
 | Backend | 512 | 1024 |
 |---|---:|---:|
-| Native binary64 | 158 / 170 | 313 / 330 |
-| Emulated binary64 | 1,622 / 1,721 | 3,566 / 3,669 |
-| Q64.64 | 2,951 / 3,138 | 7,022 / 7,290 |
-| Q32.64 | 3,000 / 3,068 | 7,127 / 7,275 |
-| Compact | 1,770 / 1,848 | 5,635 / 5,726 |
-| Compact with reuse | 1,771 / 1,857 | 5,623 / 5,759 |
-| Regenerated tree | 7,038 / 7,233 | 23,973 / 24,698 |
-| Streamed filter | 7,787 / 7,923 | 26,539 / 27,322 |
-| Cached streamed filter | 4,119 / 4,316 | 13,149 / 13,481 |
-| Scheduled before optimization | 20,296 / 20,825 | 50,805 / 51,513 |
-| Scheduled optimized | 17,315 / 17,669 | 44,929 / 45,547 |
+| Native binary64 | 154 / 169 | 308 / 365 |
+| Emulated binary64 | 1,674 / 1,737 | 3,674 / 3,798 |
+| Q64.64 | 2,878 / 2,990 | 6,965 / 7,134 |
+| Q32.64 | 2,939 / 3,040 | 7,002 / 7,392 |
+| Compact | 1,692 / 1,748 | 5,514 / 5,711 |
+| Compact with reuse | 1,686 / 1,759 | 5,487 / 5,771 |
+| Regenerated tree | 6,788 / 7,146 | 23,814 / 24,391 |
+| Streamed filter | 7,204 / 7,449 | 24,988 / 25,748 |
+| Cached streamed filter | 3,705 / 3,894 | 11,900 / 12,531 |
+| Previous two attempts (historical) | 17,315 / 17,669 | 44,929 / 45,547 |
+| Three / four attempts before rounding change | 25,646 / 26,445 | 88,259 / 92,502 |
+| Three / four attempts optimized | 24,789 / 25,320 | 85,417 / 86,867 |
 
-The optimized row is a new host run. It uses one 18-byte PRNG read,
-scans all 18 precombined cutoffs and replaces nine reduction steps with
-a truncated reciprocal and one correction. The table is constant data.
-The schedule, input domain and transcripts are unchanged. The earlier
-rows are historic measurements. Cached signing in the new run took
-4,085 / 4,209 and 13,125 / 13,513 microseconds respectively.
+The compact Q24.40 store now computes round-to-nearest-even with a
+signed floor shift and a carry from the discarded fraction. It retains
+the checked narrowing to i64. Boundary tests compare the generic
+rounding oracle for both signs, ties and overflows. Median time fell
+3.3% at 512 and 3.2% at 1024 versus the same attempt counts before
+this change. These are individual host runs subject to timing variation.
+The extra complete attempts still cost more than the two-attempt version.
 
 ### Gaussian distribution and retry budget
 
@@ -410,19 +416,20 @@ These powers assume the same fixed-key failure probability on fresh
 counter streams. Lattice dependencies and key variation are unmodeled.
 In particular, squaring the approximate 1/820 figure in src/lib.rs
 would give 1.49e-6 for 1024 and misses the potential packing cost.
-Keep 64 proposals. For applications needing a modeled rate below 1e-9
-consider three full attempts at 512 and four at 1024, with roughly
-50% and 100% more work respectively. The experiment still runs two.
+The scheduled path retains 64 proposals and uses three attempts at 512
+and four at 1024. Under this model, the corresponding magnitude-or-packing
+exhaustion estimates are 6.63e-11 and 2.23e-11 respectively.
 Do not infer a production reliability or security guarantee.
 
 Run the ignored release test `retry_frequency` with `--ignored --nocapture`.
 On four deterministic keys and 256 inputs per key, the selected nonce
 showed 1/1024 first rejections at 512 and 4/1024 at 1024. All recovered
-on attempt two. Zero double failures in 1024 trials only gives a one-sided
+on attempt two. Zero schedule exhaustions in 1024 trials only gives a one-sided
 95% upper limit of about 0.00292 under an iid Bernoulli assumption.
-The separate 514-row vector test includes a known retry per degree.
-All rows matched the earlier bytes in small_context, div_emu with
-sqrt_emu and float_emu builds. The independent Python verifier accepted
+The separate 517-row vector test preserves all 514 earlier encodings
+and adds three forced late selections. The small_context, div_emu with
+sqrt_emu and float_emu builds emitted identical rows.
+The independent Python verifier accepted
 every signature and rejected every wrong-message control.
 
 ### Side-channel assessment for public fixtures
@@ -443,7 +450,7 @@ compiler transformations and operand-dependent power remain concerns.
 The old comparison paths still have variable-time Gaussian and retry loops.
 No physical timing, power, EM, fault or USB analysis was performed.
 
-The host screen used eight warm-ups then 128 pairs per degree. A fixed
+The historical two-attempt host screen used eight warm-ups then 128 pairs per degree. A fixed
 fixture was paired with 16 cycling fixtures at the same addresses, in
 pseudorandom order, with equal public seeds and mu within each pair.
 Each observation timed the complete two-attempt scheduled signer.
@@ -497,16 +504,20 @@ The signature test compares complete encodings against binary64 for
 and all three regenerated variants must match both sampled vectors,
 the successful attempt counter and the next 32 stream bytes. Each also matches binary64 signature bytes. The scheduled path uses a separate
 Q64 replay of its new stream with ordinary hash-to-point and compression.
-The 514 rows include 64 standard fixtures with seven matching legacy
+The 517 rows include 64 standard fixtures with seven matching legacy
 encodings and one scheduled encoding each. Two additional public seeds
 exercise natural first rejection and second acceptance, one per degree.
+A test-only callback rejects earlier candidates to exercise the third
+slot for both degrees and the fourth for 1024. The callback cannot make
+an invalid candidate valid. The test checks counter order and total
+execution count, then compares each selected signature to Q64 replay.
 The independent Python verifier checks every output against the original
 message and a wrong message.
 
 ## Next steps
 
 1. Establish intermediate bounds for the packed targets and i16 samples.
-   Quantify the two-attempt failure rate and the effect of bounded sampling.
+   Bound the joint failure probability beyond the independent model.
 2. Reconcile rounding and key eligibility with the selected specification.
    Keep v1 expansion stable. A new acceptance procedure needs a distinct
    credential version. Do not silently reinterpret legacy keys.

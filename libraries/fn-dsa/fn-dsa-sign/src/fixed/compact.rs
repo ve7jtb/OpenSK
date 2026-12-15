@@ -21,9 +21,14 @@ impl Lane for Word {
         i128::from(self.0) << 24
     }
     fn store(x: i128) -> Result<Self, Error> {
-        Ok(Self(
-            i64::try_from(scale_down(x, 24)?).map_err(|_| Error::Overflow)?,
-        ))
+        // Arithmetic shift gives floor even for negative x. Bias the
+        // discarded fraction by half minus one, adding one for odd
+        // quotients so that an exact tie rounds to the even neighbor.
+        let q = x >> 24;
+        let carry = ((x as u32 & 0xff_ffff) + 0x7f_ffff + (q as u32 & 1)) >> 24;
+        i64::try_from(q + i128::from(carry))
+            .map(Self)
+            .map_err(|_| Error::Overflow)
     }
 }
 
@@ -518,5 +523,21 @@ mod tests {
                 Err(Error::InvalidSigma)
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_rounding_boundaries() {
+    let edge = 1i128 << 63;
+    for q in [-edge - 1, -edge, -3, -2, -1, 0, 1, 2, edge - 1, edge] {
+        for r in [0, 0x7f_ffff, 0x80_0000, 0x80_0001, 0xff_ffff] {
+            let x = (q << 24) + r;
+            let expected = i64::try_from(scale_down(x, 24).unwrap()).map_err(|_| Error::Overflow);
+            assert_eq!(Word::store(x).map(|w| w.0), expected);
+        }
+    }
+    for x in [i128::MIN, i128::MAX] {
+        assert_eq!(Word::store(x).err(), Some(Error::Overflow));
     }
 }

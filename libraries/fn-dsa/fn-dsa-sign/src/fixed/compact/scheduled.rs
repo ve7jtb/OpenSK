@@ -3,7 +3,14 @@
 use super::*;
 use zeroize::Zeroize;
 
-const ATTEMPTS: u8 = 2;
+// The public degree is validated by stream::words before use.
+pub(in crate::fixed) fn attempt_count(n: usize) -> u8 {
+    if n == 512 {
+        3
+    } else {
+        4
+    }
+}
 
 // Fixed SHAKE draw count. Scan every output slot, including after the
 // polynomial fills. Underfill invalidates the attempt, never the next nonce.
@@ -73,7 +80,7 @@ fn select(sig: &mut [u8], header: u8, nonce: &[u8; 40], words: &[i16], take: boo
     }
 }
 
-/// Sign a prepared public fixture with two complete counter-separated
+/// Sign a prepared public fixture with three (512) or four (1024) counter-separated
 /// attempts. Accepts the same stored key as stream::cached_candidate.
 /// The seed must already bind the signing key, mu and fresh randomness.
 /// On exhaustion return RetryLimit. Never fall back to the legacy stream.
@@ -101,7 +108,18 @@ pub fn sign(
         return Err(Error::Degree);
     }
     let t = work.get_mut(..n).ok_or(Error::ScratchTooSmall)?;
-    let result = attempts(basis, key, mu, seed, sig, t, hm, z1);
+    let result = attempts(
+        basis,
+        key,
+        mu,
+        seed,
+        sig,
+        t,
+        hm,
+        z1,
+        #[cfg(test)]
+        &mut |_| true,
+    );
     t.as_flattened_mut().zeroize();
     hm.zeroize();
     z1.zeroize();
@@ -112,7 +130,7 @@ pub fn sign(
 }
 
 #[inline(never)]
-fn attempts(
+pub(in crate::fixed) fn attempts(
     basis: [&[i8]; 4],
     key: &[i64],
     mu: &[u8; 64],
@@ -121,10 +139,11 @@ fn attempts(
     t: &mut [Limbs],
     hm: &mut [u16],
     z1: &mut [i16],
+    #[cfg(test)] allow: &mut impl FnMut(u8) -> bool,
 ) -> Result<(), Error> {
     let n = hm.len();
     let mut found = false;
-    for counter in 0..ATTEMPTS {
+    for counter in 0..attempt_count(n) {
         let mut s = Sampler::scheduled(n, seed, counter)?;
         let mut nonce = [0; 40];
         s.next_bytes(&mut nonce);
@@ -134,6 +153,9 @@ fn attempts(
         let short = super::super::reconstruct(basis, [z0, z1], hm, s2)?;
         let fits = pack(s2, z1, sig.len() - 41);
         let valid = filled & !s.exhausted & short & fits;
+        // Test builds can force rejection, never force acceptance.
+        #[cfg(test)]
+        let valid = valid & allow(counter);
         select(
             sig,
             0x30 + n.trailing_zeros() as u8,
@@ -201,7 +223,7 @@ mod tests {
             let f = vec![0; n];
             let mut key = vec![0; stream::words(n).unwrap()];
             key[n..].fill(12289i64 << 40);
-            // A zero basis produces s1=hm and fails the bound on both attempts.
+            // A zero basis produces s1=hm and fails the bound on every attempt.
             assert_eq!(
                 sign(
                     [&f; 4],

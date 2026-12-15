@@ -415,34 +415,57 @@ fn signature_vectors() {
             sh.flip();
             let mut seed = [0; 40];
             sh.extract(&mut seed);
-            let mut check_scheduled = |seed: [u8; 40]| {
+            let count = if n == 512 { 3 } else { 4 };
+            assert_eq!(compact::scheduled::attempt_count(n), count);
+            let mut check_scheduled = |seed: [u8; 40], skip: u8| {
                 let mut sig = vec![0; reference.len()];
                 let mut work = vec![compact::Limbs::default(); n];
                 let mut hm = vec![0; n];
                 let mut z1 = vec![0; n];
-                compact::scheduled::sign(
-                    basis,
-                    &stream,
-                    &mu,
-                    &seed,
-                    &mut sig,
-                    compact::Reused {
-                        work: &mut work,
-                        point: &mut hm,
-                        z1: &mut z1,
-                    },
-                )
-                .unwrap();
-                assert!(
-                    work.as_flattened().iter().all(|&v| v == 0)
-                        && hm.iter().all(|&v| v == 0)
-                        && z1.iter().all(|&v| v == 0)
-                );
+                if skip == 0 {
+                    compact::scheduled::sign(
+                        basis,
+                        &stream,
+                        &mu,
+                        &seed,
+                        &mut sig,
+                        compact::Reused {
+                            work: &mut work,
+                            point: &mut hm,
+                            z1: &mut z1,
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        work.as_flattened().iter().all(|&v| v == 0)
+                            && hm.iter().all(|&v| v == 0)
+                            && z1.iter().all(|&v| v == 0)
+                    );
+                } else {
+                    let mut seen = 0;
+                    compact::scheduled::attempts(
+                        basis,
+                        &stream,
+                        &mu,
+                        &seed,
+                        &mut sig,
+                        &mut work,
+                        &mut hm,
+                        &mut z1,
+                        &mut |counter| {
+                            assert_eq!(counter, seen);
+                            seen += 1;
+                            counter >= skip
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(seen, count);
+                }
                 // Replay the new randomness schedule through the original Q64
                 // tree, ordinary hash-to-point and ordinary compressor.
                 let mut expected = vec![0; sig.len()];
                 let mut accepted = None;
-                for counter in 0..2 {
+                for counter in skip..count {
                     let mut s = Sampler::scheduled(n, &seed, counter).unwrap();
                     if signing::full_candidate(
                         &mut s,
@@ -469,14 +492,19 @@ fn signature_vectors() {
                 }
                 accepted.unwrap()
             };
-            check_scheduled(seed);
+            check_scheduled(seed, 0);
             // Public prepared seeds chosen for a natural first rejection.
             // The independent verifier also receives the second signatures.
             if i == 1 {
                 let index: u32 = if logn == 9 { 7819 } else { 306 };
                 let mut retry_seed = [0; 40];
                 retry_seed[..4].copy_from_slice(&index.to_le_bytes());
-                assert_eq!(check_scheduled(retry_seed), 1);
+                assert_eq!(check_scheduled(retry_seed, 0), 1);
+                // Exercise every later slot with valid signatures, even
+                // when consecutive natural rejections are too rare.
+                for skip in 2..count {
+                    assert_eq!(check_scheduled(seed, skip), skip);
+                }
             }
         }
     }
