@@ -158,10 +158,20 @@ impl Branch for &[Q32] {
 
 #[inline(never)]
 fn adjust<T: Lane, B: Branch>(t: &mut [T], tree: B, subtract: bool) -> Result<(), Error> {
+    adjust_with(t, subtract, B::FRACTIONAL_FACTOR, |h, j| tree.factor(h, j))
+}
+
+#[inline(always)]
+fn adjust_with<T: Lane>(
+    t: &mut [T],
+    subtract: bool,
+    fractional: bool,
+    mut factor: impl FnMut(usize, usize) -> Result<super::Pair, Error>,
+) -> Result<(), Error> {
     let (a, b) = t.split_at_mut(t.len() / 2);
     for j in 0..a.len() / 2 {
-        let f = tree.factor(a.len(), j)?;
-        let p = if B::FRACTIONAL_FACTOR {
+        let f = factor(a.len(), j)?;
+        let p = if fractional {
             super::complex_fraction(load(b, j), f)?
         } else {
             complex(load(b, j), f)?

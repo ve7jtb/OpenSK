@@ -206,8 +206,10 @@ mod tests {
             // combined scalar and threshold frame growth (264 to 348 bytes).
             // Charge the largest observed Thumb stack watermark increase
             // from the bit-interleaved SHAKE implementation separately.
-            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 84 + 152;
-            assert_eq!(budget, if n == 512 { 12167 } else { 18925 });
+            // 31 exact factor pairs plus the measured eight bytes of frame growth.
+            let factor_cache = 31 * core::mem::size_of::<crate::fixed::Pair>() + 8;
+            let budget = arrays + size + 512 + 64 + 49 + 4096 + 400 + 84 + 152 + factor_cache;
+            assert_eq!(budget, if n == 512 { 13167 } else { 19925 });
             assert!(budget < 20000);
             let mut reference = vec![0; size];
             for i in 0..8 {

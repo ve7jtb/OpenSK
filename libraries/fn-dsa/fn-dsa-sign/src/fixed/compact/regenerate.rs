@@ -58,6 +58,23 @@ impl Node<'_, true> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn adjust_cached<T: Lane>(
+        self,
+        span: &mut [T],
+        factors: &mut [Pair],
+        descending: bool,
+    ) -> Result<(), Error> {
+        let count = span.len() / 4;
+        let slot = &mut factors[count - 1..2 * count - 1];
+        adjust_with(span, !descending, true, |h, j| {
+            if descending {
+                slot[j] = self.factor(h, j)?;
+            }
+            Ok(slot[j])
+        })
+    }
+
     // A one bit descends right, a zero bit left. The leading one marks
     // the root. Width, position and both checkpoint lifetimes depend
     // only on the public traversal. No parent needs a stack frame.
@@ -67,6 +84,10 @@ impl Node<'_, true> {
         const INNER: usize = 8;
         let mut outer = zeroize::Zeroizing::new([0i64; OUTER / 2]);
         let mut inner = zeroize::Zeroizing::new([0i64; INNER / 2]);
+        // One live right descent per width. Cache its exact Q64 factors
+        // until that child's samples replace the target. Left descents
+        // can reuse the same slots. Widths 4..64 need 1+2+4+8+16 pairs.
+        let mut factors = zeroize::Zeroizing::new([(0i128, 0i128); OUTER / 2 - 1]);
         let mut descending = true;
         let mut start = 0;
         let mut width = t.len();
@@ -97,7 +118,11 @@ impl Node<'_, true> {
                 }
                 // On first arrival add the contribution of t1 and visit
                 // the right half. On return subtract z1 and go left.
-                adjust(span, node, !descending)?;
+                if width <= OUTER {
+                    node.adjust_cached(span, &mut factors[..], descending)?;
+                } else {
+                    adjust(span, node, !descending)?;
+                }
                 self.path = 2 * self.path + u16::from(descending);
                 width /= 2;
                 if descending {

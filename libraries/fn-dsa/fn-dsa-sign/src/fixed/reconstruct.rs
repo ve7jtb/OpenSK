@@ -28,6 +28,59 @@ pub(super) fn negacyclic<T: Copy + Into<i32>>(z: &[T], p: &[i8], k: usize) -> i6
     products(a, c) - products(b, d)
 }
 
+// Four consecutive output coefficients share every sample load.
+// Samples k+1 through k+3 straddle the negacyclic sign change.
+#[inline(never)]
+fn four(z: &[i16], p: &[i8], k: usize) -> [i64; 4] {
+    #[inline(never)]
+    fn span(z: &[i16], p: &[i8]) -> [i64; 4] {
+        debug_assert_eq!(p.len(), z.len() + 3);
+        let mut sum = [0i64; 4];
+        // 256 * 32768 * 128 fits in i32.
+        for (block, zs) in z.rchunks(256).enumerate() {
+            let ps = &p[block * 256..];
+            let mut acc = [0i32; 4];
+            let chunks = zs.rchunks_exact(4);
+            for (i, samples) in chunks.enumerate() {
+                let b = &ps[4 * i..4 * i + 7];
+                for j in 0..4 {
+                    for t in 0..4 {
+                        acc[j] += i32::from(samples[3 - t]) * i32::from(b[j + t]);
+                    }
+                }
+            }
+            // k is a multiple of four. Only the leading span (k+1)
+            // has an unpaired sample, in its last block.
+            debug_assert!(zs.len() % 4 <= 1);
+            if zs.len() % 4 == 1 {
+                let tail = &ps[zs.len() - 1..];
+                for j in 0..4 {
+                    acc[j] += i32::from(zs[0]) * i32::from(tail[j]);
+                }
+            }
+            for j in 0..4 {
+                sum[j] += i64::from(acc[j]);
+            }
+        }
+        sum
+    }
+    let n = z.len();
+    let mut sum = span(&z[..=k], &p[..k + 4]);
+    let wrap = span(&z[k + 4..], &p[k + 1..]);
+    for j in 0..4 {
+        sum[j] -= wrap[j];
+        for i in 1..4 {
+            let v = if j < i {
+                -i64::from(p[n + j - i])
+            } else {
+                i64::from(p[j - i])
+            };
+            sum[j] += i64::from(z[k + i]) * v;
+        }
+    }
+    sum
+}
+
 /// Exact, allocation-free negacyclic reconstruction for public fixtures.
 /// Basis order is [f, g, F, G]. Both sample vectors are in coefficient order.
 /// Returns false on a norm rejection. Discard s2 unless the result is Ok(true).
@@ -50,20 +103,26 @@ pub fn reconstruct(
     let [z0, z1] = samples;
     let mut norm = 0u64;
     let mut valid = true;
-    for k in 0..n {
+    for k in (0..n).step_by(4) {
         if k % 16 == 0 {
             fn_dsa_comm::progress();
         }
-        let x = i64::from(hm[k]) - negacyclic(z0, g, k) - negacyclic(z1, big_g, k);
-        let y = negacyclic(z0, f, k) + negacyclic(z1, big_f, k);
-        // Scan every coefficient even after rejection. Mask before squaring
-        // so malformed public fixtures cannot overflow the accumulator.
-        let bounded = (x.abs() <= i64::from(B_INF)) & (y.abs() <= i64::from(B_INF));
-        valid &= bounded;
-        let mask = -i64::from(bounded);
-        let (x, y) = (x & mask, y & mask);
-        norm += (x * x + y * y) as u64;
-        s2[k] = y as i16;
+        let a = four(z0, g, k);
+        let b = four(z1, big_g, k);
+        let c = four(z0, f, k);
+        let d = four(z1, big_f, k);
+        for j in 0..4 {
+            let x = i64::from(hm[k + j]) - a[j] - b[j];
+            let y = c[j] + d[j];
+            // Scan every coefficient even after rejection. Mask before squaring
+            // so malformed public fixtures cannot overflow the accumulator.
+            let bounded = (x.abs() <= i64::from(B_INF)) & (y.abs() <= i64::from(B_INF));
+            valid &= bounded;
+            let mask = -i64::from(bounded);
+            let (x, y) = (x & mask, y & mask);
+            norm += (x * x + y * y) as u64;
+            s2[k + j] = y as i16;
+        }
     }
     Ok(valid & (norm <= u64::from(mq::SQBETA[n.trailing_zeros() as usize])))
 }
@@ -166,5 +225,25 @@ fn full_range_products_and_rejection() {
             Ok(false)
         );
         assert_eq!(s2[n - 1], 0);
+    }
+}
+
+#[test]
+fn tiled_matches_scalar_at_extremes() {
+    for n in [512, 1024] {
+        let mut z = alloc::vec![i16::MIN;n];
+        let mut p = alloc::vec![i8::MIN;n];
+        for mixed in [false, true] {
+            if mixed {
+                for i in 0..n {
+                    z[i] = (i as i16).wrapping_mul(7919);
+                    p[i] = (i as i8).wrapping_mul(117);
+                }
+            }
+            for k in (0..n).step_by(4) {
+                let want = core::array::from_fn(|j| negacyclic(&z, &p, k + j));
+                assert_eq!(four(&z, &p, k), want);
+            }
+        }
     }
 }

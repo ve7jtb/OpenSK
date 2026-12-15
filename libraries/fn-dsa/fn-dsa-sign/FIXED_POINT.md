@@ -336,12 +336,13 @@ incrementally.
 | Provisional stack plus checkpoint allowance | 4,496 | 4,496 |
 | Additional allowance for scalar and threshold frames | 84 | 84 |
 | Additional observed stack growth with interleaved SHAKE | 152 | 152 |
-| **Modeled signing RAM** | **12,167** | **18,925** |
-| Headroom below 20,000 | 7,833 | 1,075 |
+| Cached factors including frame growth | 1,000 | 1,000 |
+| **Modeled signing RAM** | **13,167** | **19,925** |
+| Headroom below 20,000 | 6,833 | 75 |
 
 The budget keeps the previous 4 KiB reserve and allowances for the
-sampler and nested frames. The largest measured watermark increase
-was 152 bytes on M3 and 144 on M4. Both degrees are charged the larger
+sampler and nested frames. Interleaved SHAKE previously added
+152 bytes on M3 and 144 on M4. Both degrees are charged the larger
 increase. The expanded key stays in read-only storage.
 
 ### Bare-metal Cortex-M3 benchmark for SLC38IMA800A8
@@ -386,7 +387,55 @@ choose a new directory. Retained files include the following.
   crate, set `out` to the printed directory and run
   `python3 ../../opensk/tools/check_fndsa.py vectors < "$out/signatures.vectors"`.
 
-#### Results with the signer from 13c1b39
+#### Cached factors and four-coefficient reconstruction
+
+The fixed-point signer uses the same 8,192 and 16,384 byte expanded keys
+and runs three and four full attempts respectively. Each scalar still
+consumes 64 proposals. The following estimates use the primary public
+fixture on QEMU 11.1.4 with SysTick off. The middle build isolates
+reconstruction by using the original tree walk.
+
+| Degree | Instructions at `0b51244` | Reconstruction only | Both changes | Reduction |
+|---|---:|---:|---:|---:|
+| 512 | 429,580,110 | 426,573,150 | 423,430,335 | 1.43% |
+| 1024 | 1,329,630,640 | 1,315,009,455 | 1,306,624,540 | 1.73% |
+
+For 1024, reconstruction saved 14.62 million instructions and caching
+saved another 8.38 million. The linked test image grew from 62,575 to
+65,519 bytes of code and read-only data excluding the key. The timer
+counts virtual instructions. Flash and CPU behavior on the actual part
+may change the tradeoff.
+
+- Each right descent needs the same complex factors again when the
+  sampled right child returns. The iterative traversal keeps one slot
+  per active width from 4 through 64. The slots contain 1, 2, 4, 8 and
+  16 pairs of signed Q64 values. Larger nodes regenerate their factors.
+  The 992-byte cache stays on the stack and is zeroized on drop.
+- Reconstruction computes four adjacent coefficients together.
+  Four samples and seven basis coefficients supply sixteen products.
+  Two contiguous spans cover the positive and negative contributions.
+  The three samples crossing the sign boundary are handled separately.
+  Widening every 256 terms bounds each signed subtotal by 2^30. The
+  scalar convolution remains an oracle, including at the signed limits.
+
+| Degree | Static including guard | Stack off / on | Peak RAM with SysTick | Below 20,000 |
+|---|---:|---:|---:|---:|
+| 512 | 7,008 | 2,800 / 2,832 | 9,840 | 10,160 |
+| 1024 | 13,760 | 2,800 / 2,832 | 16,592 | 3,408 |
+
+Both stack fill patterns and a separate QEMU block-entry SP trace
+confirmed the 1,000-byte increase. The measured totals already include
+the cache, the 32-byte guard and the test interrupt frame. The planning
+model above retains its larger stack allowance. Its 1024 margin is only
+75 bytes before any further platform costs. These measurements exclude
+the Infineon runtime, nested handlers and transport buffers.
+
+All 16 runs reproduced the previous signature bytes, including natural
+first rejection and second acceptance. The independent Python verifier
+checked each signature and its wrong-message control. Each of three
+host profiles passed 39 tests and reproduced all 517 previous vectors.
+
+#### Previous QEMU results with the signer from 13c1b39
 
 | Degree | Key bytes in read-only memory | Estimated instructions, SysTick off | Estimated instructions, SysTick on | Interrupts | Peak RAM with SysTick |
 |---|---:|---:|---:|---:|---:|
@@ -445,7 +494,7 @@ must also fit the system budget.
   Python verifier accepted each signature and rejected its wrong-message
   control.
 
-### Scheduled signing on Cortex-M3 and Cortex-M4
+### Previous scheduled signing on Cortex-M3 and Cortex-M4 (13c1b39)
 
 Compared with `5e3ecad`, the complete fixed-point signer used
 **8.07–8.95% fewer Thumb instruction slots**. Both degrees ran 64
