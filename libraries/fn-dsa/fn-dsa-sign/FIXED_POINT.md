@@ -353,6 +353,53 @@ keys over UART. Use public fixtures only. The experimental generator
 is opt-in through `fn-dsa-kgen/experimental_compact`. The application
 must clear the arena after consuming the two encoded keys.
 
+#### Reusing transform storage after a45d83f
+
+The compact generator uses 16n bytes including both encoded outputs.
+While solving NTRU, the last 2n bytes hold f and g. The other 14n bytes
+hold the integer workspace and saved resultants. The orthogonal norm
+and top-level FFT quotient each use the whole arena. The generator
+replays the candidate from a SHAKE cursor to restore f and g after
+each transform. Rejected samples advance the persistent stream once,
+including the case where f alone fails the invertibility check.
+
+The solver recomputes two levels beyond the standard save threshold.
+It transforms each correction directly in its destination residue and
+uses read-only roots at depths zero and one. Three tables take 10,240
+bytes of read-only storage. The linked compact image grew from 114,012
+to 123,484 bytes including code and constants. The encoded outputs
+begin at byte 8n. All other arena bytes are cleared before return.
+
+| Degree | Previous peak | Static with guard | Stack peak | New peak | Saved | Below 20,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 | 10,672 | 8,384 | 1,232 | 9,616 | 1,056 | 10,384 |
+| 1024 | 19,888 | 16,576 | 1,232 | 17,808 | 2,080 | 2,192 |
+
+Peak sizes are bytes in the bare-metal harness. All 32 separate
+stack-pointer traces matched the reported totals for the eight seeds
+at both degrees with SysTick off and on. The compact image has a
+3,072-byte minimum stack reservation. The benchmark checks measured
+peaks below 10,000 bytes at 512 and 18,000 bytes at 1024.
+
+| Degree | Previous median | New median | New range | Change |
+|---|---:|---:|---:|---:|
+| 512 | 487.9 ms | 498.1 ms | 438.9–746.3 ms | +2.08% |
+| 1024 | 1,640.1 ms | 1,664.1 ms | 1,457.9–3,044.4 ms | +1.46% |
+
+Times are QEMU 11.1.4 AN385 virtual milliseconds at eight nanoseconds
+per instruction, using the same eight seeds with SysTick off. Replay
+adds work and repeats processing of secret coefficients. Side-channel
+behavior remains unassessed. The harness uses public test data only.
+
+All 16 guest key pairs, both expanded fixtures and 517 host vectors
+matched a45d83f byte for byte. The independent Python verifier checks
+host and guest signatures with wrong-message controls. The first key
+at each degree signs in QEMU after host expansion to 8,192 or 16,384
+bytes. The RAM totals exclude expansion, persistence and signing.
+On-card provisioning and physical device timing remain unmeasured.
+
+#### Original compact layout at a45d83f
+
 The compact generator uses 18n bytes including both outputs. The first
 2n bytes hold f and g. The other 16n bytes serve as an invertibility
 buffer, a pair of fixed-point spectra and a four-word-per-coefficient

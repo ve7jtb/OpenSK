@@ -9,6 +9,34 @@ use super::zint31::*;
 // Operations on polynomials modulo X^n+1
 // ======================================================================== 
 
+// The bit-reversed table for a smaller degree is a prefix. Keep the
+// first two forward tables and the first inverse table in read-only
+// storage so the compact solver need not allocate another NTT lane.
+#[cfg(feature = "experimental_compact")]
+const fn roots<const N: usize>(prime: usize, inverse: bool) -> [u32; N] {
+    let m = PRIMES[prime];
+    let g = if inverse { m.ig } else { m.g };
+    let mut x = if inverse { mp_hR(m.p) } else { mp_R(m.p) };
+    let mut table = [0; N];
+    let mut i = 0;
+    while i < 1024 {
+        let index = REV10[i] as usize;
+        if index < N {
+            table[index] = x;
+        }
+        x = mp_mmul(x, g, m.p, m.p0i);
+        i += 1;
+    }
+    table
+}
+
+#[cfg(feature = "experimental_compact")]
+pub(crate) static GM0: [u32; 1024] = roots(0, false);
+#[cfg(feature = "experimental_compact")]
+pub(crate) static IGM0: [u32; 1024] = roots(0, true);
+#[cfg(feature = "experimental_compact")]
+static GM1: [u32; 512] = roots(1, false);
+
 // Compute the roots for NTT and inverse NTT.
 // Inputs:
 //    logn   wanted degree (logarithmic, 0 to 10)
@@ -316,8 +344,8 @@ pub(crate) fn poly_sub_scaled(logn: u32, F: &mut [u32], Flen: usize,
 // except that:
 //   - f is in RNS+NTT, and over flen+1 words (even though the plain
 //     representation was over flen words).
-//   - An extra temporary array is provided, with at least n*(flen+4) free
-//     words.
+//   - An extra temporary array is provided, with at least n*(flen+3) free
+//     words and at least flen+1 words after the residues for CRT.
 // The multiplication f*k is internally computed using the NTT; this is
 // faster at large degree.
 // The value of logn MUST be at least 3.
@@ -329,28 +357,28 @@ pub(crate) fn poly_sub_scaled_ntt(logn: u32, F: &mut [u32], Flen: usize,
     let tlen = flen + 1;
 
     // Compute k*f into a temporary area in RNS format, flen+1 words.
-    let (gm, work) = tmp.split_at_mut(n);
-    let (igm, work) = work.split_at_mut(n);
-    let (fk, t1) = work.split_at_mut(tlen * n);
+    let (fk, scratch) = tmp.split_at_mut(tlen * n);
+    let (gm, igm) = scratch.split_at_mut(n);
     for i in 0..tlen {
         let p = PRIMES[i].p;
         let p0i = PRIMES[i].p0i;
         let R2 = PRIMES[i].R2;
         mp_mkgmigm(logn, PRIMES[i].g, PRIMES[i].ig, p, p0i, gm, igm);
+        // Transform k directly in its output residue.
+        let ff = &mut fk[i*n..(i+1)*n];
         for j in 0..n {
-            t1[j] = mp_set(k[j] as i32, p);
+            ff[j] = mp_set(k[j] as i32, p);
         }
-        mp_NTT(logn, t1, gm, p, p0i);
+        mp_NTT(logn, ff, gm, p, p0i);
         let fs = &f[(i << logn)..];
-        let ff = &mut fk[(i << logn)..];
         for j in 0..n {
-            ff[j] = mp_mmul(mp_mmul(t1[j], fs[j], p, p0i), R2, p, p0i);
+            ff[j] = mp_mmul(mp_mmul(ff[j], fs[j], p, p0i), R2, p, p0i);
         }
         mp_iNTT(logn, ff, igm, p, p0i);
     }
 
     // Rebuild k*f in plain representation.
-    zint_rebuild_CRT(fk, tlen, n, 1, true, t1);
+    zint_rebuild_CRT(fk, tlen, n, 1, true, scratch);
 
     // Subtract k*f, with scaling, from F.
     let (sch, scl) = divrem31(sc);
@@ -371,7 +399,7 @@ pub(crate) fn poly_sub_kf_scaled_depth1(logn_top: u32,
     let logn = logn_top - 1;
     let n = 1usize << logn;
     let hn = n >> 1;
-    let (gm, tmp) = tmp.split_at_mut(n);
+    let (gm, tmp) = tmp.split_at_mut(if tmp.len() >= 3*n { n } else { 0 });
     let (t1, t2) = tmp.split_at_mut(n);
 
     // Convert F to RNS. Normally, FGlen is equal to 2; the code
@@ -413,6 +441,14 @@ pub(crate) fn poly_sub_kf_scaled_depth1(logn_top: u32,
         let p0i = PRIMES[i].p0i;
         let R2 = PRIMES[i].R2;
         let R3 = mp_mmul(R2, R2, p, p0i);
+        #[cfg(feature = "experimental_compact")]
+        let gm: &[u32] = if gm.is_empty() {
+            if i == 0 { &GM0 } else { &GM1 }
+        } else {
+            mp_mkgm(logn, PRIMES[i].g, p, p0i, gm);
+            gm
+        };
+        #[cfg(not(feature = "experimental_compact"))]
         mp_mkgm(logn, PRIMES[i].g, p, p0i, gm);
 
         // k <- (2^sc)*k (and into NTT).
@@ -517,6 +553,22 @@ pub(crate) fn poly_sub_kf_scaled_depth1(logn_top: u32,
 mod tests {
     use super::*;
     use sha2::{Sha256, Digest};
+
+    #[cfg(feature = "experimental_compact")]
+    #[test]
+    fn compact_roots_match_generated_tables() {
+        let mut table = [0u32; 1024];
+        for logn in [9, 10] {
+            let n = 1usize << logn;
+            mp_mkgm(logn, P0.g, P0.p, P0.p0i, &mut table);
+            assert_eq!(table[..n], GM0[..n]);
+            mp_mkigm(logn, P0.ig, P0.p, P0.p0i, &mut table);
+            assert_eq!(table[..n], IGM0[..n]);
+            let p = PRIMES[1];
+            mp_mkgm(logn - 1, p.g, p.p, p.p0i, &mut table);
+            assert_eq!(table[..n/2], GM1[..n/2]);
+        }
+    }
 
     fn inner_NTT(logn: u32, g: u32, ig: u32, p: u32, p0i: u32, R2: u32) {
         let mut tmp = [0u32; 5 * 1024];

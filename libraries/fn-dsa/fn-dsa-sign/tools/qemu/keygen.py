@@ -46,7 +46,7 @@ test = false
 def measure(out, n, name):
     compact = name == "compact"
     limit = b.LIMIT if compact else 65536
-    code, static = b.check_elf(out / f"{name}-{n}.elf", limit, 1344 if compact else 4096)
+    code, static = b.check_elf(out / f"{name}-{n}.elf", limit, 3072 if compact else 4096)
     length = 4162 if n == 1024 else 2242
     for mode, addr in [(4, b.KEY), (5, b.RAM + limit), (6, b.RAM + static - 32)]:
         raw, _ = b.boot(out, n, bytes(16*n+104), mode, name)
@@ -67,6 +67,9 @@ def measure(out, n, name):
                       (sampled >= 32 and abs(ticks - irq*25000) <= 25000)), "SysTick")
             stack = max(touched, sampled)
             b.require(0 < stack < limit - static, "stack budget exceeded")
+            if compact:
+                b.require(static + stack < (18000 if n == 1024 else 10000),
+                          "compact keygen RAM regression")
             if not compact and mode == 0:
                 pair.write_bytes(raw[32:])
             else:
@@ -98,6 +101,7 @@ def main():
                     print(row, flush=True)
     with tempfile.TemporaryDirectory() as work:
         b.build(Path(work), out, keys=out)
+    references = set((out / "host.vectors").read_text().splitlines())
     with (out / "signatures.vectors").open("w") as vectors:
         for n in (1024, 512):
             data = (out / f"fixture-{n}").read_bytes()
@@ -106,7 +110,9 @@ def main():
             b.check_elf(out / f"sign-{n}.elf")
             raw, _ = b.boot(out, n, image, 1)
             b.require(raw[:4] == b"SIGN", "signing failed")
-            print((pk + raw[32:]).hex(), file=vectors)
+            vector = (pk + raw[32:]).hex()
+            b.require(vector in references, "guest signature differs from host replay")
+            print(vector, file=vectors)
     for file in ("signatures.vectors", "host.vectors"):
         with (out / file).open("rb") as data:
             subprocess.run([sys.executable, b.CHECK, "vectors"], stdin=data, check=True)

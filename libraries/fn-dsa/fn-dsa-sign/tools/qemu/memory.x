@@ -32,7 +32,7 @@ SECTIONS {
     *(.bss .bss.* COMMON)
     . = ALIGN(8);
     workspace = .;
-    . += (baseline ? 48 : (compact ? 10 : 12)) * degree;
+    . += (baseline ? 48 : (compact ? 8 : 12)) * degree;
     signature = .;
     . += compact ? 8 * degree : sig_size;
     . = ALIGN(4);
@@ -46,6 +46,6 @@ SECTIONS {
     stack_floor = .;
   } > RAM
   static_size = stack_floor - ORIGIN(RAM);
-  ASSERT(stack_floor + (compact ? 1344 : 4096) <= top, "insufficient reserved stack")
+  ASSERT(stack_floor + (compact ? 3072 : 4096) <= top, "insufficient reserved stack")
   /DISCARD/ : { *(.comment) }
 }

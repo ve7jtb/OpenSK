@@ -4,9 +4,10 @@
 use super::*;
 use fxp::FXR;
 
+/// Aligned u64 words for scratch and both encoded keys.
 pub fn words(logn: u32) -> usize {
     assert!(matches!(logn, 9 | 10));
-    (18 << logn) / 8
+    (16 << logn) / 8
 }
 
 // All views are of initialized integer storage with no invalid bit patterns.
@@ -40,26 +41,34 @@ pub fn generate<'a, T: CryptoRng + RngCore>(
 ) -> (&'a [u8], &'a [u8]) {
     assert_eq!(arena.len(), words(logn));
     let n = 1usize << logn;
-    let (fg, work) = arena.split_at_mut(n / 4);
-    let (f, g) = signed(fg).split_at_mut(n);
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     rng.fill_bytes(&mut *seed);
     let mut prng = <shake::SHAKE256_PRNG32 as PRNG>::new(&*seed);
     loop {
         fn_dsa_comm::progress();
-        gauss::sample_f(logn, &mut prng, f);
-        if !mq::mqpoly_small_is_invertible(logn, f, &mut short(limbs(work))[..n]) {
+        if !screen(logn, &mut prng, arena) {
             continue;
         }
-        gauss::sample_f(logn, &mut prng, g);
-        let norm: i32 = f.iter().chain(g.iter()).map(|&x| i32::from(x).pow(2)).sum();
-        if norm < 16823
-            && ortho(logn, f, g, fixed(limbs(work)))
-            && ntru::solve_compact(logn, f, g, limbs(work))
-        {
+        let (work, fg) = arena.split_at_mut(7 * n / 4);
+        let (f, g) = signed(fg).split_at_mut(n);
+        // The norm transform used the whole arena. Regenerate f and g
+        // from the same stream position, including parity retries.
+        replay(logn, &prng, f, g);
+        let lifted = ntru::lift_compact(logn, f, g, limbs(work));
+        if lifted {
+            ntru::quotient(logn, limbs(arena));
+        }
+        // Advance exactly once even if lifting failed. The quotient
+        // overwrites both samples when it uses the full arena.
+        let (work, fg) = arena.split_at_mut(7 * n / 4);
+        let (f, g) = signed(fg).split_at_mut(n);
+        draw(logn, &mut prng, f, g);
+        if lifted && ntru::recover(logn, f, g, limbs(work)) {
             break;
         }
     }
+    let (work, fg) = arena.split_at_mut(7 * n / 4);
+    let (f, g) = signed(fg).split_at_mut(n);
     // Keep F while h and its temporary use the next n words.
     let (tmp, output) = work.split_at_mut(n);
     let (large, rest) = limbs(tmp).split_at_mut(n);
@@ -85,13 +94,50 @@ pub fn generate<'a, T: CryptoRng + RngCore>(
     (sk, pk)
 }
 
+fn draw(logn: u32, rng: &mut shake::SHAKE256_PRNG32, f: &mut [i8], g: &mut [i8]) {
+    gauss::sample_f(logn, rng, f);
+    gauss::sample_f(logn, rng, g);
+}
+
+#[inline(never)]
+fn replay(logn: u32, rng: &shake::SHAKE256_PRNG32, f: &mut [i8], g: &mut [i8]) {
+    draw(logn, &mut rng.clone(), f, g);
+}
+
+// Commit rejected draws immediately. For a survivor keep the original
+// cursor until the full-width transforms have finished.
+#[inline(never)]
+fn screen(logn: u32, rng: &mut shake::SHAKE256_PRNG32, arena: &mut [u64]) -> bool {
+    let n = 1usize << logn;
+    let (work, fg) = arena.split_at_mut(7 * n / 4);
+    let (f, g) = signed(fg).split_at_mut(n);
+    let mut trial = rng.clone();
+    gauss::sample_f(logn, &mut trial, f);
+    if mq::mqpoly_small_is_invertible(logn, f, &mut short(limbs(work))[..n]) {
+        gauss::sample_f(logn, &mut trial, g);
+        let norm: i32 = f.iter().chain(g.iter()).map(|&x| i32::from(x).pow(2)).sum();
+        if norm < 16823 && ortho(logn, arena) {
+            return true;
+        }
+    }
+    *rng = trial;
+    false
+}
+
 // Apply each reciprocal immediately instead of storing n/2 reciprocals.
-fn ortho(logn: u32, f: &[i8], g: &[i8], buf: &mut [FXR]) -> bool {
+fn ortho(logn: u32, arena: &mut [u64]) -> bool {
     use vect::*;
-    let n = f.len();
-    let (a, b) = buf.split_at_mut(n);
-    vect_to_fxr(logn, a, f);
-    vect_to_fxr(logn, b, g);
+    let n = 1usize << logn;
+    let (lo, hi) = arena.split_at_mut(n);
+    let a = fixed(limbs(lo));
+    vect_to_fxr(logn, a, &signed(hi)[6 * n..7 * n]);
+    // Expand g forward. At index i, the store ends at 8(i+1),
+    // at or before the next unread source byte at 7n+i+1.
+    for i in 0..n {
+        let x = signed(hi)[7 * n + i];
+        fixed(limbs(hi))[i] = FXR::from_i32(i32::from(x));
+    }
+    let b = fixed(limbs(hi));
     vect_FFT(logn, a);
     vect_FFT(logn, b);
     let q = FXR::from_i32(12289);
@@ -144,15 +190,15 @@ mod tests {
             let mut sk = alloc::vec![0; sign_key_size(logn)];
             let mut pk = alloc::vec![0; vrfy_key_size(logn)];
             let mut work = alloc::vec![u64::MAX; words(logn)];
-            assert_eq!(work.len() * 8, 18 * n);
-            for i in 0..64 {
+            assert_eq!(work.len() * 8, 16 * n);
+            for i in 0..=u8::MAX {
                 keygen_with_alloc(logn, &mut Fixture(i), &mut sk, &mut pk);
                 let (a, b) = generate(logn, &mut Fixture(i), &mut work);
                 assert_eq!(a, sk);
                 assert_eq!(b, pk);
                 let buf = bytes(&mut work);
-                assert!(buf[..10 * n].iter().all(|&x| x == 0));
-                assert!(buf[10 * n + sk.len() + pk.len()..].iter().all(|&x| x == 0));
+                assert!(buf[..8 * n].iter().all(|&x| x == 0));
+                assert!(buf[8 * n + sk.len() + pk.len()..].iter().all(|&x| x == 0));
             }
             work.zeroize();
         }

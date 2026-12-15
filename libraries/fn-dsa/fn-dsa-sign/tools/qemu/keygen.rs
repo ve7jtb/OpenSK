@@ -50,7 +50,7 @@ pub unsafe extern "C" fn bench(n: usize, _: *const u8, ram: *mut u8, inputs: *co
     {
         let arena = slice::from_raw_parts_mut(ram.cast::<u64>(), fn_dsa_kgen::compact::words(logn));
         let (sk, pk) = fn_dsa_kgen::compact::generate(logn, &mut rng, arena);
-        assert_eq!(sk.as_ptr(), ram.add(10 * n));
+        assert_eq!(sk.as_ptr(), ram.add(8 * n));
         assert_eq!(pk.as_ptr(), sk.as_ptr().add(sk.len()));
     }
     #[cfg(not(feature = "compact_bench"))]
