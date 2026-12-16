@@ -70,7 +70,7 @@ test = false
     return crate
 
 
-def build(work, out, keys=None):
+def build(work, out, keys=None, *, timing=False):
     crate = prepare(work)
     flags = ["--release", "--locked", "--offline"]
     env = dict(
@@ -108,7 +108,7 @@ def build(work, out, keys=None):
                 "--target",
                 TARGET,
                 "--features",
-                "experimental_fixed,div_emu,sqrt_emu",
+                "experimental_fixed,div_emu,sqrt_emu" + (",experimental_timing" if timing else ""),
                 "--",
                 "-C",
                 f"link-arg=--defsym=degree={n}",
@@ -263,6 +263,8 @@ def main():
     parser.add_argument(
         "--output", type=Path, help="new directory for firmware, profiles and vectors"
     )
+    parser.add_argument("--timing", action="store_true",
+                        help="use experimental short products in the guest only")
     args = parser.parse_args()
     version = subprocess.check_output([QEMU[0], "--version"], text=True).splitlines()[0]
     if args.output:
@@ -275,7 +277,8 @@ def main():
     print(f"{version}\nOutput in {out}", flush=True)
     (out / "qemu-version.txt").write_text(version + "\n")
     with tempfile.TemporaryDirectory(prefix="opensk-m3-") as work:
-        build(Path(work), out)
+        build(Path(work), out, timing=args.timing)
+    (out / "profile.txt").write_text("experimental_timing\n" if args.timing else "experimental_fixed\n")
     references = set(
         map(bytes.fromhex, (out / "host.vectors").read_text().splitlines())
     )

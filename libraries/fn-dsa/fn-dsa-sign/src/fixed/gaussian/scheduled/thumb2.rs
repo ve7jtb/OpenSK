@@ -168,6 +168,7 @@ unsafe extern "C" fn horner(
     )
 }
 
+#[cfg(not(feature = "experimental_timing"))]
 pub(super) fn product(a: u128, b: u64) -> u128 {
     debug_assert!(a >> 96 == 0);
     let mut dst = [0u32; 3];
@@ -176,6 +177,7 @@ pub(super) fn product(a: u128, b: u64) -> u128 {
     u128::from(dst[0]) | (u128::from(dst[1]) << 32) | (u128::from(dst[2]) << 64)
 }
 
+#[cfg(not(feature = "experimental_timing"))]
 #[unsafe(naked)]
 unsafe extern "C" fn rounded(out: *mut [u32; 3], a: u32, b: u32, c: u32, factor: u64) {
     core::arch::naked_asm!(

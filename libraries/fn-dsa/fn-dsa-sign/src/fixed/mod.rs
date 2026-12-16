@@ -15,6 +15,8 @@ mod roots;
 mod signing;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "experimental_timing")]
+mod timing;
 mod tree;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,7 +145,16 @@ polynomial!(Q32);
 
 // Round unsigned magnitudes to nearest, resolving ties toward an even low bit.
 fn increment(q: u128, rem: u64, half: u64) -> u128 {
-    u128::from(rem > half || (rem == half && q & 1 != 0))
+    #[cfg(feature = "experimental_timing")]
+    {
+        // half is a positive power of two. Lowering the threshold by
+        // one for odd floors folds ties-to-even into a single comparison.
+        u128::from(rem > half - (q as u64 & 1))
+    }
+    #[cfg(not(feature = "experimental_timing"))]
+    {
+        u128::from(rem > half || (rem == half && q & 1 != 0))
+    }
 }
 
 fn signed(mag: u128, neg: bool) -> Result<i128, Error> {
@@ -157,6 +168,18 @@ fn signed(mag: u128, neg: bool) -> Result<i128, Error> {
     })
 }
 
+#[cfg(feature = "experimental_timing")]
+fn scale_down(x: i128, shift: u32) -> Result<i128, Error> {
+    // Arithmetic shift gives the floor for either sign. The low bits
+    // give the nonnegative remainder. Avoid branching on x to form
+    // its magnitude or to restore the sign of the rounded result.
+    debug_assert!((1..=64).contains(&shift));
+    let q = x >> shift;
+    let rem = x as u64 & (u64::MAX >> (64 - shift));
+    Ok(q + increment(q as u128, rem, 1 << (shift - 1)) as i128)
+}
+
+#[cfg(not(feature = "experimental_timing"))]
 fn scale_down(x: i128, shift: u32) -> Result<i128, Error> {
     let mag = x.unsigned_abs();
     let q = mag >> shift;

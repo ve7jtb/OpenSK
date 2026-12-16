@@ -38,6 +38,16 @@ pub(super) fn sqrt(x: i128) -> Result<i128, Error> {
         digits <<= 2;
         let trial = (q << 2) | 1;
         q <<= 1;
+        #[cfg(feature = "experimental_timing")]
+        {
+            // Both operands are below 2^99 throughout the 96 steps.
+            // Underflow therefore sets bit 127 exactly on rejection.
+            let diff = r.wrapping_sub(trial);
+            let keep = core::hint::black_box(0u128.wrapping_sub(diff >> 127));
+            r = (r & keep) | (diff & !keep);
+            q |= !keep & 1;
+        }
+        #[cfg(not(feature = "experimental_timing"))]
         if r >= trial {
             r -= trial;
             q |= 1;

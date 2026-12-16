@@ -1,6 +1,13 @@
 //! Fixed-work proposal selection for public fixtures. A different byte
 //! schedule requires its own domain. Never reuse the legacy nonce stream.
 use super::*;
+#[cfg(feature = "experimental_timing")]
+use crate::fixed::timing::wide;
+#[cfg(not(feature = "experimental_timing"))]
+#[inline(always)]
+fn wide(a: u64, b: u64) -> u128 {
+    u128::from(a) * u128::from(b)
+}
 #[cfg(all(
     target_arch = "arm",
     target_os = "none",
@@ -22,6 +29,7 @@ const BATCH: usize = if WIDE {
 };
 
 #[cfg(all(
+    not(feature = "experimental_timing"),
     target_arch = "arm",
     target_os = "none",
     target_endian = "little",
@@ -34,6 +42,7 @@ use thumb2::product;
 // operand is a squared distance of at most 19^2 in Q64, so a single
 // u32 holds its integer part. Include it before testing parity.
 #[cfg(not(all(
+    not(feature = "experimental_timing"),
     target_arch = "arm",
     target_os = "none",
     target_endian = "little",
@@ -42,8 +51,8 @@ use thumb2::product;
 )))]
 fn product(a: u128, b: u64) -> u128 {
     debug_assert!(a >> 96 == 0);
-    let p = u128::from(a as u64) * u128::from(b);
-    let q = u128::from((a >> 64) as u32) * u128::from(b) + (p >> 64);
+    let p = wide(a as u64, b);
+    let q = wide((a >> 64) as u64, b) + (p >> 64);
     let r = p as u64;
     // Setting the bottom bit can only change the comparison at a tie.
     q + u128::from((r | (q as u64 & 1)) > (1 << 63))
@@ -53,7 +62,16 @@ fn product(a: u128, b: u64) -> u128 {
 // an even integer in these units, preserving ties-to-even rounding.
 // For -18 <= z <= 19 the full result fits in 73 bits.
 fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
-    ((i128::from(z * z) << 64) - i128::from(2 * z) * frac + frac_sq) as u128
+    #[cfg(not(feature = "experimental_timing"))]
+    let cross = i128::from(2 * z) * frac;
+    #[cfg(feature = "experimental_timing")]
+    let cross = {
+        // |2z| <= 38 and frac is an unsigned Q64 fraction.
+        let mask = i128::from(z >> 31);
+        let v = wide(u64::from((2 * z).unsigned_abs()), frac as u64) as i128;
+        (v ^ mask) - mask
+    };
+    ((i128::from(z * z) << 64) - cross + frac_sq) as u128
 }
 
 // x < 2^72 in Q64, so its top 24 bits and this 25-bit reciprocal
@@ -63,12 +81,19 @@ fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
 fn reduce(x: i128) -> (u32, u64) {
     const RECIP: u64 = ((1i128 << 88) / LN2) as u64;
     debug_assert!((0..1i128 << 72).contains(&x));
+    #[cfg(not(feature = "experimental_timing"))]
     let q = (u64::from((x >> 48) as u32) * RECIP) >> 40;
+    #[cfg(feature = "experimental_timing")]
+    let q = (wide((x >> 48) as u64, RECIP) as u64) >> 40;
     // The two errors above sum to less than 2^-14 before flooring.
     // Thus 0 <= x - q*LN2 < (1 + 2^-14)*LN2 < 2^64. Computing
     // modulo 2^64 recovers the entire remainder even when q is low.
     const { assert!(LN2 * ((1 << 14) + 1) < (1i128 << 78)) };
-    let r = (x as u64).wrapping_sub(q.wrapping_mul(LN2 as u64));
+    #[cfg(not(feature = "experimental_timing"))]
+    let multiple = q.wrapping_mul(LN2 as u64);
+    #[cfg(feature = "experimental_timing")]
+    let multiple = wide(q, LN2 as u64) as u64;
+    let r = (x as u64).wrapping_sub(multiple);
     let carry = u64::from(r >= LN2 as u64);
     (
         (q + carry) as u32,
@@ -114,20 +139,25 @@ fn evaluate<const N: usize, const NATIVE: bool>(r: &mut [u64; N], shifts: &[u8; 
         target_feature = "thumb2",
         target_feature = "mclass"
     ))]
-    if !NATIVE && N == 1 {
+    if !cfg!(feature = "experimental_timing") && !NATIVE && N == 1 {
         r[0] = thumb2::cutoff(r[0], scale, shifts[0]);
         return;
     }
     let mut y = [EXP[0]; N];
     for &c in &table::<NATIVE, _>(&EXP)[1..] {
         for j in 0..N {
-            y[j] = c - ((u128::from(y[j]) * u128::from(r[j])) >> 64) as u64;
+            y[j] = c - (wide(y[j], r[j]) >> 64) as u64;
         }
     }
     for j in 0..N {
         // y <= 2^63 and scale <= 2^64. This computes max(2p - 1, 0)
         // in a single limb, including both p == 0 and p == 2^63.
+        #[cfg(not(feature = "experimental_timing"))]
         let p = ((u128::from(y[j]) * scale as u128) >> 64) as u64;
+        #[cfg(feature = "experimental_timing")]
+        // The scale may equal exactly 2^64. Include its extra bit.
+        let p = (wide(y[j], scale as u64) >> 64) as u64
+            + (y[j] & 0u64.wrapping_sub((scale >> 64) as u64));
         let mut value = p + p.saturating_sub(1);
         let shift = u32::from(shifts[j]);
         if NATIVE {
@@ -204,6 +234,41 @@ fn proposal<const NATIVE: bool>(bytes: &[u8; 18], cuts: &[u128; 18]) -> (i32, i3
     (base, (lo & 1) as i32)
 }
 
+// On Thumb-2 propagate the unsigned borrow directly into a mask.
+// No conditional moves or candidate-dependent memory addresses.
+#[inline(always)]
+fn acceptance_mask(draw: u64, limit: u64) -> i32 {
+    #[cfg(all(
+        feature = "experimental_timing",
+        target_arch = "arm",
+        target_feature = "thumb2"
+    ))]
+    {
+        let mask: i32;
+        // SAFETY: register-only subtraction, clobbering flags and one scratch.
+        unsafe {
+            core::arch::asm!(
+                "cmp {dl}, {ll}",
+                "sbcs {m}, {dh}, {lh}",
+                "sbc {m}, {m}, {m}",
+                dl=in(reg) draw as u32, dh=in(reg) (draw>>32) as u32,
+                ll=in(reg) limit as u32, lh=in(reg) (limit>>32) as u32,
+                m=lateout(reg) mask,
+                options(nomem, nostack, pure)
+            );
+        }
+        mask
+    }
+    #[cfg(not(all(
+        feature = "experimental_timing",
+        target_arch = "arm",
+        target_feature = "thumb2"
+    )))]
+    {
+        -i32::from(draw < limit)
+    }
+}
+
 impl Sampler {
     #[inline(never)]
     pub(in crate::fixed) fn scheduled(
@@ -265,7 +330,7 @@ impl Sampler {
                 // base counts 18 comparisons. Its square is nonnegative
                 // and at most 324, so the correction is a 32x64 product.
                 let base_sq = (base * base) as u32;
-                let correction = u128::from(base_sq) * INV_TWO_SIGMA0_SQ as u128;
+                let correction = wide(u64::from(base_sq), INV_TWO_SIGMA0_SQ as u64);
                 let x = product(square(z, frac, frac_sq), dss) as i128 - correction as i128;
                 // Reject the whole candidate on any invalid exponent. Continue
                 // drawing to preserve the schedule even after the first success.
@@ -282,7 +347,7 @@ impl Sampler {
                     let mut limit = [r];
                     evaluate::<1, false>(&mut limit, &[shift], scale);
                     let draw = u64::from_be_bytes(bytes[10..].try_into().unwrap());
-                    let accept = -i32::from(draw < limit[0]);
+                    let accept = acceptance_mask(draw, limit[0]);
                     chosen |= z & accept & !found;
                     found |= accept;
                 }

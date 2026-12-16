@@ -345,14 +345,21 @@ fn fixed_quotient(num: u128, den: u64) -> Result<u64, Error> {
     // just below 3/2 - D. Rounding D*X up and the result down makes
     // every Newton iterate after the seed a strict underestimate.
     let h = (d >> 32) as u32;
+    #[cfg(feature = "experimental_timing")]
+    let step = |a: u32, b: u32| wide(u64::from(a), u64::from(b)) as u64;
+    #[cfg(not(feature = "experimental_timing"))]
+    let step = |a: u32, b: u32| u64::from(a) * u64::from(b);
     let mut x = 0x7fff_ffffu32.wrapping_sub(h);
     for _ in 0..3 {
         // h omits the low half of d. Two ulps cover this and truncation.
-        let t = ((u64::from(h) * u64::from(x)) >> 32) as u32 + 2;
-        x = ((u64::from(x) * u64::from(t.wrapping_neg())) >> 31) as u32;
+        let t = ((step(h, x)) >> 32) as u32 + 2;
+        x = ((step(x, t.wrapping_neg())) >> 31) as u32;
     }
     // One Q0.64 step, then retain 32 extra fractional bits of the
     // residual for the last correction. See FIXED_POINT.md for bounds.
+    #[cfg(feature = "experimental_timing")]
+    use crate::fixed::timing::wide;
+    #[cfg(not(feature = "experimental_timing"))]
     let wide = |a: u64, b: u64| u128::from(a) * u128::from(b);
     let x = u64::from(x) << 32;
     let t = (wide(d, x) >> 64) as u64 + 1;

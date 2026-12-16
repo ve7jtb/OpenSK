@@ -6,6 +6,87 @@ binary64 signer. It does not change signing, key acceptance, credential
 decoding, algorithm identifiers or build identity. Neither type is ready for
 secret material. Overflow checks and rounding use data-dependent control flow.
 
+## Experimental timing profile
+
+Use `experimental_timing` for public fixtures only. It implies
+`experimental_fixed`. The default signer, authenticator dispatch,
+transport callbacks and binary64 implementation are unchanged.
+Keep using the original fixed profile for the speed reference.
+
+The profile uses 16-bit partial products for the Gaussian threshold,
+distance, correction, reduction and fixed reciprocal quotient. Thumb-2
+propagates the acceptance comparison borrow to a full mask. Signed
+scaling rounds the arithmetic floor using the nonnegative remainder,
+including for negative inputs. The restoring square root masks each
+of 96 trial subtractions. The hash-to-point scan hides the take mask
+from specialization. The compiler previously skipped the whole window
+on rejected words. Code generation barriers alone offer no guarantee.
+
+### Reproducing the timing checks
+
+Run from `libraries/fn-dsa/fn-dsa-sign`. The two runners write to
+different output directories. Supply each printed path to the checker.
+Use the llvm-objdump installed with the cross toolchain if needed.
+
+```sh
+python3 tools/qemu/pipeline.py --timing
+python3 tools/qemu/bench.py --timing
+python3 tools/qemu/check_timing.py "$PIPELINE_DIR" --objdump "$LLVM_OBJDUMP"
+python3 tools/qemu/check_timing.py "$SIGN_DIR" --objdump "$LLVM_OBJDUMP"
+```
+
+Both runners use the original fixed-point host oracle and independently
+verify guest signatures with wrong-message controls. The checker requires
+equal SysTick-off counts across eight integrated seeds per degree. The
+standalone check holds the key and message fixed and uses two signing
+seeds that select the first and second attempts. It requires equal
+counts across attempts and fill patterns. It also checks the linked
+short product, Gaussian draw and fixed quotient for long multiplication
+and division instructions. It lists residual sites outside these routines.
+These local checks do not cover the complete call graph.
+
+### Scope of the measurements
+
+QEMU counts guest instructions at 8 virtual ns each. One reported timer
+tick covers five instructions. The integrated peak includes interrupts,
+static storage, the shared work area and stack. The key slot is separate.
+Each scalar still consumes 64 proposals. Signing always schedules three
+attempts for 512 and four for 1024 on the successful test paths.
+
+The reference is commit `3ce4354`. Times and ranges are virtual
+milliseconds for signing with SysTick off. RAM values are bytes.
+
+| Degree | Reference median | Timing profile median | Reference range width | Profile range width | Peak RAM | Free |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 | 2,868.77 | 5,155.81 | 0.446 | 0.000 | 10,272 | 9,728 |
+| 1024 | 8,556.12 | 15,007.77 | 1.856 | 0.000 | 18,464 | 1,536 |
+
+Peak signing stack use rose from 1,832 to 1,888 bytes. The slot
+sizes remain 8,192 and 16,384 bytes. The integrated guest uses
+189,829 bytes of code and constants. All 36 integrated payloads
+match the reference byte for byte, including the keys and signatures.
+The standalone first- and second-attempt tests produced identical
+timer counts within each degree. The two harnesses have different
+setup code, so compare counts within the same harness.
+
+Equal timer readings do not establish identical instruction traces,
+memory accesses or physical cycles. On the tested public inputs, a
+separate comparison of QEMU translation-block visit counts found no
+differences between the two acceptance cases or between integrated
+seed selectors 1 and 2 within each degree during signing. Those counts
+do not establish the order of visits or the values at memory addresses.
+
+Long multiplies remain in streamed polynomial updates, reconstruction,
+butterflies and other arithmetic. Invalid arithmetic and input errors
+can return early. Key generation is variable-work. No physical SLC38
+measurement or remote leakage test has been performed. The production
+HID path polls at progress checkpoints, and a host may observe both
+keepalive spacing and completion time. Before deployment, evaluate
+device cycles and transport timing separately, including CCID time
+extensions, errors and secure-channel wrapping. Compare interleaved
+fixed and variable public fixtures with the same user-presence policy.
+Keep this profile isolated from credentials until those risks are addressed.
+
 ## Arithmetic contract
 
 Both formats have 64 fractional bits. Q64 stores a signed 128-bit integer.

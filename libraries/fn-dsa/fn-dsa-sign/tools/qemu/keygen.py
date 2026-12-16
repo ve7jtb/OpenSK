@@ -12,7 +12,7 @@ from pathlib import Path
 import bench as b
 
 
-def compile_generators(work, out, pipeline=False):
+def compile_generators(work, out, pipeline=False, timing=False):
     crate = b.prepare(work)
     shutil.copy(b.SIGN / "tools/qemu/keygen.rs", crate / "tools/qemu")
     with (crate / "Cargo.toml").open("a") as manifest:
@@ -31,6 +31,8 @@ test = false
     ))
     for name in (("pipeline",) if pipeline else ("reference", "compact")):
         features = "experimental_fixed,div_emu,sqrt_emu"
+        if timing:
+            features += ",experimental_timing"
         if name == "compact":
             features += ",compact_bench"
         if pipeline:

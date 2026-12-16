@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Public fixtures only. Generate, expand, lock the key slot and sign in one boot."""
+import argparse
 import concurrent.futures
 import csv
 import struct
@@ -61,13 +62,18 @@ def run(out, n, seed, mode):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--timing", action="store_true",
+                        help="use experimental short products in the guest only")
+    args = parser.parse_args()
     base = Path.home() / ".local/share/opensk/qemu-slc38ima800a8"
     base.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="pipeline-", dir=base))
     print("Output in", out, flush=True)
+    (out / "profile.txt").write_text("experimental_timing\n" if args.timing else "experimental_fixed\n")
     (out / "version.txt").write_bytes(subprocess.check_output([b.QEMU[0], "--version"]))
     with tempfile.TemporaryDirectory() as work:
-        compile_generators(Path(work), out, pipeline=True)
+        compile_generators(Path(work), out, pipeline=True, timing=args.timing)
     for n in (1024, 512):
         for mode in (4, 5, 6, 7):
             run(out, n, 1, mode)

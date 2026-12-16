@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Check selected linked kernels and summarize public QEMU timing fixtures.
+
+This is an instruction regression check, not a constant-time certification.
+"""
+import argparse
+import csv
+import re
+import statistics
+import subprocess
+from pathlib import Path
+
+KERNELS = {
+    "short product": "::fixed::timing::wide",
+    "Gaussian draw": "::fixed::gaussian::Sampler>::draw::<16, false>",
+    "quotient": "::regenerate::fixed_quotient",
+}
+LONG = {"umull", "smull", "umlal", "smlal", "umaal", "udiv", "sdiv"}
+
+
+def inspect(image, objdump):
+    asm = subprocess.check_output(
+        [objdump, "-d", "--demangle", "--no-show-raw-insn", image], text=True
+    )
+    funcs = {}
+    ops = []
+    for line in asm.splitlines():
+        if label := re.fullmatch(r"[0-9a-f]+ <(.+)>:", line):
+            ops = funcs.setdefault(label[1], [])
+        elif op := re.match(r"\s*[0-9a-f]+:\s+([a-z0-9]+)", line):
+            ops.append(op[1])
+    for kernel, pattern in KERNELS.items():
+        matches = [code for name, code in funcs.items() if pattern in name]
+        if len(matches) != 1 or not matches[0]:
+            raise ValueError(f"{image}: cannot identify {kernel}")
+        code = matches[0]
+        bad = {op for op in code if any(op.startswith(x) for x in LONG)}
+        if kernel == "short product":
+            bad.update(op for op in code if op.startswith(("it", "cb", "b"))
+                       and op not in {"bic", "bfi", "bfc", "bx"})
+            if not any(op in ("mul", "muls", "mla") for op in code):
+                raise ValueError("short product missing")
+        if bad:
+            raise ValueError(f"{image} {kernel}: {sorted(bad)}")
+        print(image.name, kernel, len(code), "static instructions, check passed")
+    # Include residual sites even if this fixture never executes them.
+    for name, code in funcs.items():
+        if "fn_dsa_sign::fixed::" in name and any(op in LONG for op in code):
+            print("  remaining long multiply or divide:", name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, help="completed --timing run")
+    parser.add_argument("--objdump", default="llvm-objdump")
+    args = parser.parse_args()
+    root = args.output
+    if (root / "profile.txt").read_text().strip() != "experimental_timing":
+        raise ValueError("expected the experimental timing profile")
+    with (root / "runs.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    integrated = (root / "pipeline-1024.elf").exists()
+    if len(rows) != (108 if integrated else 16):
+        raise ValueError("incomplete run")
+    for n in [1024, 512]:
+        group = [r for r in rows if r["degree"] == str(n)]
+        if integrated:
+            image = root / f"pipeline-{n}.elf"
+            samples = [r for r in group if r["phase"] == "SIGN" and r["mode"] == "0"]
+            if len(samples) != 8 or {int(r["seed"]) for r in samples} != set(range(1, 9)):
+                raise ValueError("expected eight distinct primary seeds")
+            if len({r["ticks"] for r in samples}) != 1:
+                raise ValueError(f"cross-seed timing regression for {n}")
+            values = [float(r["virtual_ms"]) for r in samples]
+            print(n, "median virtual ms", statistics.median(values),
+                  "range width", max(values) - min(values))
+        else:
+            image = root / f"sign-{n}.elf"
+            by_attempt = []
+            for attempt in ["1", "2"]:
+                ticks = [int(r["timer_ticks"]) for r in group
+                         if r["systick"] == "0" and r["accepted_attempt"] == attempt]
+                if len(ticks) != 2 or ticks[0] != ticks[1]:
+                    raise ValueError(f"missing or inconsistent fill runs: {ticks}")
+                by_attempt.append(ticks[0])
+                print(n, "accepted attempt", attempt, "virtual ms", ticks[0] / 25000)
+            if by_attempt[0] != by_attempt[1]:
+                raise ValueError(f"fixed-key timing regression for {n}: {by_attempt}")
+        inspect(image, args.objdump)
+
+
+if __name__ == "__main__":
+    main()

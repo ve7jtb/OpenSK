@@ -30,7 +30,12 @@ fn point(nonce: &[u8; 40], mu: &[u8; 64], hm: &mut [u16]) -> bool {
         sh.extract(&mut b);
         let v = u16::from_le_bytes(b);
         let take = v < 61445;
-        let x = (v % 12289) & 0u16.wrapping_sub(u16::from(take));
+        let mask = 0u16.wrapping_sub(u16::from(take));
+        // LLVM can otherwise skip the entire window on rejection.
+        // This barrier is a codegen hint. Check the linked guest too.
+        #[cfg(feature = "experimental_timing")]
+        let mask = core::hint::black_box(mask);
+        let x = (v % 12289) & mask;
         // After j words at most j slots can be occupied. At most n/2
         // discards are possible in any successful 3n/2-word transcript.
         // Keep scanning even after underfill becomes inevitable.
