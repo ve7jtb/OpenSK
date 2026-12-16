@@ -1269,6 +1269,16 @@ impl<E: Env> CtapState<E> {
 
         use preview_sign::SelectedAttestationFormat;
 
+        let configured = if (ep_att || algorithm.is_mldsa())
+            && attestation_formats_preference.as_deref().is_none_or(|p| p.is_empty())
+        {
+            env.attestation_default(ep_att).map(|format| match format {
+                SelectedAttestationFormat::Mtc if mtc_att.is_none() => SelectedAttestationFormat::Packed,
+                other => other,
+            })
+        } else {
+            None
+        };
         let explicit_mtc_pref = attestation_formats_preference
             .as_deref()
             .is_some_and(|prefs| {
@@ -1286,6 +1296,7 @@ impl<E: Env> CtapState<E> {
             Some(_) => SelectedAttestationFormat::Mtc,
             None => SelectedAttestationFormat::Packed,
         };
+        let default_format = configured.unwrap_or(default_format);
         let mut selected_format = match attestation_formats_preference.as_deref() {
             Some(prefs) => prefs
                 .iter()
@@ -1310,6 +1321,7 @@ impl<E: Env> CtapState<E> {
         // Resolve any automatic cascade from Mtc -> Packed before building extensions so that
         // `mtc-debug` is strictly gated on the final attestation statement format being `"mtc"`.
         if selected_format == SelectedAttestationFormat::Mtc
+            && configured.is_none()
             && let Some(ref active_mtc) = mtc_att
         {
             let use_classical_packed = !ep_att
@@ -1614,7 +1626,8 @@ impl<E: Env> CtapState<E> {
             pub_key,
             mtc_cert,
         };
-        let ep_att = if ep_att { Some(true) } else { None };
+        let ep_att = (ep_att && selected_format != SelectedAttestationFormat::NoneFormat)
+            .then_some(true);
         Ok(ResponseData::AuthenticatorMakeCredential(
             AuthenticatorMakeCredentialResponse {
                 fmt,
@@ -5824,6 +5837,31 @@ mod test {
                     .process_make_credential(&mut env, make_params.clone(), DUMMY_CHANNEL)
                     .unwrap();
 
+                // Exercise the host policy with a genuine provisioned MTC bundle.
+                use preview_sign::SelectedAttestationFormat::{Mtc, NoneFormat, Packed};
+                for (policy, preference, expected) in [
+                    (Packed, None, "packed"),
+                    (NoneFormat, None, "none"),
+                    (Mtc, None, "mtc"),
+                    (NoneFormat, Some(vec![]), "none"),
+                    (NoneFormat, Some(vec![String::from("mtc")]), "mtc"),
+                    (Mtc, Some(vec![String::from("packed")]), "packed"),
+                    (Packed, Some(vec![String::from("none")]), "none"),
+                ] {
+                    env.pq_default = Some(policy);
+                    let mut request = make_params.clone();
+                    request.options.rk = false;
+                    request.attestation_formats_preference = preference;
+                    let ResponseData::AuthenticatorMakeCredential(response) = ctap_state
+                        .process_make_credential(&mut env, request, DUMMY_CHANNEL)
+                        .unwrap()
+                    else {
+                        panic!("expected MakeCredential");
+                    };
+                    assert_eq!(response.fmt, expected);
+                }
+                env.pq_default = None;
+
                 // Verify un-hinted cascade (attestation_formats_preference: None):
                 // Tier 1 ("packed" with batch x5c when <= 7,550 B) -> Tier 2 ("mtc" omitting pubKey on wire).
                 // - When cred alg == batch alg: MlDsa44 (-48), MlDsa65 (-49), and MlDsa87 (-50) all exceed
@@ -6447,6 +6485,29 @@ mod test {
             }
             _ => panic!("Expected AuthenticatorMakeCredential"),
         }
+
+        use preview_sign::SelectedAttestationFormat::{Mtc, NoneFormat, Packed};
+        for (policy, preference, expected) in [
+            (Packed, None, "packed"),
+            (Mtc, None, "mtc"),
+            (NoneFormat, None, "none"),
+            (NoneFormat, Some(vec![String::from("packed")]), "packed"),
+            (Packed, Some(vec![String::from("mtc")]), "mtc"),
+        ] {
+            env.enterprise_default = Some(policy);
+            let mut req = create_minimal_make_credential_parameters();
+            req.enterprise_attestation = Some(1);
+            req.attestation_formats_preference = preference;
+            let ResponseData::AuthenticatorMakeCredential(response) = ctap_state
+                .process_make_credential(&mut env, req, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("expected MakeCredential");
+            };
+            assert_eq!(response.fmt, expected);
+            assert_eq!(response.ep_att, (expected != "none").then_some(true));
+        }
+        env.enterprise_default = None;
 
         // Case B: Enterprise MakeCredential (0x0A = 1) with 0x0B omitted (None) or empty (Some(vec![]))
         //         when certificate fits in 7,609 B -> uses Tier 1 logic to return fmt="packed" with x5c!

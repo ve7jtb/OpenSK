@@ -37,6 +37,8 @@ use wasefire_store::{BufferOptions, BufferStorage, Store};
 pub mod customization;
 
 pub struct TestEnv {
+    pub enterprise_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
+    pub pq_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
     rng: TestRng,
     user_presence: TestUserPresence,
     store: Store<BufferStorage>,
@@ -175,6 +177,8 @@ impl Default for TestEnv {
         #[cfg(feature = "fingerprint")]
         let fingerprint = TestFingerprint::default();
         TestEnv {
+            enterprise_default: None,
+            pq_default: None,
             rng,
             user_presence,
             store,
@@ -302,6 +306,13 @@ impl Fingerprint for TestFingerprint {
 impl key_store::Helper for TestEnv {}
 
 impl Env for TestEnv {
+    fn attestation_default(
+        &self,
+        enterprise: bool,
+    ) -> Option<crate::ctap::preview_sign::SelectedAttestationFormat> {
+        if enterprise { self.enterprise_default } else { self.pq_default }
+    }
+
     type Rng = TestRng;
     type UserPresence = TestUserPresence;
     type Persist = Self;

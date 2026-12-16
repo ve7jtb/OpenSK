@@ -50,6 +50,15 @@ pub type Hkdf<E> = <<E as Env>::Crypto as Crypto>::Hkdf256;
 
 /// Describes what CTAP needs to function.
 pub trait Env {
+    /// Policy for an enterprise or ordinary PQ credential without client preferences.
+    /// Returning None retains automatic format selection.
+    fn attestation_default(
+        &self,
+        _enterprise: bool,
+    ) -> Option<crate::ctap::preview_sign::SelectedAttestationFormat> {
+        None
+    }
+
     type Rng: Rng;
     type UserPresence: UserPresence;
     type Persist: Persist;
