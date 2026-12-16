@@ -24,7 +24,7 @@ const fn roots<const N: usize>(prime: usize, inverse: bool) -> [u32; N] {
         if index < N {
             table[index] = x;
         }
-        x = mp_mmul(x, g, m.p, m.p0i);
+        x = mp_mmul_const(x, g, m.p, m.p0i);
         i += 1;
     }
     table
@@ -533,14 +533,14 @@ pub(crate) fn poly_sub_kf_scaled_depth1(logn_top: u32,
         let p1 = PRIMES[1].p;
         let p1_0i = PRIMES[1].p0i;
         let s = PRIMES[1].s;
-        let pp = (p0 as u64) * (p1 as u64);
+        let pp = mul32(p0, p1);
         let hpp = pp >> 1;
         for i in 0..n {
             let x0 = F[i];
             let x1 = F[i + n];
             let x0m1 = x0.wrapping_sub(p1 & !tbmask(x0.wrapping_sub(p1)));
             let y = mp_mmul(mp_sub(x1, x0m1, p1), s, p1, p1_0i);
-            let z = (x0 as u64) + (p0 as u64) * (y as u64);
+            let z = (x0 as u64) + mul32(p0, y);
             let z = z.wrapping_sub(pp & (hpp.wrapping_sub(z) >> 63)
                 .wrapping_neg());
             F[i] = (z as u32) & 0x7FFFFFFF;

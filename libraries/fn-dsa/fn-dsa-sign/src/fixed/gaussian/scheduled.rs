@@ -2,7 +2,12 @@
 //! schedule requires its own domain. Never reuse the legacy nonce stream.
 use super::*;
 #[cfg(feature = "experimental_timing")]
-use crate::fixed::timing::wide;
+use crate::fixed::timing::{high, wide};
+#[cfg(not(feature = "experimental_timing"))]
+#[inline(always)]
+fn high(a: u64, b: u64) -> u64 {
+    (wide(a, b) >> 64) as u64
+}
 #[cfg(not(feature = "experimental_timing"))]
 #[inline(always)]
 fn wide(a: u64, b: u64) -> u128 {
@@ -50,9 +55,21 @@ use thumb2::product;
     target_feature = "mclass"
 )))]
 fn product(a: u128, b: u64) -> u128 {
+    rounded::<false>(a, b)
+}
+#[inline(always)]
+fn rounded<const SMALL: bool>(a: u128, b: u64) -> u128 {
     debug_assert!(a >> 96 == 0);
     let p = wide(a as u64, b);
+    #[cfg(not(feature = "experimental_timing"))]
     let q = wide((a >> 64) as u64, b) + (p >> 64);
+    #[cfg(feature = "experimental_timing")]
+    let q = if SMALL {
+        debug_assert!(a >> 80 == 0);
+        crate::fixed::timing::inline_half((a >> 64) as u16, b)
+    } else {
+        crate::fixed::timing::narrow((a >> 64) as u32, b)
+    } + (p >> 64);
     let r = p as u64;
     // Setting the bottom bit can only change the comparison at a tie.
     q + u128::from((r | (q as u64 & 1)) > (1 << 63))
@@ -62,16 +79,15 @@ fn product(a: u128, b: u64) -> u128 {
 // an even integer in these units, preserving ties-to-even rounding.
 // For -18 <= z <= 19 the full result fits in 73 bits.
 fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
-    #[cfg(not(feature = "experimental_timing"))]
-    let cross = i128::from(2 * z) * frac;
     #[cfg(feature = "experimental_timing")]
-    let cross = {
-        // |2z| <= 38 and frac is an unsigned Q64 fraction.
-        let mask = i128::from(z >> 31);
-        let v = wide(u64::from((2 * z).unsigned_abs()), frac as u64) as i128;
-        (v ^ mask) - mask
-    };
-    ((i128::from(z * z) << 64) - cross + frac_sq) as u128
+    {
+        crate::fixed::timing::half_square(z, frac as u64, frac_sq as u64)
+    }
+    #[cfg(not(feature = "experimental_timing"))]
+    {
+        let cross = i128::from(2 * z) * frac;
+        ((i128::from(z * z) << 64) - cross + frac_sq) as u128
+    }
 }
 
 // x < 2^72 in Q64, so its top 24 bits and this 25-bit reciprocal
@@ -84,7 +100,7 @@ pub(super) fn reduce(x: i128) -> (u32, u64) {
     #[cfg(not(feature = "experimental_timing"))]
     let q = (u64::from((x >> 48) as u32) * RECIP) >> 40;
     #[cfg(feature = "experimental_timing")]
-    let q = (wide((x >> 48) as u64, RECIP) as u64) >> 40;
+    let q = crate::fixed::timing::word((x >> 48) as u32, RECIP as u32) >> 40;
     // The two errors above sum to less than 2^-14 before flooring.
     // Thus 0 <= x - q*LN2 < (1 + 2^-14)*LN2 < 2^64. Computing
     // modulo 2^64 recovers the entire remainder even when q is low.
@@ -92,7 +108,14 @@ pub(super) fn reduce(x: i128) -> (u32, u64) {
     #[cfg(not(feature = "experimental_timing"))]
     let multiple = q.wrapping_mul(LN2 as u64);
     #[cfg(feature = "experimental_timing")]
-    let multiple = wide(q, LN2 as u64) as u64;
+    let multiple = {
+        // q < 370. Only the low 64 product bits enter the subtraction.
+        let a = q as u32;
+        let p = a * (LN2 as u16 as u32);
+        let t = a * ((LN2 >> 16) as u16 as u32) + (p >> 16);
+        let hi = a.wrapping_mul((LN2 >> 32) as u32).wrapping_add(t >> 16);
+        u64::from((p & 65535) | (t << 16)) | (u64::from(hi) << 32)
+    };
     let r = (x as u64).wrapping_sub(multiple);
     let carry = u64::from(r >= LN2 as u64);
     (
@@ -101,18 +124,53 @@ pub(super) fn reduce(x: i128) -> (u32, u64) {
     )
 }
 
-// Right shift by 0..63. Select the word pair with bit 5, then shift
-// both words by the low five bits. Split the cross-word shift so even
-// k == 0 never shifts a u32 by its width.
+// Right shift by 0..63 without a branch at the word boundary.
 fn shift_words(value: u64, shift: u32) -> u64 {
-    let half = 0u32.wrapping_sub(shift >> 5);
-    let h = (value >> 32) as u32;
-    let l = value as u32;
-    let a = (l & !half) | (h & half);
-    let b = h & !half;
-    let k = shift & 31;
-    let lower = (a >> k) | ((b << 1) << (31 - k));
-    u64::from(lower) | (u64::from(b >> k) << 32)
+    #[cfg(all(
+        feature = "experimental_timing",
+        target_arch = "arm",
+        target_feature = "thumb2"
+    ))]
+    {
+        let (lo, hi): (u32, u32);
+        // SAFETY: register-only shifts. Thumb-2 uses the low byte of
+        // the count and zeroes the result for counts >= 32. At k=32
+        // both cross-word contributions equal h and OR to h.
+        unsafe {
+            core::arch::asm!(
+                "rsb {t}, {k}, #32",
+                "lsl {x}, {h}, {t}",
+                "sub {t}, {k}, #32",
+                "lsr {t}, {h}, {t}",
+                "orr {x}, {x}, {t}",
+                "lsr {l}, {l}, {k}",
+                "orr {l}, {l}, {x}",
+                "lsr {h}, {h}, {k}",
+                t = out(reg) _,
+                x = out(reg) _,
+                k = in(reg) shift,
+                l = inout(reg) value as u32 => lo,
+                h = inout(reg) (value >> 32) as u32 => hi,
+                options(pure, nomem, nostack)
+            );
+        }
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+    #[cfg(not(all(
+        feature = "experimental_timing",
+        target_arch = "arm",
+        target_feature = "thumb2"
+    )))]
+    {
+        let half = 0u32.wrapping_sub(shift >> 5);
+        let h = (value >> 32) as u32;
+        let l = value as u32;
+        let a = (l & !half) | (h & half);
+        let b = h & !half;
+        let k = shift & 31;
+        let lower = (a >> k) | ((b << 1) << (31 - k));
+        u64::from(lower) | (u64::from(b >> k) << 32)
+    }
 }
 
 // Materializing each 64-bit constant as immediate halves costs extra
@@ -125,6 +183,29 @@ fn table<const NATIVE: bool, T>(data: &T) -> &T {
     } else {
         data
     }
+}
+
+#[inline(always)]
+fn polynomial<const N: usize, const NATIVE: bool>(r: &[u64; N]) -> [u64; N] {
+    let mut y = [EXP[0]; N];
+    #[cfg(all(
+        feature = "experimental_timing",
+        target_arch = "arm",
+        target_os = "none",
+        target_feature = "thumb2",
+        target_feature = "mclass",
+        target_endian = "little"
+    ))]
+    if !NATIVE && N == 1 {
+        y[0] = thumb2::short_polynomial(r[0]);
+        return y;
+    }
+    for &c in &table::<NATIVE, _>(&EXP)[1..] {
+        for j in 0..N {
+            y[j] = c - high(y[j], r[j]);
+        }
+    }
+    y
 }
 
 // Overwrite remainders with cutoffs after their last use. On 32-bit
@@ -143,12 +224,7 @@ fn evaluate<const N: usize, const NATIVE: bool>(r: &mut [u64; N], shifts: &[u8; 
         r[0] = thumb2::cutoff(r[0], scale, shifts[0]);
         return;
     }
-    let mut y = [EXP[0]; N];
-    for &c in &table::<NATIVE, _>(&EXP)[1..] {
-        for j in 0..N {
-            y[j] = c - (wide(y[j], r[j]) >> 64) as u64;
-        }
-    }
+    let y = polynomial::<N, NATIVE>(r);
     for j in 0..N {
         // y <= 2^63 and scale <= 2^64. This computes max(2p - 1, 0)
         // in a single limb, including both p == 0 and p == 2^63.
@@ -156,8 +232,7 @@ fn evaluate<const N: usize, const NATIVE: bool>(r: &mut [u64; N], shifts: &[u8; 
         let p = ((u128::from(y[j]) * scale as u128) >> 64) as u64;
         #[cfg(feature = "experimental_timing")]
         // The scale may equal exactly 2^64. Include its extra bit.
-        let p = (wide(y[j], scale as u64) >> 64) as u64
-            + (y[j] & 0u64.wrapping_sub((scale >> 64) as u64));
+        let p = high(y[j], scale as u64) + (y[j] & 0u64.wrapping_sub((scale >> 64) as u64));
         let mut value = p + p.saturating_sub(1);
         let shift = u32::from(shifts[j]);
         if NATIVE {
@@ -328,10 +403,18 @@ impl Sampler {
                 let (base, b) = proposal::<NATIVE>(bytes, cuts);
                 let z = b + (2 * b - 1) * base;
                 // base counts 18 comparisons. Its square is nonnegative
-                // and at most 324, so the correction is a 32x64 product.
+                // and at most 324, so the correction fits a 16x64 product.
                 let base_sq = (base * base) as u32;
+                #[cfg(not(feature = "experimental_timing"))]
                 let correction = wide(u64::from(base_sq), INV_TWO_SIGMA0_SQ as u64);
-                let x = product(square(z, frac, frac_sq), dss) as i128 - correction as i128;
+                #[cfg(feature = "experimental_timing")]
+                let correction =
+                    crate::fixed::timing::inline_half(base_sq as u16, INV_TWO_SIGMA0_SQ as u64);
+                #[cfg(feature = "experimental_timing")]
+                let distance = rounded::<true>(square(z, frac, frac_sq), dss);
+                #[cfg(not(feature = "experimental_timing"))]
+                let distance = product(square(z, frac, frac_sq), dss);
+                let x = distance as i128 - correction as i128;
                 // Reject the whole candidate on any invalid exponent. Continue
                 // drawing to preserve the schedule even after the first success.
                 self.exhausted |= x < 0;
@@ -406,6 +489,9 @@ mod tests {
                     let expected =
                         q + u128::from(rem > (1 << 63) || (rem == (1 << 63) && q & 1 != 0));
                     assert_eq!(product((high << 64) | u128::from(lo), b), expected);
+                    if high <= 361 {
+                        assert_eq!(rounded::<true>((high << 64) | u128::from(lo), b), expected);
+                    }
                 }
             }
         }

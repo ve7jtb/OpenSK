@@ -349,7 +349,7 @@ fn fixed_quotient(num: u128, den: u64) -> Result<u64, Error> {
     // every Newton iterate after the seed a strict underestimate.
     let h = (d >> 32) as u32;
     #[cfg(feature = "experimental_timing")]
-    let step = |a: u32, b: u32| wide(u64::from(a), u64::from(b)) as u64;
+    let step = crate::fixed::timing::word;
     #[cfg(not(feature = "experimental_timing"))]
     let step = |a: u32, b: u32| u64::from(a) * u64::from(b);
     let mut x = 0x7fff_ffffu32.wrapping_sub(h);
@@ -364,16 +364,31 @@ fn fixed_quotient(num: u128, den: u64) -> Result<u64, Error> {
     use crate::fixed::timing::wide;
     #[cfg(not(feature = "experimental_timing"))]
     let wide = |a: u64, b: u64| u128::from(a) * u128::from(b);
-    let x = u64::from(x) << 32;
-    let t = (wide(d, x) >> 64) as u64 + 1;
-    let x = (wide(x, t.wrapping_neg()) >> 63) as u64;
+    #[cfg(not(feature = "experimental_timing"))]
+    let x = {
+        let x = u64::from(x) << 32;
+        let t = (wide(d, x) >> 64) as u64 + 1;
+        let x = (wide(x, t.wrapping_neg()) >> 63) as u64;
+        x
+    };
+    #[cfg(feature = "experimental_timing")]
+    let x = {
+        use crate::fixed::timing::narrow;
+        // The low 32 bits of the scaled estimate are zero.
+        let t = (narrow(x, d) >> 32) as u64 + 1;
+        (narrow(x, t.wrapping_neg()) >> 31) as u64
+    };
+    #[cfg(feature = "experimental_timing")]
+    use crate::fixed::timing::high;
+    #[cfg(not(feature = "experimental_timing"))]
+    let high = |a: u64, b: u64| (wide(a, b) >> 64) as u64;
     let residual = (1u128 << 127) - wide(d, x);
     debug_assert!(residual < 1u128 << 82);
-    let x = x + (wide(x, (residual >> 32) as u64) >> 95) as u64;
+    let x = x + (high(x, (residual >> 32) as u64) >> 31);
 
     // Top 128 bits of the 192-bit product. The estimate is at most
     // three units below floor(num/den). Correct in the original scale.
-    let w = wide((num >> 64) as u64, x) + (wide(num as u64, x) >> 64);
+    let w = wide((num >> 64) as u64, x) + u128::from(high(num as u64, x));
     // Take w >> (63 - shift) in 64-bit halves. Split the upper
     // shift so no shift count reaches 64, even when den == 1.
     let upper = (w >> 64) as u64;

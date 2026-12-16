@@ -142,9 +142,9 @@ impl FXR {
             let xh = (self.0 >> 32) as i32;
             let yl = other.0 as u32;
             let yh = (other.0 >> 32) as i32;
-            let z0 = ((xl as u64) * (yl as u64)) >> 32;
-            let z1 = ((xl as i64) * (yh as i64)) as u64;
-            let z2 = ((xh as i64) * (yl as i64)) as u64;
+            let z0 = super::mp31::mul32(xl, yl) >> 32;
+            let z1 = super::mp31::mul_limb(xl, i64::from(yh));
+            let z2 = super::mp31::mul_limb(yl, i64::from(xh));
             let z3 = (xh.wrapping_mul(yh) as u32 as u64) << 32;
             self.0 = z0.wrapping_add(z1).wrapping_add(z2).wrapping_add(z3);
         }

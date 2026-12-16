@@ -12,6 +12,9 @@ from pathlib import Path
 
 KERNELS = {
     "short product": "::fixed::timing::wide",
+    "high product": "::fixed::timing::high",
+    "halfword product": "::fixed::timing::half",
+    "Horner": "::scheduled::thumb2::short_horner",
     "Gaussian draw": "::fixed::gaussian::Sampler>::draw::<16, false>",
     "quotient": "::regenerate::fixed_quotient",
 }
@@ -22,31 +25,55 @@ def inspect(image, objdump):
     asm = subprocess.check_output(
         [objdump, "-d", "--demangle", "--no-show-raw-insn", image], text=True
     )
+    # A linker alignment halfword after a return can decode as BMI.
+    # Bound the kernel branch checks by the ELF function sizes. Keep
+    # the full disassembly for the image-wide multiply/divide scan.
+    symbols = subprocess.check_output([objdump, "-t", "--demangle", image], text=True)
+    ends = {}
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 6 and fields[2] == "F" and fields[3] == ".text":
+            start = int(fields[0], 16)
+            ends[start] = start + int(fields[4], 16)
+    kernels = {}
+    body = []
+    end = 0
     funcs = {}
     ops = funcs.setdefault("<unlabelled>", [])
     for line in asm.splitlines():
-        if label := re.fullmatch(r"[0-9a-f]+ <(.+)>:", line):
-            ops = funcs.setdefault(label[1], [])
-        elif op := re.match(r"\s*[0-9a-f]+:\s+([a-z0-9]+)", line):
-            ops.append(op[1])
-    for kernel, pattern in KERNELS.items():
-        matches = [code for name, code in funcs.items() if pattern in name]
+        if label := re.fullmatch(r"([0-9a-f]+) <(.+)>:", line):
+            ops = funcs.setdefault(label[2], [])
+            start = int(label[1], 16)
+            # A local label inside a function does not end that function.
+            if start >= end:
+                end = ends.get(start, start)
+                body = kernels.setdefault(label[2], [])
+        elif op := re.match(r"\s*([0-9a-f]+):\s+([a-z0-9]+)", line):
+            ops.append(op[2])
+            if int(op[1], 16) < end:
+                body.append(op[2])
+    integrated = image.name.startswith("pipeline-")
+    required = KERNELS.copy()
+    if integrated:
+        required["keygen product"] = "fn_dsa_kgen::mp31::mul32"
+        required["Montgomery reduction"] = "fn_dsa_kgen::mp31::mp_mmul"
+    for kernel, pattern in required.items():
+        matches = [code for name, code in kernels.items() if pattern in name]
         if len(matches) != 1 or not matches[0]:
             raise ValueError(f"{image}: cannot identify {kernel}")
         code = matches[0]
         bad = {op for op in code if any(op.startswith(x) for x in LONG)}
-        if kernel == "short product":
+        if pattern.startswith(("::fixed::timing::", "fn_dsa_kgen::mp31::")) or kernel == "Horner":
             bad.update(op for op in code if op.startswith(("it", "cb", "b"))
                        and op not in {"bic", "bfi", "bfc", "bx"})
             if not any(op in ("mul", "muls", "mla") for op in code):
-                raise ValueError("short product missing")
+                raise ValueError(f"{image} {kernel}: multiply missing")
         if bad:
             raise ValueError(f"{image} {kernel}: {sorted(bad)}")
         print(image.name, kernel, len(code), "static instructions, check passed")
     # Scan all instructions, including compiler helpers and shared SHAKE.
     # The standalone signer has no key-generation or expansion code.
     # Reject unknown sites, including predicated forms such as UDIVHI.
-    integrated = image.name.startswith("pipeline-")
     excluded = {}
     failures = []
     for name, code in funcs.items():
@@ -55,8 +82,6 @@ def inspect(image, objdump):
                 continue
             if name == "<usize as core::fmt::Display>::fmt":
                 scope = "integer formatting"
-            elif integrated and name.startswith("fn_dsa_kgen::"):
-                scope = "key generation"
             elif integrated and name == "fn_dsa_comm::codec::modq_encode":
                 scope = "public key encoding"
             elif (integrated and name == "fn_dsa_sign::fixed::expansion::spectrum"

@@ -57,9 +57,32 @@ fn coefficient<const FAST: bool>(
     l: &[i64],
     i: usize,
 ) -> Result<i128, Error> {
-    // Split at the public wrap point. Bias each low word by -2^31
-    // so both partial products are signed 32x32. Restore the bias once
-    // per span. Each accumulator is bounded by 1024 * 128 * 2^31.
+    // Public wrap point and chunk sizes. At most 256 terms per lane,
+    // including the signed top digit: 256 * 128 * 65535 < 2^31.
+    // Widen once per chunk instead of propagating carries per product.
+    #[cfg(feature = "experimental_timing")]
+    #[inline(never)]
+    fn dot(x: &[i8], y: &[i64]) -> i128 {
+        debug_assert_eq!(x.len(), y.len());
+        let mut total = 0i128;
+        for (xs, ys) in x.rchunks(256).zip(y.chunks(256)) {
+            let (mut a, mut b, mut c, mut d) = (0i32, 0i32, 0i32, 0i32);
+            for (&f, &l) in xs.iter().rev().zip(ys) {
+                let f = i32::from(f);
+                a += f * i32::from(l as u16);
+                b += f * i32::from((l >> 16) as u16);
+                c += f * i32::from((l >> 32) as u16);
+                d += f * ((l >> 48) as i32);
+            }
+            total += i128::from(a)
+                + (i128::from(b) << 16)
+                + (i128::from(c) << 32)
+                + (i128::from(d) << 48);
+        }
+        total
+    }
+
+    // Reference layouts bias the low word and restore it once per span.
     #[cfg(all(
         not(feature = "experimental_timing"),
         target_arch = "arm",
@@ -69,8 +92,8 @@ fn coefficient<const FAST: bool>(
         target_feature = "mclass"
     ))]
     use thumb2::dot;
+    #[cfg(not(feature = "experimental_timing"))]
     #[cfg(not(all(
-        not(feature = "experimental_timing"),
         target_arch = "arm",
         target_os = "none",
         target_endian = "little",
@@ -82,16 +105,9 @@ fn coefficient<const FAST: bool>(
         let mut lo = 0i64;
         let mut hi = 0i64;
         let mut sum = 0i32;
-        #[cfg(not(feature = "experimental_timing"))]
         let mut step = |a: i8, b: i64| {
             lo += i64::from(a) * i64::from((b as i32) ^ i32::MIN);
             hi += i64::from(a) * (b >> 32);
-            sum += i32::from(a);
-        };
-        #[cfg(feature = "experimental_timing")]
-        let mut step = |a: i8, b: i64| {
-            lo += short_signed(i16::from(a), (b as i32) ^ i32::MIN);
-            hi += short_signed(i16::from(a), (b >> 32) as i32);
             sum += i32::from(a);
         };
         // Walk the words forward and the bytes backward. The first
@@ -121,6 +137,7 @@ fn coefficient<const FAST: bool>(
 // Exact decomposition of a Q64-scaled factor into the 24 bits that
 // will be rounded away, a signed middle word and a signed high word.
 // Even at the input type limits |a| < 2^75 and |b| <= 2^71.
+#[cfg(not(feature = "experimental_timing"))]
 #[derive(Clone, Copy)]
 struct Factor {
     frac: i32,
@@ -128,6 +145,7 @@ struct Factor {
     high: i32,
 }
 
+#[cfg(not(feature = "experimental_timing"))]
 impl Factor {
     #[inline(always)]
     fn new(x: i128) -> Self {
@@ -140,31 +158,53 @@ impl Factor {
     }
 }
 
-// The signed halfword times either half of b fits in i32, including
-// -32768 * 65535. Widen only after multiplying. For an unsigned
-// halfword the low product needs u32 and the high product fits i32.
+// Balanced digits keep both products and the incoming carry in
+// a signed word: (65535 + 32768) * 16384 + 65536 < 2^31.
+// Align the first two digits with the Q24.40 rounding boundary.
 #[cfg(feature = "experimental_timing")]
-#[inline(always)]
-fn short_signed(a: i16, b: i32) -> i64 {
-    let a = i32::from(a);
-    i64::from(a * (b & 65535)) + (i64::from(a * (b >> 16)) << 16)
+#[derive(Clone, Copy)]
+struct Factor([i32; 6]);
+
+#[cfg(feature = "experimental_timing")]
+impl Factor {
+    #[inline(always)]
+    fn new(mut x: i128) -> Self {
+        debug_assert!(x.unsigned_abs() < (1u128 << 75));
+        let mut digits = [0; 6];
+        for (d, bits) in digits.iter_mut().zip([12, 12, 15, 15, 15]) {
+            let half = 1 << (bits - 1);
+            *d = ((x as i32).wrapping_add(half) & (2 * half - 1)) - half;
+            x = (x - i128::from(*d)) >> bits;
+        }
+        digits[5] = x as i32;
+        Self(digits)
+    }
 }
 
 #[cfg(feature = "experimental_timing")]
 #[inline(always)]
-fn short_unsigned(a: u16, b: i32) -> i64 {
-    i64::from(u32::from(a) * (b as u32 & 65535)) + (i64::from(i32::from(a) * (b >> 16)) << 16)
+fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> {
+    let dot = |i: usize| i32::from(h) * a.0[i] + i32::from(z) * b.0[i];
+    let lo = dot(0);
+    let hi = dot(1) + (lo >> 12);
+    let frac = ((lo & 4095) | ((hi & 4095) << 12)) as u32;
+    let x = dot(2) + (hi >> 12) + (old as i32 & 32767);
+    let round = (frac + 0x7f_ffff + (x as u32 & 1)) >> 24;
+    let x = x + round as i32;
+    let y = dot(3) + (x >> 15) + ((old as i32 >> 15) & 32767);
+    let mid = dot(4) + (y >> 15);
+    let top = (old >> 30) + i64::from(mid) + (i64::from(dot(5)) << 15);
+    i32::try_from(top >> 2).map_err(|_| Error::Overflow)?;
+    Ok((top << 30) | (i64::from(y & 32767) << 15) | i64::from(x & 32767))
 }
 
+#[cfg(not(feature = "experimental_timing"))]
 // All three pairs of products fit in i64. Include the old low word
 // before testing parity, then check the high word after the rounding
 // carry. This preserves nearest-even rounding of every partial sum.
 #[inline(always)]
 fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> {
-    #[cfg(not(feature = "experimental_timing"))]
     let mul = |u: i32, v: i32| i64::from(h) * i64::from(u) + i64::from(z) * i64::from(v);
-    #[cfg(feature = "experimental_timing")]
-    let mul = |u: i32, v: i32| short_unsigned(h, u) + short_signed(z, v);
     let frac = mul(a.frac, b.frac);
     let mid = mul(a.mid, b.mid) + (frac >> 24) + i64::from(old as u32);
     let carry = ((frac as u32 & 0xff_ffff) + 0x7f_ffff + (mid as u32 & 1)) >> 24;
@@ -301,7 +341,7 @@ pub(super) fn div_q(v: i128) -> i128 {
             // u < 12289 * 2^16. Flooring the reciprocal underestimates
             // the digit by less than one before truncation.
             let estimate =
-                (crate::fixed::timing::wide(u64::from(u), (1u64 << 32) / 12289) >> 32) as u32;
+                (crate::fixed::timing::word(u, ((1u64 << 32) / 12289) as u32) >> 32) as u32;
             let rem = u - estimate * 12289;
             let adjust = u32::from(rem >= 12289);
             q = (q << 16) | u128::from(estimate + adjust);
@@ -449,27 +489,45 @@ fn partial_sum_matches_wide_rounding() {
 
 #[cfg(all(test, feature = "experimental_timing"))]
 #[test]
-fn short_products_match_signed_and_unsigned_extremes() {
-    // Exercise both interpretations of every 16-bit pattern, including
-    // negative low limbs, carry boundaries, and the most negative word.
-    for a in 0..=u16::MAX {
-        for b in [
-            i32::MIN,
-            i32::MIN + 65535,
-            -65537,
-            -65536,
-            -1,
-            0,
-            1,
-            65535,
-            65536,
-            i32::MAX,
-        ] {
-            assert_eq!(
-                short_signed(a as i16, b),
-                i64::from(a as i16) * i64::from(b)
-            );
-            assert_eq!(short_unsigned(a, b), i64::from(a) * i64::from(b));
+fn balanced_products_cover_halfwords() {
+    let a = (1i128 << 74) - (1 << 68) + (1 << 38) - 2048;
+    let b = -(1i128 << 71) + (1 << 53) - (1 << 23);
+    for h in 0..=u16::MAX {
+        let z = h as i16;
+        let old = -(i64::from(z) << 45);
+        let exact = Word(old).raw() + i128::from(h) * a + i128::from(z) * b;
+        assert_eq!(
+            update(old, Factor::new(a), Factor::new(b), h, z),
+            Word::store(exact).map(|x| x.0)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "experimental_timing"))]
+#[test]
+fn streamed_chunks_match_wide_convolution() {
+    for n in [512usize, 1024] {
+        let mut f = [i8::MIN; 1024];
+        let big_f = [i8::MAX; 1024];
+        let mut l = [-1i64; 1024];
+        for mixed in [false, true] {
+            if mixed {
+                for j in 0..n {
+                    f[j] = (j * 37) as i8;
+                    l[j] = (j as i64).wrapping_mul(-7046029254386353131);
+                }
+            }
+            for i in 0..n {
+                let mut v = -(i128::from(big_f[i]) << 56);
+                for j in 0..n {
+                    let term = i128::from(f[j]) * i128::from(l[(n + i - j) % n]);
+                    v += if j <= i { term } else { -term };
+                }
+                assert_eq!(
+                    coefficient::<true>(&f[..n], &big_f[..n], &l[..n], i).unwrap(),
+                    div_q(v << 8)
+                );
+            }
         }
     }
 }

@@ -2,7 +2,7 @@ use super::Error;
 use crate::{codec::B_INF, mq};
 
 // i16 samples or u16 hash coefficients, paired with signed basis bytes.
-// Even 256 * 65535 * 128 fits in i32. Widen between blocks and before
+// Use 508 signed or 256 unsigned samples per i32 accumulator. Widen between blocks and before
 // subtracting the wrapped half. All boundaries depend only on n and k.
 #[cfg(test)]
 #[inline(never)]
@@ -70,21 +70,21 @@ unsafe extern "C" fn span4<const SIGNED: usize>(
         "mla r7, r8, \\d, r7",
         ".endm",
         // Enter the unrolled loop at the public remainder. Bias the
-        // basis cursor by the skipped bytes, then advance by 64 per
+        // basis cursor by the skipped bytes, then advance by 128 per
         // pass. Only effective addresses within the slice are read.
         "rsb r12, r2, #0",
-        "and r12, r12, #15",
+        "and r12, r12, #31",
         "sub r1, r1, r12, lsl #2",
         "add r2, r2, r12",
         ".p2align 2",
         "tbh [pc, r12, lsl #1]",
         "30:",
-        ".irp label,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55",
+        ".irp label,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71",
         ".short (\\label\\()f-30b)/2",
         ".endr",
         "2:",
         ".set .Loffset, 3",
-        ".irp label,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55",
+        ".irp label,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71",
         "\\label\\():",
         "step r9,r10,r11,r12,.Loffset",
         "step r10,r11,r12,r9,.Loffset+1",
@@ -93,8 +93,8 @@ unsafe extern "C" fn span4<const SIGNED: usize>(
         ".set .Loffset, .Loffset+4",
         ".endr",
         ".purgem step",
-        "adds r1, #64",
-        "subs r2, #16",
+        "adds r1, #128",
+        "subs r2, #32",
         "bne 2b",
         "3:",
         "stmia r3!, {{r4-r7}}",
@@ -123,15 +123,14 @@ pub(super) fn four<T: Sample>(z: &[T], p: &[i8], k: usize) -> [i64; 4] {
         let mut sum = [0i64; 4];
         // 256 * 65535 * 128 fits in i32 even for unsigned hashes.
         const { assert!(core::mem::size_of::<T>() == 2) };
-        // A power of two also avoids a compiler-generated long
-        // reciprocal multiply for the public chunk count.
-        let block_len = if T::SIGNED && !cfg!(feature = "experimental_timing") {
-            508
-        } else {
-            256
-        };
-        for (block, zs) in z.rchunks(block_len).enumerate() {
-            let ps = &p[block * block_len..];
+        // 508 * 32768 * 128 fits a signed word. A descending
+        // slice cursor avoids reciprocal multiplication for 508.
+        let block_len = if T::SIGNED { 508 } else { 256 };
+        let mut remaining = z;
+        let mut ps = p;
+        while !remaining.is_empty() {
+            let (rest, zs) = remaining.split_at(remaining.len().saturating_sub(block_len));
+            remaining = rest;
             let mut acc = [0i32; 4];
             #[cfg(all(
                 target_arch = "arm",
@@ -179,6 +178,7 @@ pub(super) fn four<T: Sample>(z: &[T], p: &[i8], k: usize) -> [i64; 4] {
                     acc[j] += Into::<i32>::into(zs[0]) * i32::from(tail[j]);
                 }
             }
+            ps = &ps[zs.len()..];
             for j in 0..4 {
                 sum[j] += i64::from(acc[j]);
             }

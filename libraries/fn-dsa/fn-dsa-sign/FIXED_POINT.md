@@ -46,18 +46,16 @@ The linked instruction check covers both Thumb-2 images for each
 degree. It rejects UMULL, UMLAL, SMULL, SMLAL, UMAAL, UDIV and SDIV
 including conditional forms. The standalone images contain one UMULL
 in Rust's decimal formatter for usize, outside signing. The integrated
-images also exclude key generation, public key encoding and two public
+images also exclude public key encoding and two public
 index divides in expansion. The checker prints these exceptions. The
 previous timing image fails this check.
 
 The timing profile now splits general Q64 products into 64-bit halves
 and uses the short multiplier for each partial product. The streamed
-target splits 32-bit factors into an unsigned low half and a signed
-high half. The low product needs u32 for hash coefficients and i32
-for signed samples. Tests cover every 16-bit pattern against ten
-boundary words. Reconstruction multiplies bounded coordinates in
-32 bits before widening. Power-of-two chunk sizes avoid a reciprocal
-multiply in the reconstruction loop. The shared SHAKE feature
+target uses balanced signed digits. Tests compare all halfword patterns
+and 65,536 mixed inputs against a wide rounding oracle. Reconstruction multiplies bounded coordinates in
+32 bits before widening. A descending slice cursor avoids a reciprocal
+multiply for 508 signed or 256 unsigned terms per block. The shared SHAKE feature
 `short_products` exchanges halfwords on two 32-bit lanes to avoid a
 long multiply that LLVM previously generated from shifts.
 
@@ -69,22 +67,450 @@ static storage, the shared work area and stack. The key slot is separate.
 Each scalar still consumes 64 proposals. Signing always schedules three
 attempts for 512 and four for 1024 on the successful test paths.
 
-The reference is the timing profile at `1b2ecd8`. Times and ranges are virtual
-milliseconds for signing with SysTick off. RAM values are bytes.
+### Montgomery reduction and streamed updates
 
-| Degree | Reference median | Timing profile median | Reference range width | Profile range width | Peak RAM | Free |
+The compact Arm Montgomery routine forms the high word of the product of
+two 31-bit residues and subtracts the high word of the matching multiple
+of the modulus. Their low words cancel exactly. The two cross terms of
+the correction are split before summation because the multiplier can use
+all 32 bits. Both integrated images passed the linked instruction audit,
+including the 43-instruction Montgomery routine. A regression test checks
+64 boundary combinations for each of 308 moduli. The original calculation
+still generates constant tables at compile time.
+
+The timing version of `stream::apply` converts each pair of factors once
+per span. Two balanced 12-bit digits preserve the 24 discarded bits.
+Three 15-bit digits and a signed top digit carry the remaining value.
+Each pair of products fits in i32. Rounding includes the previous sum's
+parity and the final overflow check follows carry propagation. On seed 1,
+the update loop dropped from 382.16 to 332.64 million guest instructions
+for 1024 and from 71.74 to 62.61 million for 512.
+
+#### Cortex-M3 QEMU
+
+Virtual milliseconds, median over eight seeds without interrupts. The
+previous column uses the compact short-product build immediately below.
+Peak memory includes the interrupt and fill-pattern runs.
+
+| Degree | Stage | Previous ms | Current ms | Peak RAM B | Peak stack B |
+|---|---|---:|---:|---:|---:|
+| 1024 | Key generation | 3,300.01 | 3,258.95 | 17,968 | 1,392 |
+| 1024 | Expansion | 429.65 | 429.65 | 17,984 | 1,408 |
+| 1024 | Signing | 14,634.40 | 14,238.30 | 18,512 | 1,936 |
+| 512 | Key generation | 952.24 | 938.69 | 9,776 | 1,392 |
+| 512 | Expansion | 209.73 | 209.73 | 9,792 | 1,408 |
+| 512 | Signing | 4,584.79 | 4,511.75 | 10,320 | 1,936 |
+
+Key generation adds 16 stack bytes. Overall peaks and the separate
+16,384 / 8,192 byte key slots are unchanged. The ordered signing block
+fingerprint and timer count matched across eight seeds per degree.
+Key generation still retries candidates and varies by seed. These tests
+do not establish constant time or resistance to remote timing analysis.
+
+#### Nordic nRF52840
+
+Standalone SRAM measurements in seconds at 64 MHz. Key generation used
+seeds 1 and 2. First acceptance on signing attempts 1 and 2 gave identical
+cycle counts within each degree. The board resumed installed firmware.
+
+| Degree | Key generation before | Key generation after | Signing before | Signing after |
+|---|---:|---:|---:|---:|
+| 1024 | 18.205 / 11.766 | 17.934 / 11.364 | 60.444 | 60.011 |
+| 512 | 5.105 / 3.285 | 4.962 / 3.161 | 19.554 | 19.475 |
+
+The independent verifier checked 36 integrated and 16 standalone QEMU
+runs plus four Nordic signatures and negative controls. The 16 QEMU
+and four Nordic key pairs matched the baseline and passed independent
+public-key hash and polynomial checks.
+
+### Compact Arm key generation and streamed convolution
+
+On Arm, `fn-dsa-kgen/experimental_compact` now computes wide products
+from four 16-bit partial products in Montgomery arithmetic, CRT, the
+integer solver and fixed-point arithmetic. The signed limb correction
+keeps the full factor, including +2^31. This also affects compact Arm
+builds without the signing timing feature. The default generator retains
+native products. The previous 476 long multiply sites in key-generation
+routines are gone. The integrated checker now requires the 17-instruction
+product kernel and checks it for branches and predication.
+
+**Key generation remains variable-time.** Final-coefficient parity
+retries, the invertibility screen, norm checks and NTRU retries still
+depend on the sampled candidate. Preserving the exact stream keeps the
+reference keys reproducible. A fixed candidate budget would require a
+separate failure analysis. The first 1024 seed spent 222.63 million of
+617.60 million profiled key-generation instructions in the product helper.
+
+For timing-profile signing, the streamed negacyclic convolution now
+accumulates four radix-65536 digits in separate signed 32-bit sums. Only
+the top digit is signed. At 256 terms the worst magnitude is 2,147,450,880.
+Chunk boundaries depend only on the public coefficient index. A direct
+128-bit convolution test exercises every wrap position for both degrees.
+The seed-1 dot product fell from 113.82 to 64.68 million instructions
+for 1024 and from 21.45 to 12.24 million for 512. The subsequent
+`stream::apply` still costs 382.16 million instructions for 1024.
+
+#### Cortex-M3 QEMU
+
+Median virtual milliseconds over eight seeds per degree, interrupts off.
+Peak RAM includes the interrupt runs. The separate expanded key slots
+remain 16,384 and 8,192 bytes.
+
+| Degree | Stage | Previous ms | Current ms | Peak RAM B | Peak stack B |
+|---|---|---:|---:|---:|---:|
+| 1024 | Key generation | 1,634.28 | 3,300.01 | 17,952 | 1,376 |
+| 1024 | Expansion | 429.65 | 429.65 | 17,984 | 1,408 |
+| 1024 | Signing | 15,027.56 | 14,634.40 | 18,512 | 1,936 |
+| 512 | Key generation | 485.58 | 952.24 | 9,760 | 1,376 |
+| 512 | Expansion | 209.73 | 209.73 | 9,792 | 1,408 |
+| 512 | Signing | 4,658.47 | 4,584.79 | 10,320 | 1,936 |
+
+Key generation ranged from 2,992.88 to 6,010.35 ms for 1024 and from
+878.31 to 1,392.32 ms for 512. Signing had identical timer ticks and
+ordered block fingerprints across the eight seeds per degree. This
+limited test cannot establish constant time or remote leakage resistance.
+
+#### Nordic nRF52840
+
+Standalone SRAM runs at 64 MHz, seconds. The two key-generation values
+use public seeds 1 and 2. Signing uses one key with first acceptance on
+attempt 1 or 2. Both cases execute the full schedule.
+
+| Degree | Key generation before | Key generation after | Signing before | Signing after |
+|---|---:|---:|---:|---:|
+| 1024 | 9.483 / 5.456 | 18.205 / 11.766 | 61.528 | 60.444 |
+| 512 | 2.496 / 1.540 | 5.105 / 3.285 | 19.755 | 19.554 |
+
+Nordic signing took the same cycle count in both acceptance cases.
+The benchmark loaded code into SRAM and reset back to the installed
+firmware. These results exclude USB and flash execution. All 36 integrated
+and 16 standalone QEMU boots and four Nordic signing runs matched reference
+vectors and passed the independent verifier with negative controls.
+All 16 distinct QEMU key pairs and four Nordic pairs matched the previous
+build byte for byte. An independent check recomputed the public key hash
+and evaluated f·h = g at every NTT point.
+
+### Fifth series • Keccak, reconstruction and key generation
+
+**Scope.** Successful signing retains 64 proposals per scalar and
+three attempts for 512 or four for 1024. Key generation still retries
+rejected polynomials and NTRU solutions. Its timing depends on the seed.
+This earlier build had 262 UMULL and 214 UMLAL sites in key generation.
+The audit at the time excluded those sites.
+
+#### Ten trials
+
+Times below are standalone QEMU virtual milliseconds with SysTick off.
+Rows 1–3 use key-generation seed 1. Each batch size was also checked
+with seed 2. Rows 4–10 time signing, with a fixed key and message
+and two seeds selecting different attempts. The two timings matched
+within each degree in every signing trial.
+
+| Trial | Phase | Change | 1024 ms | 512 ms |
+|---:|---|---|---:|---:|
+| 1 | Key generation | 16 draws per batch | 2,701.718 | 720.622 |
+| 2 | Key generation | 32 draws per batch | 2,695.080 | 719.856 |
+| 3 | Key generation | 64 draws per batch | 2,691.857 | 719.500 |
+| 4 | Signing | One Keccak round pair per loop | 15,046.227 | 4,664.127 |
+| 5 | Signing | Three pairs per loop | 15,037.344 | 4,660.796 |
+| 6 | Signing | Six pairs per loop | 15,035.123 | 4,659.963 |
+| 7 | Signing | 508 signed terms per partial sum | 15,028.538 | 4,658.655 |
+| 8 | Signing | 32 groups per reconstruction loop | 15,027.560 | 4,658.474 |
+| 9 | Signing | 8 groups per loop | 15,030.495 | 4,659.018 |
+| 10 | Signing | 32 groups with computed offsets | 15,028.438 | 4,658.692 |
+
+The selection combines trials 3, 6 and 8. Only the initial polynomial
+draws are batched. Final parity retries consume one word at a time.
+The reconstruction loop keeps unsigned terms in blocks of 256 and
+widens each partial sum before combining blocks. The larger loops
+increase integrated code and constants from 186,757 to 198,789 bytes.
+This is a speed choice with a substantial storage cost for a small
+signing gain. The short-products feature selects the larger Keccak loop.
+
+#### Profile and integrated results
+
+The profile counts executed QEMU instructions by translation-block
+start address and attributes them to linked functions. Seed 1 signing
+counts are shown below. Inlined work is charged to its caller.
+
+| Degree | Function group | Before | After | Reduction |
+|---|---|---:|---:|---:|
+| 1024 | Interleaved Keccak | 471,754,008 | 471,198,840 | 0.118% |
+| 1024 | Reconstruction | 34,946,368 | 34,000,896 | 2.705% |
+| 512 | Interleaved Keccak | 176,917,950 | 176,709,750 | 0.118% |
+| 512 | Reconstruction | 6,864,060 | 6,677,874 | 2.712% |
+
+For 1024, the streamed target transform and Gaussian polynomial are
+the next large signing costs after Keccak. In the first key-generation
+fixture, scaled polynomial subtraction and candidate screening each
+accounted for roughly 40 million instructions.
+
+QEMU times use eight seed selectors per degree and phase. Peak RAM
+includes interrupts and excludes the separate 16,384-byte or 8,192-byte
+key slot. Signing stack peaked at 1,936 bytes.
+
+| Degree | Phase | Prior median ms | Median ms | Range ms | Time saved | Peak RAM |
+|---|---|---:|---:|---:|---:|---:|
+| 1024 | Key generation | 1,664.137 | 1,634.283 | 1,450.776–2,960.546 | 1.794% | 17,920 |
+| 1024 | Signing | 15,039.565 | 15,027.560 | 15,027.560–15,027.560 | 0.080% | 18,512 |
+| 512 | Key generation | 498.051 | 485.583 | 435.769–719.474 | 2.503% | 9,728 |
+| 512 | Signing | 4,661.629 | 4,658.474 | 4,658.474–4,658.474 | 0.068% | 10,320 |
+
+#### Physical Nordic nRF52840
+
+TIMER2 measured elapsed time in milliseconds after conversion from
+microseconds. DWT measured cycles. Key generation uses public seed
+selectors 1 and 2. Signing uses two seeds selecting the first and
+second attempts for the same key and message. Each image ran from
+SRAM with interrupts disabled. The working RAM column excludes the
+separately staged code, key slot and debugger report. These tests
+exclude USB transport and key expansion.
+
+| Degree | Phase | Case | Previous ms | Final ms | Final cycles | Working RAM |
+|---|---|---:|---:|---:|---:|---:|
+| 1024 | Key generation | 1 | 10,571.026 | 9,483.105 | 606,918,726 | 17,900 |
+| 1024 | Key generation | 2 | 5,581.844 | 5,456.274 | 349,201,556 | 17,884 |
+| 1024 | Signing | 1 | 61,587.043 | 61,528.461 | 3,937,821,448 | 15,660 |
+| 1024 | Signing | 2 | 61,587.042 | 61,528.461 | 3,937,821,448 | 15,660 |
+| 512 | Key generation | 1 | 2,633.111 | 2,495.691 | 159,724,228 | 9,708 |
+| 512 | Key generation | 2 | 1,572.458 | 1,540.152 | 98,569,765 | 9,692 |
+| 512 | Signing | 1 | 19,771.042 | 19,754.831 | 1,264,309,176 | 8,908 |
+| 512 | Signing | 2 | 19,771.042 | 19,754.831 | 1,264,309,176 | 8,908 |
+
+All 16 integrated key pairs and the Nordic key pairs matched the previous
+encoding. Independent Python checks evaluated f·h = g modulo 12289 at
+every transform point and verified the public-key hash. A separate
+Cortex-M3 test checked 9,216 signed and unsigned reconstruction
+coefficients against exact Python convolutions. The compact host test
+matched the reference for all 256 public seed bytes per degree.
+
+The 36 integrated boots, 16 standalone boots and four Nordic signatures
+passed independent verification with wrong-message controls. QEMU
+signing ticks matched across eight seeds per degree within each interrupt
+setting. The ordered signing block fingerprints also matched across
+the eight primary seeds. The Nordic signing pairs gave equal cycle
+counts. These observations do not prove constant-time behavior or
+resistance to remote or physical leakage.
+
+### Fourth series of ten trials
+
+Round 8 was fastest for both variants. The sampler forms the squared
+distance with signed base-65536 digits. Arithmetic shifts propagate
+negative carries. The kernel adds the rounded fractional square and
+the integer square with one carry between them. The cutoff shift uses
+Thumb-2 register shifts for all counts from 0 through 63. Neither
+operation indexes a table by the sampled value.
+
+Standalone counts use SysTick off. Each trial starts from the listed
+parent. For each degree, the two seeds selected the first and second
+attempts with identical tick counts. All 40 signatures matched the
+reference bytes and passed independent verification with wrong-message
+controls. The initial subtract form of round 10 produced a conditional
+IT instruction. The table uses its audited additive replacement.
+
+| Round | Parent | Change | 1024 ticks | 512 ticks | Stack bytes |
+|---:|---:|---|---:|---:|---:|
+| 0 | — | Third series selection | 377,706,161 | 117,184,616 | 1,900 |
+| 1 | 0 | Pack general word products with BFI | 378,269,771 | 117,366,479 | 1,900 |
+| 2 | 1 | Pack the reduction remainder with BFI | 378,164,913 | 117,327,157 | 1,900 |
+| 3 | 2 | Use register shifts for the cutoff | 377,532,491 | 117,089,999 | 1,900 |
+| 4 | 3 | Compute the saturated cutoff with wrapping subtraction | 377,637,348 | 117,129,320 | 1,900 |
+| 5 | 3 | Limit the signed cross term to 96 bits | 377,901,131 | 117,228,239 | 1,908 |
+| 6 | 0 | Use signed digits for the cross term | 376,942,667 | 116,898,306 | 1,916 |
+| 7 | 6 | Combine the cross term and square | 376,619,902 | 116,777,269 | 1,900 |
+| 8 | 7 | Add the register shift to the combined square | 375,989,118 | 116,540,725 | 1,900 |
+| 9 | 8 | Use wrapping cutoff subtraction with the combined square | 376,198,833 | 116,619,368 | 1,900 |
+| 10 | 8 | Double the cross term at accumulation | 376,198,833 | 116,619,368 | 1,900 |
+
+#### Integrated Cortex-M3 results
+
+Times are virtual milliseconds with SysTick off. Peak working RAM
+includes interrupts and excludes the separate expanded key slot.
+Each scalar still takes 64 proposals.
+
+| Degree | Previous ms | Final ms | Time saved | Peak RAM | Free of 20,000 | Key bytes | Attempts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 15,108.25 | 15,039.56 | 0.45% | 18,512 | 1,488 | 16,384 | 4 |
+| 512 | 4,687.38 | 4,661.63 | 0.55% | 10,320 | 9,680 | 8,192 | 3 |
+
+Integrated code and constants shrank by 256 bytes to 186,757 bytes.
+Peak stack remained 1,936 bytes. The 36 integrated and 16 standalone
+runs matched the host replay and passed independent verification.
+A separate Cortex-M3 test compared 16,000 squared distances covering
+all z from -18 to 19 and 16,000 shifts covering all 64 counts with
+exact Python integer arithmetic.
+
+For each degree, signing ticks matched across eight seeds within each
+interrupt setting. With SysTick off, translation-block visit counts
+and ordered address fingerprints matched across all eight integrated
+seeds and within each standalone pair. Fingerprints do not measure
+data addresses or establish resistance to physical side channels.
+
+#### Nordic nRF52840 signing
+
+The Thumb-2 signer ran from SRAM with interrupts disabled. DWT counts
+and TIMER2 times below are for a fixed key and message with two seeds
+selecting different attempts. Working RAM includes 1,900 stack bytes.
+Test code, debugger output and the simulated key slot occupy separate
+board SRAM. These are standalone signing measurements without USB,
+key generation or expansion.
+
+| Degree | First cycles | Second cycles | Previous mean ms | First ms | Second ms | Time saved | Working RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 3,941,570,708 | 3,941,570,708 | 61,675.107 | 61,587.043 | 61,587.042 | 0.14% | 15,660 |
+| 512 | 1,265,346,681 | 1,265,346,681 | 19,804.066 | 19,771.042 | 19,771.042 | 0.17% | 8,908 |
+
+All four signatures passed independent verification and matched the
+reference bytes. Each pair produced identical cycle counts. The board
+was reset to the installed firmware after testing. These measurements
+cover two public cases per degree and do not establish constant time.
+
+### Third series of ten trials
+
+Round 8 won for both degrees. It inserts low halfwords with BFI, folds
+carries into the high limbs of the Horner products, and inlines the
+bounded distance and correction multipliers. Inlining the signed cross
+term increased stack use and execution time. The selected build keeps
+that operation out of line. The sampler still uses 64 proposals and
+the signer still schedules three attempts for 512 and four for 1024.
+
+Standalone timer ticks below use SysTick off. Each row starts from
+its listed parent. For each degree the two fixed-key signing seeds
+selected different attempts and returned equal timer counts. All 40
+trial signatures matched the baseline and passed independent verification
+with wrong-message controls.
+
+| Round | Parent | Change | 1024 ticks | 512 ticks | Stack bytes |
+|---:|---:|---|---:|---:|---:|
+| 0 | — | Second series selection | 388,178,814 | 121,111,861 | 1,892 |
+| 1 | 0 | Insert general product low halfwords | 385,452,516 | 120,089,500 | 1,892 |
+| 2 | 1 | Insert bounded upper product digits | 384,613,655 | 119,774,927 | 1,892 |
+| 3 | 2 | Accumulate cross terms with ADCS | 383,355,364 | 119,303,068 | 1,892 |
+| 4 | 3 | Propagate the low carry in the next product | 382,097,073 | 118,831,208 | 1,892 |
+| 5 | 4 | Fold the middle carry into full-width upper products | 381,363,070 | 118,555,957 | 1,892 |
+| 6 | 5 | Inline the distance multiplier | 379,174,167 | 117,735,119 | 1,892 |
+| 7 | 6 | Pack 16-by-64 products with BFI | 378,754,737 | 117,577,832 | 1,892 |
+| 8 | 7 | Inline the correction multiplier | 377,706,161 | 117,184,616 | 1,900 |
+| 9 | 7 | Inline the signed cross term instead of correction | 380,507,825 | 118,235,240 | 1,916 |
+| 10 | 8 | Inline all three and specialize scale | 378,795,697 | 117,593,192 | 1,916 |
+
+#### Integrated Cortex-M3 results
+
+Virtual milliseconds use SysTick off. The peak includes interrupts.
+Free RAM uses a 20,000-byte budget with the expanded key held separately.
+
+| Degree | Previous ms | Final ms | Time saved | Peak RAM | Free RAM | Key bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| 512 | 5,155.81 | 5,917.76 | 0.000 | 0.000 | 10,320 | 9,680 |
-| 1024 | 15,007.77 | 18,587.24 | 0.000 | 0.000 | 18,512 | 1,488 |
+| 1024 | 15,527.15 | 15,108.25 | 2.70% | 18,512 | 1,488 | 16,384 |
+| 512 | 4,844.47 | 4,687.38 | 3.24% | 10,320 | 9,680 | 8,192 |
 
-Signing took 14.78% longer for 512 and 23.85% longer for 1024.
-Peak signing stack use rose from 1,888 to 1,936 bytes. The slot
-sizes remain 8,192 and 16,384 bytes. The integrated guest uses
-184,453 bytes of code and constants. All 36 integrated payloads
-match the reference byte for byte, including the keys and signatures.
-The standalone first- and second-attempt tests produced identical
-timer counts within each degree. The two harnesses have different
-setup code, so compare counts within the same harness.
+Peak stack rose by 8 bytes to 1,936. Code and constants remained at
+187,013 bytes. Signing ticks matched across eight seeds per degree
+within each interrupt setting. All 36 integrated and 16 standalone
+boots passed replay and independent verification.
+
+Two public integrated seeds and the two standalone acceptance cases
+gave matching block visit counts and matching rolling fingerprints of
+the ordered QEMU block addresses within each pair. This comparison
+does not cover data access patterns or establish constant time.
+Separate QEMU tests matched Python integer arithmetic on 16,000
+polynomial evaluations and 16,000 halfword products.
+
+The instruction audit now bounds the kernel branch checks by ELF
+function sizes. A linker padding halfword after the Horner return
+decoded as BMI. The image-wide long multiply and divide scan still
+examines the full disassembly with the exclusions documented above.
+
+#### Physical nRF52840 results
+
+The board ran the same public cases from SRAM with interrupts off.
+The table gives DWT cycles for seeds selecting the first and second
+attempts. TIMER2 measured elapsed time in microseconds. Working RAM
+includes the 1,900-byte stack watermark. The test stores code, the
+expanded key slot and debugger buffers separately in board SRAM.
+The measurements cover signing alone, excluding USB and key generation.
+
+| Degree | First cycles | Second cycles | Previous ms | First ms | Second ms | Time saved | Working RAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 3,947,206,804 | 3,947,206,804 | 63,171.554 | 61,675.107 | 61,675.106 | 2.37% | 15,660 |
+| 512 | 1,267,460,217 | 1,267,460,217 | 20,365.234 | 19,804.066 | 19,804.066 | 2.76% | 8,908 |
+
+All four Nordic signatures matched the baseline bytes and passed
+independent verification. DWT counts were identical in each pair.
+TIMER2 differed by one microsecond on 1024. The cycle counts are evidence for these
+two cases only. The installed firmware resumed after the SRAM runs.
+
+### Second series of ten trials
+
+The baseline is the previous series' selected build (round 8). These
+standalone Cortex-M3 numbers are SysTick-off timer ticks. Each row used
+one key per degree, one message and two seeds that selected attempts 1
+and 2. Each pair had equal ticks. All 40 signatures matched the reference
+bytes and passed the independent verifier with wrong-message controls.
+
+| Round | Parent | Change | 1024 ticks | 512 ticks | Stack bytes |
+|---:|---:|---|---:|---:|---:|
+| 0 | — | Previous selection | 407,025,329 | 128,179,304 | 1,884 |
+| 1 | 0 | Unroll two Horner steps | 407,025,329 | 128,179,304 | 1,884 |
+| 2 | 0 | Unroll four steps | 407,025,329 | 128,179,304 | 1,884 |
+| 3 | 0 | Unroll all twelve steps | 407,025,329 | 128,179,304 | 1,884 |
+| 4 | 0 | Use 16-bit integer limb for squared distances | 405,055,972 | 127,440,796 | 1,892 |
+| 5 | 3 | Specialize the first polynomial multiply in Rust | 403,987,735 | 127,040,207 | 1,884 |
+| 6 | 4 | Keep the remainder in registers across all steps | 395,273,086 | 123,772,213 | 1,892 |
+| 7 | 6 | Use 48-bit bounds for the first five steps | 390,030,206 | 121,806,133 | 1,892 |
+| 8 | 7 | Keep the coefficient pointer in a register | 388,771,915 | 121,334,274 | 1,892 |
+| 9 | 8 | Combine cross carries before accumulation | 388,771,915 | 121,334,274 | 1,892 |
+| 10 | 8 | Use the known high word of the first coefficient | 388,142,769 | 121,098,344 | 1,892 |
+
+The compiler already unrolled the baseline. Round 10 won on both
+degrees. Moving its assembly into the Thumb-2 module changed the final
+instruction count slightly. The integrated results below use that final
+build. The kernel uses public coefficient indices only. Ascending
+coefficients bound each intermediate, so the first five operands fit
+48 bits. The first coefficient has high word 4. The build checks these
+assumptions. A separate QEMU run compared 16,000 kernel outputs with
+exact Python integer arithmetic, including neighbors of powers of two.
+
+### Second series integrated Cortex-M3 results
+
+Virtual milliseconds use SysTick off. The peak includes interrupt stack
+usage and excludes the expanded key slot. Free RAM uses a 20,000-byte
+budget. Each of eight seeds per degree gave the same signing tick count
+within each interrupt setting. The standalone first and second attempts
+also matched under both stack fills.
+
+| Degree | Previous ms | Final ms | Time saved | Peak RAM | Free RAM | Key bytes | Attempts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 16,281.01 | 15,527.15 | 4.63% | 18,504 | 1,496 | 16,384 | 4 |
+| 512 | 5,127.17 | 4,844.47 | 5.51% | 10,312 | 9,688 | 8,192 | 3 |
+
+Peak stack rose by 8 bytes to 1,928. Code and constants grew by 2,048
+bytes to 187,013. The linked instruction scan covers the new Horner
+routine, including a check for branches and IT instructions. Both the
+36 integrated runs and the 16 standalone runs matched the host replay
+and passed independent verification.
+
+### Physical Nordic nRF52840
+
+The Cortex-M4 ran the Thumb-2 signer from SRAM with interrupts disabled
+and public fixtures staged in a separate SRAM region. The working RAM
+figure includes a 1,892-byte stack watermark and excludes test code,
+the emulated key slot and the debugger's reporting area. The board
+uses additional SRAM to emulate these regions. Timing covers one
+standalone signing call without USB transport, key generation or
+expansion. TIMER2 measured elapsed microseconds and DWT counted cycles.
+
+| Degree | Attempt 1 cycles | Attempt 2 cycles | Difference | Attempt 1 ms | Attempt 2 ms | Working RAM |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024 | 4,042,979,476 | 4,042,979,476 | 0 | 63,171.554 | 63,171.554 | 15,652 |
+| 512 | 1,303,374,969 | 1,303,374,969 | 0 | 20,365.234 | 20,365.234 | 8,900 |
+
+All four signatures matched the reference and passed independent
+verification. This small sample cannot establish timing independence
+on the device. The test used a temporary RAM image and reset the board
+to the installed firmware.
+
+### Limits of the timing evidence
 
 Equal timer readings do not establish identical instruction traces,
 memory accesses or physical cycles. On the tested public inputs, a
@@ -103,6 +529,53 @@ device cycles and transport timing separately, including CCID time
 extensions, errors and secure-channel wrapping. Compare interleaved
 fixed and variable public fixtures with the same user-presence policy.
 Keep this profile isolated from credentials until those risks are addressed.
+
+### Ten short-product trials
+
+The reference is the timing profile at `c1fcacc`. Standalone counts
+below are timer ticks with SysTick disabled. Rows 1–8 accumulate changes.
+Rows 9 and 10 each start from row 8. Both alternatives lost time on both
+degrees, so the selected build uses row 8. The two signing seeds for each
+key selected different attempts and gave identical counts in every row.
+Each round reproduced the reference signature bytes and passed independent
+verification with wrong-message controls for both degrees.
+
+| Round | Change | 1024 ticks | 512 ticks | Stack bytes |
+|---:|---|---:|---:|---:|
+| 0 | Reference | 464,681,035 | 147,944,092 | 1,900 |
+| 1 | High half for Horner evaluation and scale, explicit Thumb MUL for low digits | 447,160,804 | 141,493,813 | 1,900 |
+| 2 | 32-bit integer limb in rounded products | 443,849,598 | 140,252,111 | 1,892 |
+| 3 | 16-bit factors in distance and correction | 434,951,447 | 136,915,304 | 1,892 |
+| 4 | Bounded factors in Gaussian reduction | 425,917,310 | 133,527,503 | 1,892 |
+| 5 | Word products for reciprocal steps and division by 12289 | 414,358,807 | 130,516,482 | 1,892 |
+| 6 | Omit zero low limb in Newton refinement | 411,548,132 | 129,809,000 | 1,892 |
+| 7 | High halves for quotient correction and estimation | 411,009,918 | 129,673,525 | 1,892 |
+| 8 | Low 64 bits only for the log(2) multiple | 407,025,329 | 128,179,304 | 1,884 |
+| 9 | Inline the high product | 409,304,343 | 129,078,172 | 1,924 |
+| 10 | Recompute low word with a separate MUL | 419,552,535 | 132,818,024 | 1,884 |
+
+Specialization depends only on the arithmetic operation. The sampler
+still consumes the full proposal stream. The linked checker also tests
+the high-half and halfword routines for branches and IT instructions.
+Some preliminary builds let LLVM reintroduce widening multiplies after
+inlining. Those builds were excluded before ranking the ten trials.
+
+### Earlier integrated results
+
+Times are virtual milliseconds with SysTick off. Peak RAM includes
+interrupts and excludes the separate expanded key slot. Free space
+uses the 20,000-byte limit.
+
+| Degree | Reference median | Selected median | Time saved | Range width | Peak RAM | Free |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024 | 18,587.24 | 16,281.01 | 12.41% | 0.000 | 18,496 | 1,504 |
+| 512 | 5,917.76 | 5,127.17 | 13.36% | 0.000 | 10,304 | 9,696 |
+
+Peak signing stack use fell from 1,936 to 1,920 bytes. The expanded slots
+remain 8,192 and 16,384 bytes. Integrated code and constants increased
+from 184,453 to 184,965 bytes. All 36 integrated runs matched the reference
+key pairs, expanded inputs and signatures. Compare counts within each
+harness because the standalone and integrated setup code differs.
 
 ## Arithmetic contract
 

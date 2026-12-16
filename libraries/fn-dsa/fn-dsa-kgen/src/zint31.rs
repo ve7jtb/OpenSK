@@ -22,6 +22,7 @@
 // the number of words matches the size of the slice of another big
 // integer which uses stride 1).
 
+use super::mp31::{mul32, mul_limb};
 use super::mp31::{mp_add, mp_half, mp_mmul, mp_set_u, mp_sub, PRIMES, tbmask};
 
 // Multiply m by the small value x (non-negative). x MUST be less than 2^31.
@@ -30,7 +31,7 @@ use super::mp31::{mp_add, mp_half, mp_mmul, mp_set_u, mp_sub, PRIMES, tbmask};
 pub(crate) fn zint_mul_small(m: &mut [u32], x: u32) -> u32 {
     let mut cc = 0u32;
     for mw in m.iter_mut() {
-        let z = (*mw as u64) * (x as u64) + (cc as u64);
+        let z = mul32(*mw, x) + (cc as u64);
         *mw = (z as u32) & 0x7FFFFFFF;
         cc = (z >> 31) as u32;
     }
@@ -89,7 +90,7 @@ pub(crate) fn zint_add_mul_small(
     let mut cc = 0u32;
     let mut j = 0;
     for i in 0..a.len() {
-        let z = (s as u64) * (a[i] as u64) + (d[j] as u64) + (cc as u64);
+        let z = mul32(s, a[i]) + (d[j] as u64) + (cc as u64);
         d[j] = (z as u32) & 0x7FFFFFFF;
         j += dstride;
         cc = (z >> 31) as u32;
@@ -236,10 +237,10 @@ fn zint_co_lin_div31_abs(a: &mut [u32], b: &mut [u32],
     for i in 0..nlen {
         let aw = a[i];
         let bw = b[i];
-        let za = (aw as u64).wrapping_mul(xa as u64).wrapping_add(
-            (bw as u64).wrapping_mul(xb as u64)).wrapping_add(cca as u64);
-        let zb = (aw as u64).wrapping_mul(ya as u64).wrapping_add(
-            (bw as u64).wrapping_mul(yb as u64)).wrapping_add(ccb as u64);
+        let za = mul_limb(aw, xa).wrapping_add(
+            mul_limb(bw, xb)).wrapping_add(cca as u64);
+        let zb = mul_limb(aw, ya).wrapping_add(
+            mul_limb(bw, yb)).wrapping_add(ccb as u64);
         if i > 0 {
             a[i - 1] = (za as u32) & 0x7FFFFFFF;
             b[i - 1] = (zb as u32) & 0x7FFFFFFF;
@@ -316,12 +317,12 @@ fn zint_co_lin_mod(a: &mut [u32], b: &mut [u32],
         let aw = a[i] as u64;
         let bw = b[i] as u64;
         let mw = m[i] as u64;
-        let za = aw.wrapping_mul(xa as u64).wrapping_add(
-            bw.wrapping_mul(xb as u64)).wrapping_add(
-            mw.wrapping_mul(fa as u64)).wrapping_add(cca as u64);
-        let zb = aw.wrapping_mul(ya as u64).wrapping_add(
-            bw.wrapping_mul(yb as u64)).wrapping_add(
-            mw.wrapping_mul(fb as u64)).wrapping_add(ccb as u64);
+        let za = mul_limb(aw as u32, xa).wrapping_add(
+            mul_limb(bw as u32, xb)).wrapping_add(
+            mul32(mw as u32, fa)).wrapping_add(cca as u64);
+        let zb = mul_limb(aw as u32, ya).wrapping_add(
+            mul_limb(bw as u32, yb)).wrapping_add(
+            mul32(mw as u32, fb)).wrapping_add(ccb as u64);
         if i > 0 {
             a[i - 1] = (za as u32) & 0x7FFFFFFF;
             b[i - 1] = (zb as u32) & 0x7FFFFFFF;
@@ -671,7 +672,7 @@ pub(crate) fn zint_add_scaled_mul_small(
         let wy = if u < (sch + ylen) { y[j] } else { ysign };
         let wys = ((wy << scl) & 0x7FFFFFFF) | tw;
         tw = wy >> (31 - scl);
-        let z = (wys as i64) * (k as i64) + (x[i] as i64) + (cc as i64);
+        let z = (mul_limb(wys, i64::from(k)) as i64) + (x[i] as i64) + (cc as i64);
         x[i] = (z as u32) & 0x7FFFFFFF;
         cc = (z >> 31) as i32;
         i += xystride;

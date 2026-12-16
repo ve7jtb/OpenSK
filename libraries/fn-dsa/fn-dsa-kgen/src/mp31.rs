@@ -119,13 +119,101 @@ pub(crate) fn mp_half(a: u32, p: u32) -> u32 {
     a.wrapping_add(p & (a & 1).wrapping_neg()) >> 1
 }
 
+// Compact Arm builds avoid operand-dependent long multiply latency.
+// Each middle sum is at most 65535^2 + 65535. The final carry
+// is the upper half of an exact 32 by 32 product.
+#[cfg_attr(all(feature = "experimental_compact", target_arch = "arm"), inline(never))]
+pub(crate) const fn mul32(x: u32, y: u32) -> u64 {
+    if !cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+        return (x as u64) * (y as u64);
+    }
+    let (a, b) = (x & 65535, x >> 16);
+    let (c, d) = (y & 65535, y >> 16);
+    let p = a * c;
+    let t = b * c + (p >> 16);
+    let u = a * d + (t & 65535);
+    let hi = b * d + (t >> 16) + (u >> 16);
+    ((hi as u64) << 32) | (((u << 16) | (p & 65535)) as u64)
+}
+
+// Retain the full signed factor, including +2^31. Only the low
+// word of the high product contributes modulo 2^64.
+#[inline(always)]
+pub(crate) fn mul_limb(x: u32, y: i64) -> u64 {
+    if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+        mul32(x, y as u32).wrapping_add((x.wrapping_mul((y >> 32) as u32) as u64) << 32)
+    } else {
+        (x as u64).wrapping_mul(y as u64)
+    }
+}
+
+#[cfg(all(test, feature = "experimental_compact"))]
+#[test]
+fn compact_products() {
+    for x in [0, 1, 65535, 65536, 0x7fffffff, 0x80000000, u32::MAX] {
+        for y in [i64::MIN, -2147483648, -1, 0, 1, 65535, 65536, 2147483648, i64::MAX] {
+            assert_eq!(mul32(x, y as u32), u64::from(x) * u64::from(y as u32));
+            assert_eq!(mul_limb(x, y), u64::from(x).wrapping_mul(y as u64));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "experimental_compact"))]
+#[test]
+fn compact_montgomery_residues() {
+    for m in &PRIMES {
+        let p = m.p;
+        let cases = [0, 1, 65535, 65536, p / 2, p - 65536, p - 2, p - 1];
+        for a in cases {
+            for b in cases {
+                let r = mp_mmul(a, b, p, m.p0i);
+                let q = u64::from(p);
+                assert!(r < p);
+                assert_eq!((u64::from(r) << 32) % q, (u64::from(a) * u64::from(b)) % q);
+            }
+        }
+    }
+}
+
 // Compute a*b/2^32 mod p; parameter p0i is equal to -1/p mod 2^32.
 // This is the "Montgomery multiplication".
+#[cfg_attr(all(feature = "experimental_compact", target_arch = "arm"), inline(never))]
+#[cfg_attr(not(all(feature = "experimental_compact", target_arch = "arm")), inline(always))]
+pub(crate) fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
+    // Fuse both short products in one leaf so the low word and
+    // Montgomery correction stay in registers across the reduction.
+    if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+        // Both residues are below 2^31. The two cross terms and
+        // low carry fit together: 2*32767*65535 + 65534 < 2^32.
+        let (al, ah) = (a & 65535, a >> 16);
+        let (bl, bh) = (b & 65535, b >> 16);
+        let lo = al * bl;
+        let mid = ah * bl + al * bh + (lo >> 16);
+        let hi = ah * bh + (mid >> 16);
+        // Subtractive REDC: w*p and a*b have identical low words.
+        // The high-word difference lies in (-p,p), with no borrow.
+        let w = ((mid << 16) | (lo & 65535)).wrapping_mul(p0i.wrapping_neg());
+        // w is a full word. Split the cross terms before adding
+        // them to avoid overflowing a word or synthesizing UMULL.
+        let (wl, wh) = (w & 65535, w >> 16);
+        let (pl, ph) = (p & 65535, p >> 16);
+        let t = wl * ph + ((wl * pl) >> 16);
+        let u = wh * pl;
+        let carry = ((t & 65535) + (u & 65535)) >> 16;
+        let d = hi.wrapping_sub(wh * ph + (t >> 16) + (u >> 16) + carry);
+        // Keep LLVM from turning the correction into a predicated move.
+        return d.wrapping_add(p & core::hint::black_box(tbmask(d)));
+    }
+    mp_mmul_const(a, b, p, p0i)
+}
+
+// Used for compile-time roots and the native reference. The runtime
+// compiler barrier in the compact path is not const on Rust 1.82.
 #[inline(always)]
-pub(crate) const fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
-    let z = (a as u64) * (b as u64);
+pub(crate) const fn mp_mmul_const(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
+    let z = mul32(a, b);
     let w = (z as u32).wrapping_mul(p0i);
-    let d = (((z + (w as u64) * (p as u64)) >> 32) as u32).wrapping_sub(p);
+    let d = (((z + mul32(w, p)) >> 32) as u32).wrapping_sub(p);
     d.wrapping_add(p & tbmask(d))
 }
 

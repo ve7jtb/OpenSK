@@ -95,8 +95,8 @@ pub fn generate<'a, T: CryptoRng + RngCore>(
 }
 
 fn draw(logn: u32, rng: &mut shake::SHAKE256_PRNG32, f: &mut [i8], g: &mut [i8]) {
-    gauss::sample_f(logn, rng, f);
-    gauss::sample_f(logn, rng, g);
+    gauss::sample_compact(logn, rng, f);
+    gauss::sample_compact(logn, rng, g);
 }
 
 #[inline(never)]
@@ -112,9 +112,9 @@ fn screen(logn: u32, rng: &mut shake::SHAKE256_PRNG32, arena: &mut [u64]) -> boo
     let (work, fg) = arena.split_at_mut(7 * n / 4);
     let (f, g) = signed(fg).split_at_mut(n);
     let mut trial = rng.clone();
-    gauss::sample_f(logn, &mut trial, f);
+    gauss::sample_compact(logn, &mut trial, f);
     if mq::mqpoly_small_is_invertible(logn, f, &mut short(limbs(work))[..n]) {
-        gauss::sample_f(logn, &mut trial, g);
+        gauss::sample_compact(logn, &mut trial, g);
         let norm: i32 = f.iter().chain(g.iter()).map(|&x| i32::from(x).pow(2)).sum();
         if norm < 16823 && ortho(logn, arena) {
             return true;

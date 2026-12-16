@@ -280,7 +280,7 @@
 
     orient -1
 2:
-    .rept 2
+    .rept .LroundPairs
         round 0
         round 1
     .endr

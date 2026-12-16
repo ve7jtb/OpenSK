@@ -81,3 +81,45 @@ pub(crate) fn sample_f<T: PRNG>(logn: u32, rng: &mut T, f: &mut [i8]) {
 }
 
 /* TODO: add more tests with KATs from NIST (when they exist) */
+
+// Only degrees 512 and 1024 use this path. Every draw fits i8, and
+// parity rejection retries only the last coefficient. Read exactly n
+// words in batches, then consume any final retries individually.
+#[cfg(feature = "experimental_compact")]
+pub(crate) fn sample_compact<T: PRNG>(logn: u32, rng: &mut T, f: &mut [i8]) {
+    #[inline(always)]
+    fn sample(u: u16, table: &[u16]) -> i8 {
+        let v = u >> 1;
+        let mut a = 0i32;
+        for &cut in table {
+            a += i32::from(v < cut);
+        }
+        let sign = -i32::from(u & 1);
+        ((a ^ sign) - sign) as i8
+    }
+    const BATCH: usize = 64;
+    #[repr(align(4))]
+    struct Block([u8; 2 * BATCH]);
+    let mut block = Block([0; 2 * BATCH]);
+    let table = match logn {
+        9 => &KGDIST_512[..],
+        10 => &KGDIST_1024[..],
+        _ => unreachable!(),
+    };
+    assert_eq!(f.len(), 1 << logn);
+    let mut parity = 0i8;
+    for dst in f.chunks_exact_mut(BATCH) {
+        rng.next_bytes(&mut block.0);
+        for (x, b) in dst.iter_mut().zip(block.0.chunks_exact(2)) {
+            *x = sample(u16::from_le_bytes([b[0], b[1]]), table);
+            parity ^= *x;
+        }
+    }
+    zeroize::Zeroize::zeroize(&mut block.0);
+    let last = f.last_mut().unwrap();
+    while parity & 1 == 0 {
+        parity ^= *last;
+        *last = sample(rng.next_u16(), table);
+        parity ^= *last;
+    }
+}

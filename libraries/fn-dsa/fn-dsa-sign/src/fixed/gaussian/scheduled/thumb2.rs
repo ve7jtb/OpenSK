@@ -212,3 +212,114 @@ unsafe extern "C" fn rounded(out: *mut [u32; 3], a: u32, b: u32, c: u32, factor:
         "pop.w {{r4-r9,pc}}",
     )
 }
+
+#[cfg(feature = "experimental_timing")]
+pub(super) fn short_polynomial(r: u64) -> u64 {
+    const {
+        assert!(EXP[0] >> 32 == 4);
+        assert!(EXP[4] < 1 << 48);
+        let mut i = 1;
+        while i < EXP.len() {
+            assert!(EXP[i - 1] <= EXP[i]);
+            i += 1;
+        }
+    }
+    // SAFETY: the kernel reads exactly 13 aligned coefficient pairs.
+    unsafe { short_horner(r, &EXP) }
+}
+
+// Keep the four digits of the remainder in r2..r5 throughout Horner
+// evaluation. Each step computes floor(y*r/2^64) exactly. Only public
+// coefficient positions determine the instruction sequence.
+#[cfg(feature = "experimental_timing")]
+#[unsafe(naked)]
+unsafe extern "C" fn short_horner(r: u64, coeff: *const [u64; 13]) -> u64 {
+    core::arch::naked_asm!(
+        r#"
+    push.w {{r2,r4-r11,lr}}
+    uxth r2,r0
+    lsr r3,r0,#16
+    uxth r4,r1
+    lsr r5,r1,#16
+    ldr lr,[sp]
+    ldrd r0,r1,[lr]
+
+    // Exact 32x32 product from four halfword digits. Same carry
+    // bounds as timing::word. 'skip' discards only the low result.
+    // 'carry' adds the incoming C flag to the high word. All instructions
+    // before ADC must preserve flags. A 32x32 product has high word at
+    // most 0xfffffffe, so this correction always fits.
+    .macro hp a,b,c,d,l,h,t,u,skip=0,carry=0
+        mul \l,\a,\c
+        mul \t,\b,\c
+        add \t,\t,\l,lsr #16
+        mul \h,\b,\d
+        uxth \u,\t
+        mla \u,\a,\d,\u
+        .if \carry
+        adc \h,\h,\t,lsr #16
+        .else
+        add \h,\h,\t,lsr #16
+        .endif
+        add \h,\h,\u,lsr #16
+        .if !\skip
+        bfi \l,\u,#16,#16
+        .endif
+    .endm
+
+    // The first five multiplicands are below 2^48. Their top
+    // halfword is zero since y never exceeds its public coefficient.
+    .macro upper c,d,l,h,t,u,pos,carry=0
+        // EXP[0] has high word 4.
+        .if \pos == 1
+        orr \l,\c,\d,lsl #16
+        lsr \h,\l,#30
+        lsl \l,\l,#2
+        .elseif \pos <= 5
+        mul \l,r1,\c
+        mul \t,r1,\d
+        add \t,\t,\l,lsr #16
+        bfi \l,\t,#16,#16
+        lsr \h,\t,#16
+        .else
+        hp r1,r7,\c,\d,\l,\h,\t,\u,0,\carry
+        .endif
+    .endm
+    .macro step pos
+        lsr r6,r0,#16
+        uxth r0,r0
+        .if \pos > 5
+        lsr r7,r1,#16
+        uxth r1,r1
+        .endif
+        hp r0,r6,r2,r3,r9,r8,r10,r11,1
+        upper r2,r3,r9,r10,r11,r12,\pos
+        // Combine the two middle products and high(low*low).
+        // Feed the first carry directly into the second high word.
+        adds r9,r9,r8
+        hp r0,r6,r4,r5,r11,r12,r8,r6,0,1
+        adds r11,r11,r9
+        // Carry out of the middle column increments high(high*high).
+        // The first five shortened products need an explicit ADC.
+        adcs r12,r12,r10
+        upper r4,r5,r0,r6,r8,r9,\pos,1
+        .if \pos <= 5
+        adc r6,r6,#0
+        .endif
+        adds r0,r0,r12
+        adc r6,r6,#0
+
+        ldrd r9,r10,[lr,#(8*\pos)]
+        subs r0,r9,r0
+        sbc r1,r10,r6
+    .endm
+    .irp index,1,2,3,4,5,6,7,8,9,10,11,12
+        step \index
+    .endr
+    .purgem upper
+    .purgem step
+    .purgem hp
+    pop.w {{r2,r4-r11,pc}}
+    "#
+    );
+}

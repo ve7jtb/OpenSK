@@ -24,10 +24,22 @@ pub(in crate::shake) fn permute(state: &mut [u64; 25]) {
 // The leaf routine preserves r4-r11 and sp. Its 76-byte frame contains
 // nine saved registers and five theta masks. Constants must start at
 // address 64 mod 256 and span exactly 192 bytes.
-// Each loop runs two round pairs. Each pair restores the lane layout.
+// Each pair restores the lane layout. The timing profile runs six
+// pairs per loop to reduce branches, at a cost in instruction storage.
 #[unsafe(naked)]
 unsafe extern "C" fn keccak_f1600(state: *mut [u64; 25], constants: *const [u64; 24]) {
-    core::arch::naked_asm!(include_str!("permute.S"), options(raw));
+    #[cfg(feature = "short_products")]
+    core::arch::naked_asm!(
+        ".set .LroundPairs, 6",
+        include_str!("permute.S"),
+        options(raw)
+    );
+    #[cfg(not(feature = "short_products"))]
+    core::arch::naked_asm!(
+        ".set .LroundPairs, 2",
+        include_str!("permute.S"),
+        options(raw)
+    );
 }
 
 pub(super) fn emit(dst: &mut [[u32; 2]], src: &[u64]) {
