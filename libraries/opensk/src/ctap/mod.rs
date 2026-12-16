@@ -2052,11 +2052,13 @@ impl<E: Env> CtapState<E> {
                 .is_some()
         } else {
             false
-        } || env
-            .persist()
-            .get_attestation(AttestationId::Enterprise)?
-            .and_then(|att| mtc::ProvisionedMtcAttestation::from_bytes(&att.certificate))
-            .is_some();
+        } || (has_enterprise_attestation
+            && storage::enterprise_attestation(env)?
+            && env
+                .persist()
+                .get_attestation(AttestationId::Enterprise)?
+                .and_then(|att| mtc::ProvisionedMtcAttestation::from_bytes(&att.certificate))
+                .is_some());
         let attestation_formats = if supports_mtc {
             vec![String::from(mtc::MTC_FORMAT_STR), String::from("packed")]
         } else {
@@ -6396,7 +6398,18 @@ mod test {
                 }),
             )
             .unwrap();
+        // Enterprise-only MTC must not leak into the disabled profile.
+        let batch = env.persist().get_attestation(AttestationId::Batch).unwrap();
+        env.persist().set_attestation(AttestationId::Batch, None).unwrap();
+        let probe = CtapState::<TestEnv>::new(&mut env);
+        let formats = |env: &mut TestEnv| match probe.process_get_info(env).unwrap() {
+            ResponseData::AuthenticatorGetInfo(info) => info.attestation_formats.unwrap(),
+            _ => panic!("expected GetInfo"),
+        };
+        assert_eq!(formats(&mut env), vec!["packed"]);
         storage::enable_enterprise_attestation(&mut env).unwrap();
+        assert_eq!(formats(&mut env), vec!["mtc", "packed"]);
+        env.persist().set_attestation(AttestationId::Batch, batch.as_ref()).unwrap();
 
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
 
