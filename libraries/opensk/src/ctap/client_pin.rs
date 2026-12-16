@@ -1138,6 +1138,59 @@ mod test {
         );
     }
 
+    // Exercise authenticated SetPIN requests, including the protocol-specific IV.
+    fn check_set_pin_buffer(padded: &[u8], expected: CtapResult<()>) {
+        for protocol in [PinUvAuthProtocol::V1, PinUvAuthProtocol::V2] {
+            let mut env = TestEnv::default();
+            let (mut client, mut params) =
+                create_client_pin_and_parameters(protocol, ClientPinSubCommand::SetPin);
+            let secret = client
+                .get_shared_secret(protocol, params.key_agreement.clone().unwrap())
+                .unwrap();
+            let encrypted = secret.encrypt(&mut env, padded).unwrap();
+            params.pin_uv_auth_param = Some(secret.authenticate(&encrypted));
+            params.new_pin_enc = Some(encrypted);
+            params.pin_hash_enc = None;
+            let result = client.process_command(&mut env, params, DUMMY_CHANNEL);
+            assert_eq!(
+                result,
+                expected.map(|_| ResponseData::AuthenticatorClientPin(None))
+            );
+            assert_eq!(
+                env.persist().pin_hash().unwrap().is_some(),
+                expected.is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn test_set_pin_rejects_missing_padding_with_policy_violation() {
+        let policy = Err(Ctap2StatusCode::CTAP2_ERR_PIN_POLICY_VIOLATION);
+        check_set_pin_buffer(&[b'7'; 64], policy);
+        check_set_pin_buffer("é".repeat(32).as_bytes(), policy);
+    }
+
+    #[test]
+    fn test_set_pin_byte_boundaries() {
+        let mut ascii = [b'7'; 64];
+        ascii[63] = 0;
+        check_set_pin_buffer(&ascii, Ok(()));
+        // 31 two-byte characters, one ASCII character and a single padding byte.
+        let mut utf8 = "é".repeat(31).into_bytes();
+        utf8.extend_from_slice(&[b'7', 0]);
+        check_set_pin_buffer(&utf8, Ok(()));
+
+        // Stay block aligned so these exercise the decrypted size check.
+        for length in [48, 80] {
+            let mut malformed = vec![0; length];
+            malformed[..4].copy_from_slice(b"1234");
+            check_set_pin_buffer(
+                &malformed,
+                Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER),
+            );
+        }
+    }
+
     #[test]
     fn test_process_set_pin_v1() {
         test_helper_process_set_pin(PinUvAuthProtocol::V1);
