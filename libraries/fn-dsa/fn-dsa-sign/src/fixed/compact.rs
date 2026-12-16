@@ -56,6 +56,7 @@ impl CompactLane for Word {
 
 impl CompactLane for Limbs {
     #[cfg(all(
+        not(feature = "experimental_timing"),
         target_arch = "arm",
         target_os = "none",
         target_endian = "little",
@@ -97,7 +98,9 @@ fn shuffle<T: Lane>(t: &mut [T], reverse: bool) {
     let n = t.len();
     let next = |i: usize| {
         if reverse {
-            (i * 2 & (n - 1)) | (i / (n / 2))
+            // The supported FFT lengths and every recursive half are powers of two.
+            debug_assert!(n.is_power_of_two());
+            (i * 2 & (n - 1)) | (i >> (n / 2).trailing_zeros())
         } else {
             (i >> 1) | ((i & 1) * (n / 2))
         }

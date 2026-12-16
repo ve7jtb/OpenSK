@@ -1,6 +1,7 @@
 //! Public fixtures only. Keep L and D00, derive (-F+fL)/q as needed.
 use super::*;
 #[cfg(all(
+    not(feature = "experimental_timing"),
     target_arch = "arm",
     target_os = "none",
     target_endian = "little",
@@ -60,6 +61,7 @@ fn coefficient<const FAST: bool>(
     // so both partial products are signed 32x32. Restore the bias once
     // per span. Each accumulator is bounded by 1024 * 128 * 2^31.
     #[cfg(all(
+        not(feature = "experimental_timing"),
         target_arch = "arm",
         target_os = "none",
         target_endian = "little",
@@ -68,6 +70,7 @@ fn coefficient<const FAST: bool>(
     ))]
     use thumb2::dot;
     #[cfg(not(all(
+        not(feature = "experimental_timing"),
         target_arch = "arm",
         target_os = "none",
         target_endian = "little",
@@ -79,9 +82,16 @@ fn coefficient<const FAST: bool>(
         let mut lo = 0i64;
         let mut hi = 0i64;
         let mut sum = 0i32;
+        #[cfg(not(feature = "experimental_timing"))]
         let mut step = |a: i8, b: i64| {
             lo += i64::from(a) * i64::from((b as i32) ^ i32::MIN);
             hi += i64::from(a) * (b >> 32);
+            sum += i32::from(a);
+        };
+        #[cfg(feature = "experimental_timing")]
+        let mut step = |a: i8, b: i64| {
+            lo += short_signed(i16::from(a), (b as i32) ^ i32::MIN);
+            hi += short_signed(i16::from(a), (b >> 32) as i32);
             sum += i32::from(a);
         };
         // Walk the words forward and the bytes backward. The first
@@ -130,12 +140,31 @@ impl Factor {
     }
 }
 
+// The signed halfword times either half of b fits in i32, including
+// -32768 * 65535. Widen only after multiplying. For an unsigned
+// halfword the low product needs u32 and the high product fits i32.
+#[cfg(feature = "experimental_timing")]
+#[inline(always)]
+fn short_signed(a: i16, b: i32) -> i64 {
+    let a = i32::from(a);
+    i64::from(a * (b & 65535)) + (i64::from(a * (b >> 16)) << 16)
+}
+
+#[cfg(feature = "experimental_timing")]
+#[inline(always)]
+fn short_unsigned(a: u16, b: i32) -> i64 {
+    i64::from(u32::from(a) * (b as u32 & 65535)) + (i64::from(i32::from(a) * (b >> 16)) << 16)
+}
+
 // All three pairs of products fit in i64. Include the old low word
 // before testing parity, then check the high word after the rounding
 // carry. This preserves nearest-even rounding of every partial sum.
 #[inline(always)]
 fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> {
+    #[cfg(not(feature = "experimental_timing"))]
     let mul = |u: i32, v: i32| i64::from(h) * i64::from(u) + i64::from(z) * i64::from(v);
+    #[cfg(feature = "experimental_timing")]
+    let mul = |u: i32, v: i32| short_unsigned(h, u) + short_signed(z, v);
     let frac = mul(a.frac, b.frac);
     let mid = mul(a.mid, b.mid) + (frac >> 24) + i64::from(old as u32);
     let carry = ((frac as u32 & 0xff_ffff) + 0x7f_ffff + (mid as u32 & 1)) >> 24;
@@ -262,8 +291,22 @@ pub(super) fn div_q(v: i128) -> i128 {
     for _ in 0..8 {
         let u = (r << 16) | ((x >> 112) as u32);
         x <<= 16;
-        q = (q << 16) | u128::from(u / 12289);
-        r = u % 12289;
+        #[cfg(not(feature = "experimental_timing"))]
+        {
+            q = (q << 16) | u128::from(u / 12289);
+            r = u % 12289;
+        }
+        #[cfg(feature = "experimental_timing")]
+        {
+            // u < 12289 * 2^16. Flooring the reciprocal underestimates
+            // the digit by less than one before truncation.
+            let estimate =
+                (crate::fixed::timing::wide(u64::from(u), (1u64 << 32) / 12289) >> 32) as u32;
+            let rem = u - estimate * 12289;
+            let adjust = u32::from(rem >= 12289);
+            q = (q << 16) | u128::from(estimate + adjust);
+            r = rem - adjust * 12289;
+        }
     }
     let mag = (q + u128::from(r > 6144)) as i128;
     let sign = v >> 127;
@@ -401,5 +444,32 @@ fn partial_sum_matches_wide_rounding() {
             (next() as u16, next() as i16)
         };
         check(old, a >> (i % 16), b, h, z);
+    }
+}
+
+#[cfg(all(test, feature = "experimental_timing"))]
+#[test]
+fn short_products_match_signed_and_unsigned_extremes() {
+    // Exercise both interpretations of every 16-bit pattern, including
+    // negative low limbs, carry boundaries, and the most negative word.
+    for a in 0..=u16::MAX {
+        for b in [
+            i32::MIN,
+            i32::MIN + 65535,
+            -65537,
+            -65536,
+            -1,
+            0,
+            1,
+            65535,
+            65536,
+            i32::MAX,
+        ] {
+            assert_eq!(
+                short_signed(a as i16, b),
+                i64::from(a as i16) * i64::from(b)
+            );
+            assert_eq!(short_unsigned(a, b), i64::from(a) * i64::from(b));
+        }
     }
 }

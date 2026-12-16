@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check selected linked kernels and summarize public QEMU timing fixtures.
+"""Check linked Thumb-2 signing images and summarize public QEMU timing fixtures.
 
 This is an instruction regression check, not a constant-time certification.
 """
@@ -23,7 +23,7 @@ def inspect(image, objdump):
         [objdump, "-d", "--demangle", "--no-show-raw-insn", image], text=True
     )
     funcs = {}
-    ops = []
+    ops = funcs.setdefault("<unlabelled>", [])
     for line in asm.splitlines():
         if label := re.fullmatch(r"[0-9a-f]+ <(.+)>:", line):
             ops = funcs.setdefault(label[1], [])
@@ -43,10 +43,32 @@ def inspect(image, objdump):
         if bad:
             raise ValueError(f"{image} {kernel}: {sorted(bad)}")
         print(image.name, kernel, len(code), "static instructions, check passed")
-    # Include residual sites even if this fixture never executes them.
+    # Scan all instructions, including compiler helpers and shared SHAKE.
+    # The standalone signer has no key-generation or expansion code.
+    # Reject unknown sites, including predicated forms such as UDIVHI.
+    integrated = image.name.startswith("pipeline-")
+    excluded = {}
+    failures = []
     for name, code in funcs.items():
-        if "fn_dsa_sign::fixed::" in name and any(op in LONG for op in code):
-            print("  remaining long multiply or divide:", name)
+        for op in code:
+            if not op.startswith(tuple(LONG)):
+                continue
+            if name == "<usize as core::fmt::Display>::fmt":
+                scope = "integer formatting"
+            elif integrated and name.startswith("fn_dsa_kgen::"):
+                scope = "key generation"
+            elif integrated and name == "fn_dsa_comm::codec::modq_encode":
+                scope = "public key encoding"
+            elif (integrated and name == "fn_dsa_sign::fixed::expansion::spectrum"
+                  and op.startswith("udiv")):
+                scope = "public expansion indices"
+            else:
+                failures.append((name, op))
+                continue
+            excluded[scope] = excluded.get(scope, 0) + 1
+    if failures:
+        raise ValueError(f"{image}: {len(failures)} forbidden sites, first {failures[0]}")
+    print(image.name, "signing instruction check passed, exclusions:", excluded)
 
 
 def main():

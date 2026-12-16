@@ -95,7 +95,7 @@ fn spectrum(src: &[i8], tile: usize, out: &mut [Q32], column: &mut [Q32]) -> Res
         }
         for m in [2, 4, 8, 16] {
             let step = TILES / m;
-            let w = root(m + tile / (step * 2), false);
+            let w = root(m + (tile >> (step * 2).trailing_zeros()), false);
             for i in 0..step {
                 let a = load(column, i);
                 let t = complex_fraction(load(column, i + step), w)?;
@@ -114,9 +114,14 @@ fn spectrum(src: &[i8], tile: usize, out: &mut [Q32], column: &mut [Q32]) -> Res
     }
     let mut step = width / 2;
     while step > 0 {
-        let m = half / step;
+        // Every stage halves a power-of-two width.
+        debug_assert!(step.is_power_of_two());
+        let m = half >> step.trailing_zeros();
         for start in (0..width).step_by(2 * step) {
-            let w = root(m + (tile * width + start) / (2 * step), false);
+            let w = root(
+                m + ((tile * width + start) >> (2 * step).trailing_zeros()),
+                false,
+            );
             for i in start..start + step {
                 let a = load(out, i);
                 let t = complex_fraction(load(out, i + step), w)?;

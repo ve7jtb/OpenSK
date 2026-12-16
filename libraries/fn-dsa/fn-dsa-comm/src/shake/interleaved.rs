@@ -67,7 +67,23 @@ pub(super) fn prepare(state: &mut [u64; 25]) {
         *lane = lane.rotate_right(angle);
     }
     for lane in state {
-        *lane = split(*lane);
+        #[cfg(not(feature = "short_products"))]
+        {
+            *lane = split(*lane);
+        }
+        #[cfg(feature = "short_products")]
+        {
+            // LLVM may turn the final 16-bit exchange into UMULL.
+            // Keep the exchange on two independent 32-bit words.
+            let x = swap(*lane, 0x2222222222222222, 1);
+            let x = swap(x, 0x0c0c0c0c0c0c0c0c, 2);
+            let x = swap(x, 0x00f000f000f000f0, 4);
+            let x = swap(x, 0x0000ff000000ff00, 8);
+            let (a, b) = (x as u32, (x >> 32) as u32);
+            let lo = (a & 65535) | (b << 16);
+            let hi = (b & 0xffff0000) | (a >> 16);
+            *lane = u64::from(lo) | (u64::from(hi) << 32);
+        }
     }
 }
 

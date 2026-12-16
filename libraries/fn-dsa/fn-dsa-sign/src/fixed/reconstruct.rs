@@ -123,7 +123,13 @@ pub(super) fn four<T: Sample>(z: &[T], p: &[i8], k: usize) -> [i64; 4] {
         let mut sum = [0i64; 4];
         // 256 * 65535 * 128 fits in i32 even for unsigned hashes.
         const { assert!(core::mem::size_of::<T>() == 2) };
-        let block_len = if T::SIGNED { 508 } else { 256 };
+        // A power of two also avoids a compiler-generated long
+        // reciprocal multiply for the public chunk count.
+        let block_len = if T::SIGNED && !cfg!(feature = "experimental_timing") {
+            508
+        } else {
+            256
+        };
         for (block, zs) in z.rchunks(block_len).enumerate() {
             let ps = &p[block * block_len..];
             let mut acc = [0i32; 4];
@@ -190,7 +196,15 @@ pub(super) fn four<T: Sample>(z: &[T], p: &[i8], k: usize) -> [i64; 4] {
             } else {
                 i64::from(p[j - i])
             };
-            sum[j] += i64::from(z[k + i].into()) * v;
+            #[cfg(not(feature = "experimental_timing"))]
+            {
+                sum[j] += i64::from(z[k + i].into()) * v;
+            }
+            #[cfg(feature = "experimental_timing")]
+            {
+                // At most 65535 * 128, including the negated basis byte.
+                sum[j] += i64::from(Into::<i32>::into(z[k + i]) * v as i32);
+            }
         }
     }
     sum
@@ -235,7 +249,9 @@ pub fn reconstruct(
             valid &= bounded;
             let mask = -i64::from(bounded);
             let (x, y) = (x & mask, y & mask);
-            norm += (x * x + y * y) as u64;
+            // Masked coordinates are at most B_INF in magnitude.
+            const { assert!(2 * B_INF * B_INF <= i32::MAX) };
+            norm += (x as i32 * x as i32 + y as i32 * y as i32) as u64;
             s2[k + j] = y as i16;
         }
     }

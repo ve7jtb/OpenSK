@@ -37,7 +37,7 @@ repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
 experimental_fixed = []
-experimental_timing = ["experimental_fixed"]
+experimental_timing = ["experimental_fixed", "fn-dsa-comm/short_products"]
 stack_scratch = []
 default = ["small_context"]
 div_emu = ["no_avx2"]

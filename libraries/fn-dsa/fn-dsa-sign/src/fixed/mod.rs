@@ -194,14 +194,18 @@ fn mul(x: i128, y: i128) -> Result<i128, Error> {
     let (a, b) = (x.unsigned_abs(), y.unsigned_abs());
     let (ah, al) = (a >> 64, a as u64 as u128);
     let (bh, bl) = (b >> 64, b as u64 as u128);
-    let high = ah * bh;
+    #[cfg(feature = "experimental_timing")]
+    let product = |a: u128, b: u128| timing::wide(a as u64, b as u64);
+    #[cfg(not(feature = "experimental_timing"))]
+    let product = |a: u128, b: u128| a * b;
+    let high = product(ah, bh);
     if high >> 64 != 0 {
         return Err(Error::Overflow);
     }
-    let low = al * bl;
+    let low = product(al, bl);
     let q = ((high << 64) | (low >> 64))
-        .checked_add(ah * bl)
-        .and_then(|v| v.checked_add(al * bh))
+        .checked_add(product(ah, bl))
+        .and_then(|v| v.checked_add(product(al, bh)))
         .ok_or(Error::Overflow)?;
     let rounded = q
         .checked_add(increment(q, low as u64, 1 << 63))
@@ -237,8 +241,20 @@ fn complex((a, b): Pair, (c, d): Pair) -> Result<Pair, Error> {
 fn mul_fraction(x: i128, y: i128) -> i128 {
     debug_assert!(y.unsigned_abs() <= u128::from(u64::MAX));
     let mag = y.unsigned_abs() as u64;
+    #[cfg(not(feature = "experimental_timing"))]
     let low = u128::from(x as u64) * u128::from(mag);
+    #[cfg(feature = "experimental_timing")]
+    let low = timing::wide(x as u64, mag);
+    #[cfg(not(feature = "experimental_timing"))]
     let q = (x >> 64) * i128::from(mag) + (low >> 64) as i128;
+    #[cfg(feature = "experimental_timing")]
+    let q = {
+        // Reinterpret the upper word as unsigned, then subtract its
+        // sign correction modulo 2^128 before adding the low carry.
+        let hi = timing::wide((x >> 64) as u64, mag);
+        let correction = (u128::from(mag) << 64) & ((x >> 127) as u128);
+        hi.wrapping_sub(correction) as i128 + (low >> 64) as i128
+    };
     // At an exact half, only an odd floor rounds up.
     let q = q + i128::from(((low as u64) | (q as u64 & 1)) > 1 << 63);
     let mask = y >> 127;

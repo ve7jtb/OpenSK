@@ -78,7 +78,7 @@ fn square(z: i32, frac: i128, frac_sq: i128) -> u128 {
 // multiply in one u64. Dropping the low 48 bits costs < 2^-15 in
 // the quotient, and flooring the reciprocal costs < 2^-16. The
 // estimate is never high and needs at most one exact correction.
-fn reduce(x: i128) -> (u32, u64) {
+pub(super) fn reduce(x: i128) -> (u32, u64) {
     const RECIP: u64 = ((1i128 << 88) / LN2) as u64;
     debug_assert!((0..1i128 << 72).contains(&x));
     #[cfg(not(feature = "experimental_timing"))]

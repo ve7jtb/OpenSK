@@ -247,7 +247,10 @@ impl<const CACHE: bool> Node<'_, CACHE> {
         // 1..=i64::MAX. The sum fits u64 and 2xy fits u128.
         let sum = x + y;
         if harmonic {
+            #[cfg(not(feature = "experimental_timing"))]
             let product = 2 * u128::from(x) * u128::from(y);
+            #[cfg(feature = "experimental_timing")]
+            let product = crate::fixed::timing::wide(x, y) << 1;
             if CACHE {
                 fixed_quotient(product, sum)
             } else {

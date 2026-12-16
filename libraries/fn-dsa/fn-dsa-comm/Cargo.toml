@@ -36,6 +36,7 @@ license = "Unlicense"
 repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
+short_products = []
 progress = ["dep:spin"]
 default = []
 no_avx2 = []

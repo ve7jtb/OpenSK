@@ -68,18 +68,38 @@ impl Sampler {
         if x < 0 {
             return Err(Error::InvalidSigma);
         }
-        let mut r = x;
-        let mut shift = 0;
-        // Valid proposals have small bounded exponents. Avoid wide integer division.
-        while r >= LN2 {
-            r -= LN2;
-            shift += 1;
-        }
+        // The legacy sampler shares this binary. Use the same exact
+        // reduction for its bounded exponents to avoid an implicit
+        // long product when LLVM folds the subtraction loop.
+        #[cfg(feature = "experimental_timing")]
+        let (shift, r) = scheduled::reduce(x);
+        #[cfg(not(feature = "experimental_timing"))]
+        let (shift, r) = {
+            let mut r = x;
+            let mut shift = 0;
+            // Valid proposals have small bounded exponents. Avoid wide integer division.
+            while r >= LN2 {
+                r -= LN2;
+                shift += 1;
+            }
+            (shift, r)
+        };
         let mut y = EXP[0] as u128;
         for &c in &EXP[1..] {
-            y = c as u128 - ((y * r as u128) >> 64);
+            #[cfg(not(feature = "experimental_timing"))]
+            {
+                y = c as u128 - ((y * r as u128) >> 64);
+            }
+            #[cfg(feature = "experimental_timing")]
+            {
+                y = c as u128 - (super::timing::wide(y as u64, r as u64) >> 64);
+            }
         }
+        #[cfg(not(feature = "experimental_timing"))]
         let p = (y * scale as u128) >> 64;
+        #[cfg(feature = "experimental_timing")]
+        let p = (super::timing::wide(y as u64, scale as u64) >> 64)
+            + (y & ((scale as u128 >> 64).wrapping_neg()));
         let threshold = ((p << 1).saturating_sub(1) >> shift.min(63)) as u64;
         for t in threshold.to_be_bytes() {
             let mut b = [0];
@@ -106,7 +126,11 @@ impl Sampler {
             let (z0, b) = self.source.gaussian0();
             let z = b + (2 * b - 1) * z0;
             let delta = (i128::from(z) << 64) - frac;
+            #[cfg(not(feature = "experimental_timing"))]
             let x = mul(mul(delta, delta)?, dss)? - i128::from(z0 * z0) * INV_TWO_SIGMA0_SQ;
+            #[cfg(feature = "experimental_timing")]
+            let x = mul(mul(delta, delta)?, dss)?
+                - super::timing::wide((z0 * z0) as u64, INV_TWO_SIGMA0_SQ as u64) as i128;
             if self.accept(x, scale)? {
                 return i32::try_from(floor + i128::from(z)).map_err(|_| Error::Overflow);
             }
