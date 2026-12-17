@@ -758,7 +758,7 @@ fn build_signing_key_att_obj<E: Env>(
     let mut sig_data = inner_auth_data.clone();
     sig_data.extend_from_slice(client_data_hash);
 
-    let (fmt, att_stmt) = match resolved_format {
+    let (fmt, mut att_stmt) = match resolved_format {
         SelectedAttestationFormat::NoneFormat => (
             String::from("none"),
             PackedAttestationStatement {
@@ -891,6 +891,7 @@ fn build_signing_key_att_obj<E: Env>(
         },
     };
 
+    att_stmt.sig = env.response_signature(att_stmt.alg, None, att_stmt.sig);
     let att_obj_int = cbor_map! {
         1 => fmt,
         2 => inner_auth_data,
@@ -1360,7 +1361,7 @@ pub fn process_preview_sign_7<E: Env>(
         });
         return Ok(PreviewSignProcessedOutput {
             signed_output: Some(cbor_map! {
-                KEY_SIG => sig,
+                KEY_SIG => env.response_signature(chosen_alg, None, sig),
             }),
             unsigned_output,
         });
@@ -1744,7 +1745,7 @@ pub fn process_preview_sign_4<E: Env>(
 
         return Ok(PreviewSignProcessedOutput {
             signed_output: Some(cbor_map! {
-                KEY_SIG => sig,
+                KEY_SIG => env.response_signature(chosen_alg, None, sig),
             }),
             unsigned_output: None,
         });

@@ -1620,7 +1620,7 @@ impl<E: Env> CtapState<E> {
         };
         let attestation_statement = PackedAttestationStatement {
             alg,
-            sig: signature,
+            sig: env.response_signature(alg, None, signature),
             x5c,
             ecdaa_key_id: None,
             pub_key,
@@ -1767,6 +1767,11 @@ impl<E: Env> CtapState<E> {
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
         let signature = private_key.sign_and_encode(env.rng(), &signature_data)?;
+        let signature = env.response_signature(
+            private_key.signature_algorithm() as i64,
+            auth_data.get(..32),
+            signature,
+        );
 
         let cred_desc = PublicKeyCredentialDescriptor {
             key_type: PublicKeyCredentialType::PublicKey,

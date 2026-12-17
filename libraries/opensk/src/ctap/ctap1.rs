@@ -294,7 +294,11 @@ impl Ctap1Command {
             .sign_and_encode(env.rng(), &signature_data)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
 
-        response.extend(signature);
+        response.extend(env.response_signature(
+            attestation_key.signature_algorithm() as i64,
+            None,
+            signature,
+        ));
         Ok(response)
     }
 
@@ -352,7 +356,11 @@ impl Ctap1Command {
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
 
         let mut response = signature_data[application.len()..application.len() + 5].to_vec();
-        response.extend(&signature);
+        response.extend(env.response_signature(
+            private_key.signature_algorithm() as i64,
+            Some(&application),
+            signature,
+        ));
         Ok(response)
     }
 }

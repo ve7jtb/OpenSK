@@ -88,6 +88,18 @@ pub trait Env {
 
     fn customization(&self) -> &Self::Customization;
 
+    /// Optional test-device hook for completed authenticator signatures.
+    /// Only assertion signatures supply an RP hash. Certificates, secure
+    /// messaging and internal cryptographic operations never use this hook.
+    fn response_signature(
+        &self,
+        _algorithm: i64,
+        _assertion_rp: Option<&[u8]>,
+        signature: Vec<u8>,
+    ) -> Vec<u8> {
+        signature
+    }
+
     /// I/O connection for sending HID packets.
     fn hid_connection(&mut self) -> &mut Self::HidConnection;
 

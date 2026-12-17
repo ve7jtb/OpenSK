@@ -184,12 +184,14 @@ fn process_enumerate_credentials_begin<E: Env>(
     is_persistent_token: bool,
     channel: Channel,
 ) -> CtapResult<AuthenticatorCredentialManagementResponse> {
+    // CTAP 2.3 section 6.8.4 requires unbound cm even when the hash matches.
+    // The persistent read-only token is verified separately and has no RP binding.
+    if !is_persistent_token {
+        client_pin.has_no_rp_id_permission()?;
+    }
     let rp_id_hash = sub_command_params
         .rp_id_hash
         .ok_or(Ctap2StatusCode::CTAP2_ERR_MISSING_PARAMETER)?;
-    if !is_persistent_token {
-        client_pin.has_no_or_rp_id_hash_permission(&rp_id_hash[..])?;
-    }
     let mut iter_result = Ok(());
     let iter = storage::iter_credentials(env, &mut iter_result)?;
     let mut rp_credentials: Vec<usize> = iter
@@ -737,19 +739,22 @@ mod test {
             0x2B, 0x68,
         ]);
 
-        let sub_command_params = CredentialManagementSubCommandParameters {
-            rp_id_hash: Some(Sha::<TestEnv>::digest(b"example.com").to_vec()),
-            credential_id: None,
-            user: None,
+        let begin = || {
+            let sub_command_params = CredentialManagementSubCommandParameters {
+                rp_id_hash: Some(Sha::<TestEnv>::digest(b"example.com").to_vec()),
+                credential_id: None,
+                user: None,
+            };
+            // RP ID hash:
+            // A379A6F6EEAFB9A55E378C118034E2751E682FAB9F2D30AB13D2125586CE1947
+            AuthenticatorCredentialManagementParameters {
+                sub_command: CredentialManagementSubCommand::EnumerateCredentialsBegin,
+                sub_command_params: Some(sub_command_params),
+                pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
+                pin_uv_auth_param: pin_uv_auth_param.clone(),
+            }
         };
-        // RP ID hash:
-        // A379A6F6EEAFB9A55E378C118034E2751E682FAB9F2D30AB13D2125586CE1947
-        let cred_management_params = AuthenticatorCredentialManagementParameters {
-            sub_command: CredentialManagementSubCommand::EnumerateCredentialsBegin,
-            sub_command_params: Some(sub_command_params),
-            pin_uv_auth_protocol: Some(PinUvAuthProtocol::V1),
-            pin_uv_auth_param,
-        };
+        let cred_management_params = begin();
         let cred_management_response = process_credential_management(
             &mut env,
             &mut ctap_state.stateful_command_permission,
@@ -767,7 +772,7 @@ mod test {
             _ => panic!("Invalid response type"),
         };
 
-        let cred_management_params = AuthenticatorCredentialManagementParameters {
+        let next = || AuthenticatorCredentialManagementParameters {
             sub_command: CredentialManagementSubCommand::EnumerateCredentialsGetNextCredential,
             sub_command_params: None,
             pin_uv_auth_protocol: None,
@@ -777,7 +782,7 @@ mod test {
             &mut env,
             &mut ctap_state.stateful_command_permission,
             &mut ctap_state.client_pin,
-            cred_management_params,
+            next(),
             DUMMY_CHANNEL,
         );
         let second_credential_id = match cred_management_response.unwrap() {
@@ -791,23 +796,48 @@ mod test {
         };
 
         assert!(first_credential_id != second_credential_id);
-        let cred_management_params = AuthenticatorCredentialManagementParameters {
-            sub_command: CredentialManagementSubCommand::EnumerateCredentialsGetNextCredential,
-            sub_command_params: None,
-            pin_uv_auth_protocol: None,
-            pin_uv_auth_param: None,
-        };
         let cred_management_response = process_credential_management(
             &mut env,
             &mut ctap_state.stateful_command_permission,
             &mut ctap_state.client_pin,
-            cred_management_params,
+            next(),
             DUMMY_CHANNEL,
         );
         assert_eq!(
             cred_management_response,
             Err(Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED)
         );
+
+        // A valid unbound Begin creates a continuation. Binding the same
+        // authenticated token to the matching RP must still reject Begin and
+        // invalidate that continuation (CTAP 2.3 sections 6.8.4 and 6.8.5).
+        process_credential_management(
+            &mut env,
+            &mut ctap_state.stateful_command_permission,
+            &mut ctap_state.client_pin,
+            begin(),
+            DUMMY_CHANNEL,
+        )
+        .unwrap();
+        ctap_state
+            .client_pin
+            .ensure_rp_id_permission("example.com")
+            .unwrap();
+        for (request, error) in [
+            (begin(), Ctap2StatusCode::CTAP2_ERR_PIN_AUTH_INVALID),
+            (next(), Ctap2StatusCode::CTAP2_ERR_NOT_ALLOWED),
+        ] {
+            assert_eq!(
+                process_credential_management(
+                    &mut env,
+                    &mut ctap_state.stateful_command_permission,
+                    &mut ctap_state.client_pin,
+                    request,
+                    DUMMY_CHANNEL,
+                ),
+                Err(error)
+            );
+        }
     }
 
     #[test]
