@@ -371,17 +371,22 @@ impl Sampler {
         mu: i128,
         inv: i128,
     ) -> Result<i32, Error> {
-        if !(INV_SIGMA0..ONE).contains(&inv) {
-            return Err(Error::InvalidSigma);
-        }
-        // min_sigma > 1, so inv == 1 cannot pass the scale check.
-        // Positive, bounded operands allow the same straight-line product
-        // as the proposal loop without generic signed overflow handling.
-        let scale = product(self.min_sigma as u128, inv as u64) as i128;
-        if scale > ONE {
-            return Err(Error::InvalidSigma);
-        }
-        let q = product(inv as u128, inv as u64);
+        // Reject invalid widths after the complete signing schedule.
+        // Use a valid dummy width before narrowing and squaring. The
+        // upper endpoints are the last inv rounding min_sigma*inv to
+        // at most ONE, independently checked by the boundary test.
+        let last = if self.n == 512 {
+            14435950560918633889i128
+        } else {
+            14208598548191246714i128
+        };
+        let bad = (inv < INV_SIGMA0) | (inv > last);
+        self.invalid_sigma |= bad;
+        self.exhausted |= bad;
+        let mask = core::hint::black_box(0u64.wrapping_sub(bad as u64));
+        let inv = (inv as u64) ^ (mask & ((inv as u64) ^ INV_SIGMA0 as u64));
+        let scale = product(self.min_sigma as u128, inv) as i128;
+        let q = product(inv as u128, inv);
         let dss = ((q >> 1) + ((q >> 1) & q & 1)) as u64;
         fn_dsa_comm::progress();
         let frac = mu & (ONE - 1);
@@ -446,13 +451,104 @@ impl Sampler {
             }
         }
         self.exhausted |= found == 0;
-        i32::try_from((mu >> 64) + i128::from(chosen)).map_err(|_| Error::Overflow)
+        let sample = (mu >> 64) + i128::from(chosen);
+        let bad = sample != i128::from(sample as i32);
+        self.overflow |= bad;
+        self.exhausted |= bad;
+        Ok((sample as i32) & !(-i32::from(bad)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_width_consumes_full_schedule() {
+        for n in [512, 1024] {
+            let mut reference = Sampler::scheduled(n, &[1; 40], 0).unwrap();
+            let last = (u128::MAX / reference.min_sigma as u128) as i128;
+            let last = last + i128::from(mul(reference.min_sigma, last + 1).unwrap() <= ONE);
+            reference.next_bytes(&mut [0; 64 * 18]);
+            let mut expected = [0; 32];
+            reference.next_bytes(&mut expected);
+            for inv in [
+                i128::MIN,
+                INV_SIGMA0 - 1,
+                INV_SIGMA0,
+                last,
+                last + 1,
+                ONE,
+                i128::MAX,
+            ] {
+                let mut s = Sampler::scheduled(n, &[1; 40], 0).unwrap();
+                s.scheduled_sample(0, inv).unwrap();
+                assert_eq!(s.invalid_sigma, !(INV_SIGMA0..=last).contains(&inv));
+                assert_eq!(s.exhausted, s.invalid_sigma);
+                let mut tail = [0; 32];
+                s.next_bytes(&mut tail);
+                assert_eq!(tail, expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired host timing screen, run alone in release"]
+    fn paired_width_timing() {
+        extern crate std;
+        use std::{hint::black_box, time::Instant};
+        for n in [512, 1024] {
+            let mut s = Sampler::scheduled(n, &[83; 40], 0).unwrap();
+            let mut state = 0x91234657u32;
+            let (mut mean, mut m2) = (0f64, 0f64);
+            for i in 0..101000 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let mut ns = [0.; 2];
+                for j in 0..2 {
+                    let class = j ^ (state as usize & 1);
+                    let width = black_box([INV_SIGMA0, 11 * ONE / 16][class]);
+                    let now = Instant::now();
+                    let v = s.draw::<16, false>(black_box(0), width).unwrap();
+                    black_box(v);
+                    ns[class] = now.elapsed().as_nanos() as f64;
+                }
+                if i >= 1000 {
+                    let d = ns[0] - ns[1];
+                    let delta = d - mean;
+                    mean += delta / (i - 999) as f64;
+                    m2 += delta * (d - mean);
+                }
+            }
+            assert!(!s.exhausted);
+            std::println!(
+                "n={n} pairs=100000 mean_ns={mean:.2} paired_t={:.3}",
+                mean / (m2 / 99999. / 100000.).sqrt()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "held-out minimum-width parameter screen, run in release"]
+    fn held_out_histograms() {
+        extern crate std;
+        for n in [512, 1024] {
+            let mut bins = [0u32; 38];
+            for batch in 0..16u8 {
+                let mut seed = [0xacu8; 40];
+                seed[..2].copy_from_slice(&(n as u16).to_le_bytes());
+                seed[2] = batch;
+                let mut s = Sampler::scheduled(n, &seed, 0).unwrap();
+                for _ in 0..100000 {
+                    let value = s.draw::<16, false>(0, INV_SIGMA0).unwrap();
+                    bins[(value + 18) as usize] += 1;
+                }
+                assert!(!s.exhausted);
+            }
+            std::println!("bins {n} 0 {INV_SIGMA0} {bins:?}");
+        }
+    }
+
     #[test]
     fn compact_threshold_boundaries() {
         for shift in 0..64 {

@@ -140,9 +140,15 @@ pub fn sign(
     t.as_flattened_mut().zeroize();
     hm.zeroize();
     z1.zeroize();
-    if result.is_err() {
-        sig.zeroize();
+    // Visit every byte on success and failure. Volatile writes keep
+    // the failure wipe observable even when the caller discards sig.
+    let keep = core::hint::black_box(0u8.wrapping_sub(result.is_ok() as u8));
+    for byte in sig {
+        let value = *byte & keep;
+        // SAFETY: byte is an exclusive reference to initialized storage.
+        unsafe { core::ptr::write_volatile(byte, value) };
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     result
 }
 
@@ -160,6 +166,8 @@ pub(in crate::fixed) fn attempts(
 ) -> Result<(), Error> {
     let n = hm.len();
     let mut found = false;
+    let mut invalid_sigma = false;
+    let mut overflow = false;
     for counter in 0..attempt_count(n) {
         // Borrow the sampler inside its Result to avoid a second
         // sampler-sized return slot in the enclosing attempt frame.
@@ -169,10 +177,12 @@ pub(in crate::fixed) fn attempts(
         s.next_bytes(&mut nonce);
         let filled = point(&nonce, mu, hm);
         sample_into_work(s, basis[0], Source::Cached(key, basis[2]), hm, z1, t)?;
-        let (z0, s2) = compact_left(t)?;
+        let (z0, s2) = compact_left_checked(t, &mut s.overflow);
+        invalid_sigma |= s.invalid_sigma;
+        overflow |= s.overflow;
         let short = super::super::reconstruct(basis, [z0, z1], hm, s2)?;
         let fits = pack(s2, z1, sig.len() - 41);
-        let valid = filled & !s.exhausted & short & fits;
+        let valid = filled & !s.exhausted & !s.overflow & short & fits;
         // Test builds can force rejection, never force acceptance.
         #[cfg(test)]
         let valid = valid & allow(counter);
@@ -185,7 +195,12 @@ pub(in crate::fixed) fn attempts(
         );
         found |= valid;
     }
-    if found {
+    // Never release another attempt's signature after a numeric fault.
+    if invalid_sigma {
+        Err(Error::InvalidSigma)
+    } else if overflow {
+        Err(Error::Overflow)
+    } else if found {
         Ok(())
     } else {
         Err(Error::RetryLimit)
@@ -196,6 +211,61 @@ pub(in crate::fixed) fn attempts(
 mod tests {
     use super::*;
     use alloc::vec;
+    #[test]
+    fn invalid_width_finishes_every_attempt_and_wipes() {
+        for n in [512usize, 1024] {
+            let mut work = vec![[1; 4]; n];
+            let mut hm = vec![1; n];
+            let mut z1 = vec![1; n];
+            let f = vec![0; n];
+            let mut key = vec![0; stream::words(n).unwrap()];
+            // Positive diagonal with an out-of-domain normalized width.
+            key[n..].fill(6000i64 << 40);
+            let mut sig = vec![0xa5; crate::signature_size(n.trailing_zeros())];
+            let mut seen = 0;
+            assert_eq!(
+                attempts(
+                    [&f; 4],
+                    &key,
+                    &[4; 64],
+                    &[9; 40],
+                    &mut sig,
+                    &mut work,
+                    &mut hm,
+                    &mut z1,
+                    &mut |counter| {
+                        assert_eq!(counter, seen);
+                        seen += 1;
+                        true
+                    }
+                ),
+                Err(Error::InvalidSigma)
+            );
+            assert_eq!(seen, attempt_count(n));
+            assert_eq!(
+                sign(
+                    [&f; 4],
+                    &key,
+                    &[4; 64],
+                    &[9; 40],
+                    &mut sig,
+                    Reused {
+                        work: &mut work,
+                        point: &mut hm,
+                        z1: &mut z1
+                    }
+                ),
+                Err(Error::InvalidSigma)
+            );
+            assert!(sig.iter().all(|&x| x == 0));
+            assert!(
+                hm.iter().all(|&x| x == 0)
+                    && z1.iter().all(|&x| x == 0)
+                    && work.as_flattened().iter().all(|&x| x == 0)
+            );
+        }
+    }
+
     #[test]
     fn point_pack_and_selection() {
         for n in [512usize, 1024] {

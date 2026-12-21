@@ -57,6 +57,42 @@ const Q: u32 = 12289;
 const MOD_SMALL_BL: [usize; 11] = [ 1, 1, 2, 3,  4,  8, 14, 27,  53, 104, 207 ];
 const MOD_LARGE_BL: [usize; 10] = [ 1, 2, 3, 6, 11, 21, 40, 78, 155, 308 ];
 
+
+// RNS conversion subtracts 2^(31*limbs) for negative coefficients.
+// Each row is indexed by a public prime, including the extra NTT prime.
+#[cfg(feature = "experimental_compact")]
+const fn correction_rows() -> [u32; OFFSETS[11]] {
+    let mut table = [0; OFFSETS[11]];
+    let mut d = 1;
+    while d <= 10 {
+        let mut i = 0;
+        while i < OFFSETS[d+1] - OFFSETS[d] {
+            let m = PRIMES[i];
+            let mut x = (m.R2 + (m.p & (m.R2 & 1).wrapping_neg())) >> 1;
+            let mut e = MOD_SMALL_BL[d];
+            let mut v = 1;
+            while e != 0 {
+                if e & 1 != 0 {
+                    v = mp_mmul_const(v, x, m.p, m.p0i);
+                }
+                e >>= 1;
+                x = mp_mmul_const(x, x, m.p, m.p0i);
+            }
+            table[OFFSETS[d]+i] = v;
+            i += 1;
+        }
+        d += 1;
+    }
+    table
+}
+
+#[cfg(feature = "experimental_compact")]
+// Row d covers the union of prime indices used for lifting from d,
+// rebuilding at d, and descending to d+1. The last row is lift-only.
+const OFFSETS: [usize; 12] = [0, 0, 2, 5, 11, 22, 43, 83, 161, 316, 624, 932];
+#[cfg(feature = "experimental_compact")]
+static CORRECTIONS: [u32; OFFSETS[11]] = correction_rows();
+
 // Minimum depth for which intermediate (f,g) values are saved.
 const MIN_SAVE_FG: [u32; 11] = [ 0, 0, 1, 2, 2, 2, 2, 2, 3, 3, 4 ];
 
@@ -120,27 +156,96 @@ pub(crate) fn solve_NTRU(logn: u32,
     return true;
 }
 
+#[cfg_attr(feature = "experimental_compact", inline(never))]
 fn in_range(coeffs: &[u32]) -> bool {
-    coeffs.iter().all(|&x| (-127..=127).contains(&(x as i32)))
+    // x is in [-127,127] exactly when both x+127 and x+128 fit
+    // in a byte. Keep both words so wraparound cannot hide an error.
+    let mut bits = 0u32;
+    for &x in coeffs {
+        bits |= x.wrapping_add(127) | x.wrapping_add(128);
+    }
+    bits < 256
+}
+
+#[cfg(test)]
+#[test]
+fn range_includes_both_endpoints() {
+    for x in [i32::MIN, -129, -128, -127, 0, 127, 128, 129, i32::MAX] {
+        for pos in 0..9 {
+            let mut values = [0u32; 9];
+            values[pos] = x as u32;
+            assert_eq!(in_range(&values), (-127..=127).contains(&x));
+        }
+    }
+}
+
+#[cfg(feature = "experimental_compact")]
+#[inline(never)]
+fn prepare_compact(logn: u32, f: &[i8], g: &[i8], depth: u32, words: &mut [u32]) -> usize {
+    let len = MOD_SMALL_BL[(depth + 1) as usize] << (logn - depth - 1);
+    // After the last deep pair is consumed, reuse the tail for
+    // one shallow RNS+NTT pair. The deeper solution stays at the
+    // front. Slice boundaries keep the cache out of the transform,
+    // reconstruction and reduction workspaces until its final use.
+    const CACHE_DEPTH: u32 = 2;
+    let first = save_depth(logn, words.len()) - 1;
+    if (CACHE_DEPTH..=first).contains(&depth) {
+        let count = MOD_SMALL_BL[CACHE_DEPTH as usize] << (logn + 1 - CACHE_DEPTH);
+        let end = words.len() - count;
+        if depth == first {
+            make_fg_intermediate(logn, f, g, CACHE_DEPTH, &mut words[len..]);
+            words.copy_within(len..len + count, end);
+        } else {
+            words.copy_within(end.., len);
+        }
+        let limit = if depth == CACHE_DEPTH { words.len() } else { end };
+        let active = &mut words[..limit];
+        for d in CACHE_DEPTH..depth {
+            make_fg_step(logn, d, &mut active[len..]);
+        }
+        limit
+    } else {
+        prepare_intermediate(logn, f, g, depth, words);
+        words.len()
+    }
 }
 
 // Leave unreduced F and the numerator and denominator in the first
 // three n-word buffers. The caller can now release the f and g storage.
 #[cfg(feature = "experimental_compact")]
+#[inline(always)]
 pub(crate) fn lift_compact(logn: u32, f: &[i8], g: &[i8], words: &mut [u32]) -> bool {
     assert!(matches!(logn, 9 | 10));
     let n = 1usize << logn;
-    assert_eq!(words.len(), 7 * n / 2);
-    if !solve_NTRU_deepest(logn, f, g, words) {
-        return false;
-    }
+    assert!(words.len() == 7 * n / 2);
+    // Keep the saved (f,g) levels intact. Only the F prefix feeds the
+    // next lift. Substitute zero there after any failed reduction.
+    let mut valid = solve_NTRU_deepest(logn, f, g, words);
     for depth in (1..logn).rev() {
         fn_dsa_comm::progress();
-        if !solve_NTRU_intermediate(logn, f, g, depth, words, &mut []) {
-            return false;
-        }
+        let len = MOD_SMALL_BL[(depth + 1) as usize] << (logn - depth - 1);
+        mask_prefix(&mut words[..len], valid);
+        let limit = prepare_compact(logn, f, g, depth, words);
+        let active = &mut words[..limit];
+        rebuild_intermediate(logn, depth, active);
+        valid &= reduce_intermediate(logn, f, depth, active, &mut []);
     }
-    lift(logn, f, g, &mut words[..3*n])
+    mask_prefix(&mut words[..n / 2], valid);
+    valid &= lift(logn, f, g, words);
+    // Rejected candidates use F=0, numerator=0 and denominator=1
+    // (constant polynomial). Never let this dummy solution be accepted.
+    mask_prefix(&mut words[..3*n], valid);
+    words[2*n] |= u32::from(!valid);
+    valid
+}
+
+#[cfg(feature = "experimental_compact")]
+#[inline(never)]
+fn mask_prefix(words: &mut [u32], valid: bool) {
+    let mask = core::hint::black_box(0u32.wrapping_sub(u32::from(valid)));
+    for x in words {
+        *x &= mask;
+    }
 }
 
 // Solving the NTRU equation, deepest level.
@@ -185,38 +290,31 @@ fn solve_NTRU_deepest(logn: u32,
     let (fp, gp) = fgp.split_at_mut(slen);
 
     // Apply the binary GCD to get (F, G).
-    if zint_bezout(Gp, Fp, fp, gp, t1) != 0xFFFFFFFF {
-        // Resultants are not coprime to each other; we reject that case
-        // (note: we also reject the case where the GCD is exactly q = 12289,
-        // even though that case could be handled.
-        return false;
-    }
-
-    // Multiply the obtained (F,G) by q to get a solution f*G - g*F = q.
-    // We only multiply F since G is dropped.
-    if zint_mul_small(Fp, Q) != 0 {
-        // If the multiplication overflows, we reject.
-        return false;
-    }
-
-    true
+    // A non-coprime resultant or an overflow invalidates the solution.
+    // Always multiply F (G is dropped), even on a failed Bezout test.
+    let coprime = zint_bezout(Gp, Fp, fp, gp, t1) == u32::MAX;
+    let carry = zint_mul_small(Fp, Q);
+    coprime & (carry == 0)
 }
 
 // Solving the NTRU equation, intermediate level.
+#[cfg_attr(feature = "experimental_compact", inline(always))]
 fn solve_NTRU_intermediate(logn_top: u32,
     f: &[i8], g: &[i8], depth: u32,
     tmp_u32: &mut [u32], tmp_fxr: &mut [FXR]) -> bool
 {
-    let logn = logn_top - depth;
-    let n = 1usize << logn;
-    let hn = n >> 1;
+    // Release the reconstruction frame before allocating the reduction
+    // temporaries. The intermediate polynomials stay in caller scratch.
+    prepare_intermediate(logn_top, f, g, depth, tmp_u32);
+    rebuild_intermediate(logn_top, depth, tmp_u32);
+    reduce_intermediate(logn_top, f, depth, tmp_u32, tmp_fxr)
+}
 
-    // slen   size for (f,g) at this level (and also output (F,G))
-    // llen   size for unreduced F at this level
-    // tlen   size for F from the deeper level
-    // Note: we always have llen >= tlen
+#[cfg_attr(feature = "experimental_compact", inline(never))]
+fn prepare_intermediate(logn_top: u32, f: &[i8], g: &[i8], depth: u32, tmp_u32: &mut [u32]) {
+    let n = 1usize << (logn_top - depth);
+    let hn = n >> 1;
     let slen = MOD_SMALL_BL[depth as usize];
-    let llen = MOD_LARGE_BL[depth as usize];
     let tlen = MOD_SMALL_BL[(depth + 1) as usize];
 
     // Input layout:
@@ -237,6 +335,16 @@ fn solve_NTRU_intermediate(logn_top: u32,
         }
         tmp_u32.copy_within(sav_off..(sav_off + 2 * slen * n), tlen * hn);
     }
+}
+
+#[cfg_attr(feature = "experimental_compact", inline(never))]
+fn rebuild_intermediate(logn_top: u32, depth: u32, tmp_u32: &mut [u32]) {
+    let logn = logn_top - depth;
+    let n = 1usize << logn;
+    let hn = n >> 1;
+    let slen = MOD_SMALL_BL[depth as usize];
+    let llen = MOD_LARGE_BL[depth as usize];
+    let tlen = MOD_SMALL_BL[(depth + 1) as usize];
 
     // Current layout:
     //   Fd   F from deeper level (tlen * hn)
@@ -262,6 +370,11 @@ fn solve_NTRU_intermediate(logn_top: u32,
             let p = PRIMES[i].p;
             let p0i = PRIMES[i].p0i;
             let R2 = PRIMES[i].R2;
+            #[cfg(feature = "experimental_compact")]
+            let Rx = CORRECTIONS[OFFSETS[depth as usize + 1] + i];
+            #[cfg(feature = "experimental_compact")]
+            debug_assert_eq!(Rx, mp_Rx31(tlen as u32, p, p0i, R2));
+            #[cfg(not(feature = "experimental_compact"))]
             let Rx = mp_Rx31(tlen as u32, p, p0i, R2);
             let kt = i * n + hn;
             for j in 0..hn {
@@ -298,12 +411,15 @@ fn solve_NTRU_intermediate(logn_top: u32,
                 let (igm, work) = work.split_at_mut(n);
                 let (gx, _) = work.split_at_mut(n);
 
-                mp_mkgmigm(logn, PRIMES[i].g, PRIMES[i].ig, p, p0i, gm, igm);
+                let (gm, igm) = reduction_roots(logn, i, gm, igm);
                 if i < slen {
                     gx.copy_from_slice(&gt[(i * n)..((i + 1) * n)]);
                     mp_iNTT(logn, &mut ft[(i * n)..((i + 1) * n)], igm, p, p0i);
                     mp_iNTT(logn, &mut gt[(i * n)..((i + 1) * n)], igm, p, p0i);
                 } else {
+                    #[cfg(feature = "experimental_compact")]
+                    let Rx = CORRECTIONS[OFFSETS[depth as usize] + i];
+                    #[cfg(not(feature = "experimental_compact"))]
                     let Rx = mp_Rx31(slen as u32, p, p0i, R2);
                     for j in 0..n {
                         gx[j] = zint_mod_small_signed(
@@ -346,6 +462,20 @@ fn solve_NTRU_intermediate(logn_top: u32,
         // Ft is in RNS, we want it in plain representation.
         zint_rebuild_CRT(Ft, llen, n, 1, true, work);
     }
+}
+
+#[cfg_attr(feature = "experimental_compact", inline(never))]
+fn reduce_intermediate(logn_top: u32, f: &[i8], depth: u32,
+    tmp_u32: &mut [u32], tmp_fxr: &mut [FXR]) -> bool
+{
+    #[cfg(feature = "experimental_compact")]
+    // The compact caller may have reserved the tail for a shallow pair.
+    let min_sav = save_depth(logn_top, 7 << (logn_top - 1));
+    let logn = logn_top - depth;
+    let n = 1usize << logn;
+    let slen = MOD_SMALL_BL[depth as usize];
+    let llen = MOD_LARGE_BL[depth as usize];
+    let mut mismatch = 0u32;
 
     // Current memory layout:
     //   Ft   F from this level (unreduced) (llen * n) (plain)
@@ -498,17 +628,47 @@ fn solve_NTRU_intermediate(logn_top: u32,
         // If we use poly_sub_scaled_ntt(), then we convert f to NTT.
         if use_sub_ntt {
             let (gm, tn) = t2.split_at_mut(n);
+            #[inline(never)]
+            fn setup(
+                logn: u32, depth: u32, slen: usize, slen_adj: usize,
+                ft: &[u32], gm: &mut [u32], tn: &mut [u32],
+            ) {
+                #[cfg(not(feature = "experimental_compact"))]
+                let _ = depth;
+                let n = 1usize << logn;
+                for i in 0..slen_adj {
+                    let p = PRIMES[i].p;
+                    let p0i = PRIMES[i].p0i;
+                    let R2 = PRIMES[i].R2;
+                    #[cfg(feature = "experimental_compact")]
+                    let Rx = CORRECTIONS[OFFSETS[depth as usize] + i];
+                    #[cfg(not(feature = "experimental_compact"))]
+                    let Rx = mp_Rx31(slen as u32, p, p0i, R2);
+                    let gm = match saved_roots(logn, i) {
+                        Some(pair) => pair.0,
+                        None => {
+                            mp_mkgm(logn, PRIMES[i].g, p, p0i, gm);
+                            &*gm
+                        }
+                    };
+                    for j in 0..n {
+                        tn[(i << logn) + j] = zint_mod_small_signed(
+                            &ft[j..], slen, n, p, p0i, R2, Rx);
+                    }
+                    let row = &mut tn[i*n..(i+1)*n];
+                    mp_NTT(logn, row, gm, p, p0i);
+                }
+            }
+            setup(logn, depth, slen, slen_adj, ft, gm, tn);
             for i in 0..slen_adj {
                 let p = PRIMES[i].p;
                 let p0i = PRIMES[i].p0i;
                 let R2 = PRIMES[i].R2;
-                let Rx = mp_Rx31(slen as u32, p, p0i, R2);
-                mp_mkgm(logn, PRIMES[i].g, p, p0i, gm);
-                for j in 0..n {
-                    tn[(i << logn) + j] = zint_mod_small_signed(
-                        &ft[j..], slen, n, p, p0i, R2, Rx);
+                let row = &mut tn[i*n..(i+1)*n];
+                // Convert once, since every reduction reuses this f.
+                for x in row {
+                    *x = montgomery_product(*x, R2, p, p0i);
                 }
-                mp_NTT(logn, &mut tn[(i << logn)..], gm, p, p0i);
             }
             ft.copy_from_slice(&tn[..(slen_adj * n)]);
         }
@@ -556,6 +716,13 @@ fn solve_NTRU_intermediate(logn_top: u32,
             } else if use_sub_ntt {
                 poly_sub_scaled_ntt(logn, Ft, FGlen, ft, slen, k, scale_k, t2);
             } else {
+                #[cfg(feature = "experimental_compact")]
+                if t2.len() >= FGlen {
+                    sub_columns(logn, Ft, FGlen, ft, slen, k, scale_k, t2);
+                } else {
+                    poly_sub_scaled(logn, Ft, FGlen, ft, slen, k, scale_k);
+                }
+                #[cfg(not(feature = "experimental_compact"))]
                 poly_sub_scaled(logn, Ft, FGlen, ft, slen, k, scale_k);
             }
 
@@ -580,22 +747,20 @@ fn solve_NTRU_intermediate(logn_top: u32,
                 let off = (FGlen - 1) << logn;
                 for i in 0..n {
                     let sw = (Ft[off + i] >> 30).wrapping_neg() >> 1;
-                    if Ft[off + i + n] != sw {
-                        return false;
-                    }
+                    mismatch |= Ft[off + i + n] ^ sw;
                 }
             }
         }
     }
 
     // Output F is already in the right place.
-    true
+    mismatch == 0
 }
 
 // The standard solver builds roots in its fourth buffer.
 fn top_roots(logn: u32, buf: &mut [u32], inverse: bool) -> &[u32] {
     #[cfg(feature = "experimental_compact")]
-    if buf.is_empty() {
+    if buf.len() < 1 << logn {
         return if inverse { &IGM0 } else { &GM0 };
     }
     if inverse {
@@ -604,6 +769,44 @@ fn top_roots(logn: u32, buf: &mut [u32], inverse: bool) -> &[u32] {
         mp_mkgm(logn, P0.g, P0.p, P0.p0i, buf);
     }
     buf
+}
+
+// Replace zero by one for the prefix product. Residues are below
+// 2^31, so only zero underflows into the top bit. The caller masks
+// the corresponding quotient back to zero, just like mp_div.
+#[inline(always)]
+fn unit(x: u32) -> u32 {
+    x | (x.wrapping_sub(1) >> 31)
+}
+
+// Montgomery batch inversion with one scratch word per mirrored pair.
+// With R = 2^32, each step multiplies the accumulator by x*y/R^2.
+// The reverse sweep writes R/(x*y) and removes that pair. The loop
+// bounds, loads and stores depend only on the public degree.
+#[inline(never)]
+fn inverse_pairs(f: &[u32], work: &mut [u32]) {
+    let n = f.len();
+    let pairs = &mut work[..n/2];
+    let mul = |a, b| montgomery_product(a, b, P0.p, P0.p0i);
+    let factor = |i: usize| mul(unit(f[i]), unit(f[n-1-i]));
+    let mut product = 1;
+    for (i, prefix) in pairs.iter_mut().enumerate() {
+        *prefix = product;
+        product = mul(product, factor(i));
+    }
+    let mut inv = mp_div(1, product, P0.p);
+    for (i, prefix) in pairs.iter_mut().enumerate().rev() {
+        *prefix = mul(inv, *prefix);
+        inv = mul(inv, factor(i));
+    }
+}
+
+#[inline(always)]
+fn pair_div(num: u32, den: u32, other: u32, inv: u32) -> u32 {
+    let m = montgomery_product(unit(other), P0.R2, P0.p, P0.p0i);
+    let v = montgomery_product(m, inv, P0.p, P0.p0i);
+    let mask = core::hint::black_box((den.wrapping_sub(1) >> 31).wrapping_sub(1));
+    montgomery_product(num, v, P0.p, P0.p0i) & mask
 }
 
 // Solving the NTRU equation, top-level.
@@ -620,7 +823,8 @@ fn lift(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
     let p0i = P0.p0i;
     let R2 = P0.R2;
 
-    // The compact path has three buffers and read-only roots.
+    // The compact path uses three buffers, a half-buffer for pair inverses,
+    // and read-only roots.
     // Fd (from depth 1) is in the first hn slots of t1.
     let (t1, work) = tmp_u32.split_at_mut(n);
     let (t2, work) = work.split_at_mut(n);
@@ -648,7 +852,7 @@ fn lift(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
     //   t1   F (unreduced, RNS+NTT)
     //   t2   g (RNS+NTT)
     //   t3   free
-    //   t4   gm (NTT support)
+    //   t4   pair scratch after the last forward transform
     //   t5   free
 
     // Load f and convert to RNS+NTT (into t3). Since we are about to
@@ -656,10 +860,11 @@ fn lift(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
     // modulo p (which should almost always be the case in practice).
     poly_mp_set_small(logn, f, p, t3);
     mp_NTT(logn, t3, gm, p, p0i);
-    for i in 0..n {
-        if t3[i] == 0 {
-            return false;
-        }
+    // mp_div returns zero for a zero denominator. Keep a sticky
+    // failure and complete both transforms before returning it.
+    let mut zero = 0u32;
+    for &x in t3.iter() {
+        zero |= u32::from(x == 0);
     }
 
     // Layout:
@@ -680,6 +885,7 @@ fn lift(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
     // as long as the coefficients of G are in [-p/2,+p/2], which is
     // heuristically the case). We accumulate the numerator and
     // denominator into t2 and t3, respectively.
+    inverse_pairs(t3, t4);
     for i in 0..hn {
         let tf0 = t3[i];
         let tf1 = t3[n - 1 - i];
@@ -691,8 +897,8 @@ fn lift(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
         let mf1 = mp_mmul(tf1, R2, p, p0i);
         let mg0 = mp_mmul(tg0, R2, p, p0i);
         let mg1 = mp_mmul(tg1, R2, p, p0i);
-        let tG0 = mp_div(mp_add(Q, mp_mmul(mg0, tF0, p, p0i), p), tf0, p);
-        let tG1 = mp_div(mp_add(Q, mp_mmul(mg1, tF1, p, p0i), p), tf1, p);
+        let tG0 = pair_div(mp_add(Q, mp_mmul(mg0, tF0, p, p0i), p), tf0, tf1, t4[i]);
+        let tG1 = pair_div(mp_add(Q, mp_mmul(mg1, tF1, p, p0i), p), tf1, tf0, t4[i]);
         let kn0 = mp_add(
             mp_mmul(mf1, tF0, p, p0i),
             mp_mmul(mg1, tG0, p, p0i), p);
@@ -725,7 +931,7 @@ fn lift(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
         t3[i] = mp_norm(t3[i], p) as u32;
     }
 
-    true
+    zero == 0
 }
 
 // The top-level FFT may overwrite the sampled f and g after lifting.
@@ -753,13 +959,34 @@ pub(crate) fn quotient(logn: u32, tmp_u32: &mut [u32]) {
     }
 }
 
+// The selected F is already reduced. Transform it, set k = 0 and
+// reconstruct G from f, g and F. The range check in recover ensures the
+// modular equation holds over the integers (see finish). Check the input
+// range before mapping signed coefficients into the prime field.
+#[cfg(feature = "experimental_compact")]
+#[inline(never)]
+pub(crate) fn check_selected(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) -> bool {
+    let n = 1 << logn;
+    let (big_f, rest) = tmp.split_at_mut(n);
+    let valid = in_range(big_f);
+    for x in big_f.iter_mut() {
+        let v = *x as i8 as i32;
+        // Keep the compiler from predicating the addition on the sign.
+        let mask = core::hint::black_box((v >> 31) as u32);
+        *x = (v as u32).wrapping_add(mask & P0.p);
+    }
+    mp_NTT(logn, big_f, &GM0, P0.p, P0.p0i);
+    rest[..n].fill(0);
+    valid & core::hint::black_box(recover(logn, f, g, tmp))
+}
+
 #[cfg(feature = "experimental_compact")]
 pub(crate) fn recover(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> bool {
     let n = 1usize << logn;
     let (p, p0i, R2) = (P0.p, P0.p0i, P0.R2);
     let (t1, work) = tmp_u32.split_at_mut(n);
     let (t2, work) = work.split_at_mut(n);
-    let t3 = &mut work[..n];
+    let (t3, pairs) = work.split_at_mut(n);
     // Transform k and f first. Once F is reduced, g replaces k.
     poly_mp_set_small(logn, f, p, t3);
     mp_NTT(logn, t2, &GM0, p, p0i);
@@ -770,9 +997,12 @@ pub(crate) fn recover(logn: u32, f: &[i8], g: &[i8], tmp_u32: &mut [u32]) -> boo
     }
     poly_mp_set_small(logn, g, p, t2);
     mp_NTT(logn, t2, &GM0, p, p0i);
+    inverse_pairs(t3, pairs);
     for i in 0..n {
         let mg = mp_mmul(t2[i], R2, p, p0i);
-        t2[i] = mp_div(mp_add(Q, mp_mmul(mg, t1[i], p, p0i), p), t3[i], p);
+        let j = n - 1 - i;
+        let num = mp_add(Q, mp_mmul(mg, t1[i], p, p0i), p);
+        t2[i] = pair_div(num, t3[i], t3[j], pairs[i.min(j)]);
     }
     finish(logn, t1, t2, t3, p, p0i) && in_range(&tmp_u32[..2*n])
 }
@@ -882,9 +1112,15 @@ fn make_fg_depth0(logn: u32, f: &[i8], g: &[i8], tmp: &mut [u32]) {
     let p0i = P0.p0i;
     let (ft, tmp) = tmp.split_at_mut(n);
     let (gt, tmp) = tmp.split_at_mut(n);
+    #[cfg(not(feature = "experimental_compact"))]
     let (gm, _)   = tmp.split_at_mut(n);
+    #[cfg(feature = "experimental_compact")]
+    let _ = tmp;
     poly_mp_set_small(logn, f, p, ft);
     poly_mp_set_small(logn, g, p, gt);
+    #[cfg(feature = "experimental_compact")]
+    let gm = &GM0[..n];
+    #[cfg(not(feature = "experimental_compact"))]
     mp_mkgm(logn, P0.g, p, p0i, gm);
     mp_NTT(logn, ft, gm, p, p0i);
     mp_NTT(logn, gt, gm, p, p0i);
@@ -931,8 +1167,14 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
                     R2, p, p0i);
             }
             // If there are no additional moduli, fs and gs are dead.
-            if tlen > slen || igm.len() >= n {
-                mp_mkigm(logn, PRIMES[i].ig, p, p0i, igm);
+            if tlen > slen {
+                let igm = match saved_roots(logn, i) {
+                    Some(pair) => pair.1,
+                    None => {
+                        mp_mkigm(logn, PRIMES[i].ig, p, p0i, igm);
+                        &*igm
+                    }
+                };
                 mp_iNTT(logn, &mut fs[ks..], igm, p, p0i);
                 mp_iNTT(logn, &mut gs[ks..], igm, p, p0i);
             }
@@ -951,8 +1193,17 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
             let p = PRIMES[i].p;
             let p0i = PRIMES[i].p0i;
             let R2 = PRIMES[i].R2;
+            #[cfg(feature = "experimental_compact")]
+            let Rx = CORRECTIONS[OFFSETS[depth as usize] + i];
+            #[cfg(not(feature = "experimental_compact"))]
             let Rx = mp_Rx31(slen as u32, p, p0i, R2);
-            mp_mkgm(logn, PRIMES[i].g, p, p0i, gm);
+            let gm = match saved_roots(logn, i) {
+                Some(pair) => pair.0,
+                None => {
+                    mp_mkgm(logn, PRIMES[i].g, p, p0i, gm);
+                    &*gm
+                }
+            };
             let kd = i * hn;
 
             for j in 0..n {
@@ -980,12 +1231,44 @@ fn make_fg_step(logn_top: u32, depth: u32, work: &mut [u32]) {
     }
 }
 
+#[cfg(feature = "experimental_compact")]
+fn first_pair(logn: u32, f: &[i8], g: &[i8], work: &mut [u32]) {
+    let n = 1usize << logn;
+    let hn = n >> 1;
+    // Each pair is consumed before either input can be overwritten.
+    let fold = |row: &mut [u32]| {
+        for j in 0..hn {
+            let x = mp_mmul(row[2*j], row[2*j+1], P0.p, P0.p0i);
+            row[j] = mp_mmul(x, P0.R2, P0.p, P0.p0i);
+        }
+    };
+    let transform = |src: &[i8], row: &mut [u32]| {
+        poly_mp_set_small(logn, src, P0.p, row);
+        mp_NTT(logn, row, &GM0[..n], P0.p, P0.p0i);
+        fold(row);
+    };
+    transform(f, &mut work[..n]);
+    transform(g, &mut work[hn..hn+n]);
+}
+
 // Recompute (f,g) at a given depth.
 fn make_fg_intermediate(logn_top: u32,
     f: &[i8], g: &[i8], depth: u32, work: &mut [u32])
 {
-    make_fg_depth0(logn_top, f, g, work);
-    for d in 0..depth {
+    #[cfg(feature = "experimental_compact")]
+    let start = if depth > 0 {
+        first_pair(logn_top, f, g, work);
+        1
+    } else {
+        make_fg_depth0(logn_top, f, g, work);
+        0
+    };
+    #[cfg(not(feature = "experimental_compact"))]
+    let start = {
+        make_fg_depth0(logn_top, f, g, work);
+        0
+    };
+    for d in start..depth {
         make_fg_step(logn_top, d, work);
     }
 }
@@ -999,11 +1282,22 @@ fn make_fg_intermediate(logn_top: u32,
 // test on g.
 fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
     let min_sav = save_depth(logn, work.len());
-    make_fg_depth0(logn, f, g, work);
+    #[cfg(feature = "experimental_compact")]
+    let start = if min_sav > 1 {
+        fn_dsa_comm::progress();
+        first_pair(logn, f, g, work);
+        1
+    } else {
+        make_fg_depth0(logn, f, g, work);
+        0
+    };
+    #[cfg(not(feature = "experimental_compact"))]
+    let start = {
+        make_fg_depth0(logn, f, g, work);
+        0
+    };
 
-    // Compute all the reduced (f,g) values, saving the intermediate
-    // values (except that the highest levels).
-    for d in 0..logn {
+    for d in start..logn {
         fn_dsa_comm::progress();
         make_fg_step(logn, d, work);
         let d2 = d + 1;
@@ -1013,6 +1307,79 @@ fn make_fg_deepest(logn: u32, f: &[i8], g: &[i8], mut work: &mut [u32]) {
             let sav_off = work.len() - fglen;
             work.copy_within(0..fglen, sav_off);
             work = &mut work[..sav_off];
+        }
+    }
+}
+
+#[test]
+fn mirrored_division_matches_scalar() {
+    let p = P0.p;
+    let f = [0, 1, p-1, 123456, 0, 19, 0, 0];
+    let mut inv = [0; 4];
+    inverse_pairs(&f, &mut inv);
+    for i in 0..8 {
+        for num in [0, 1, p-1, 78901234] {
+            let q = pair_div(num, f[i], f[7-i], inv[i.min(7-i)]);
+            assert_eq!(q, mp_div(num, f[i], p));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "experimental_compact"))]
+#[test]
+fn cached_pairs_match_full_descent() {
+    for logn in [9, 10] {
+        let n = 1usize << logn;
+        let mut work = alloc::vec![0u32; 7 * n / 2];
+        let mut reference = work.clone();
+        let mut short = alloc::vec![0u32; 3 * n / 2];
+        let mut state = 17u32;
+        for _ in 0..16 {
+            let mut sample = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 28) as i8) - 8
+            };
+            let f: alloc::vec::Vec<i8> = (0..n).map(|_| sample()).collect();
+            let g: alloc::vec::Vec<i8> = (0..n).map(|_| sample()).collect();
+            first_pair(logn, &f, &g, &mut short);
+            make_fg_depth0(logn, &f, &g, &mut reference);
+            make_fg_step(logn, 0, &mut reference);
+            assert_eq!(short[..n], reference[..n]);
+
+            make_fg_deepest(logn, &f, &g, &mut work);
+            for depth in (1..logn).rev() {
+                let len = MOD_SMALL_BL[(depth + 1) as usize] << (logn - depth - 1);
+                let count = MOD_SMALL_BL[depth as usize] << (logn + 1 - depth);
+                work[..len].fill(0xa5a5a5a5);
+                let end = prepare_compact(logn, &f, &g, depth, &mut work);
+                assert!(work[..len].iter().all(|&x| x == 0xa5a5a5a5));
+                make_fg_depth0(logn, &f, &g, &mut reference);
+                for d in 0..depth {
+                    make_fg_step(logn, d, &mut reference);
+                }
+                assert_eq!(work[len..len + count], reference[..count]);
+                // Poison all released scratch, leaving only live saved pairs.
+                if depth < save_depth(logn, work.len()) {
+                    work[..end].fill(0xdeadbeef);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "experimental_compact"))]
+#[test]
+fn check_correction_rows() {
+    for depth in 1..=10 {
+        let start = OFFSETS[depth];
+        let end = OFFSETS[depth + 1];
+        for i in 0..end-start {
+            let m = PRIMES[i];
+            let bits = 31 * MOD_SMALL_BL[depth];
+            let expected = (0..bits).fold(1u64, |x, _| (2 * x) % u64::from(m.p));
+            let value = CORRECTIONS[start+i];
+            assert_eq!(value as u64, expected);
+            assert_eq!(value, mp_Rx31(MOD_SMALL_BL[depth] as u32, m.p, m.p0i, m.R2));
         }
     }
 }

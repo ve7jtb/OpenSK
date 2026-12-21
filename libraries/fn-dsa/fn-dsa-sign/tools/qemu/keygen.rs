@@ -51,6 +51,14 @@ pub unsafe extern "C" fn bench(n: usize, _: *const u8, ram: *mut u8, inputs: *co
     #[cfg(feature = "compact_bench")]
     {
         let arena = slice::from_raw_parts_mut(ram.cast::<u64>(), fn_dsa_kgen::compact::words(logn));
+        #[cfg(feature = "bounded_bench")]
+        let (sk, pk) = match fn_dsa_kgen::compact::generate_bounded(logn, &mut rng, arena) {
+            Some(pair) => pair,
+            None => return 0,
+        };
+        #[cfg(feature = "paired_bench")]
+        let (sk, pk) = fn_dsa_kgen::compact::generate_paired(logn, &mut rng, arena);
+        #[cfg(not(any(feature = "paired_bench", feature = "bounded_bench")))]
         let (sk, pk) = fn_dsa_kgen::compact::generate(logn, &mut rng, arena);
         assert_eq!(sk.as_ptr(), ram.add(8 * n));
         assert_eq!(pk.as_ptr(), sk.as_ptr().add(sk.len()));

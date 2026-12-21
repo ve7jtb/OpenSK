@@ -332,12 +332,33 @@ fn sample_into_work<T: CompactLane>(
         Source::Stream(key, _) => finish(s, t, regenerate::branches(&key[n..]).0),
         Source::Cached(key, _) => regenerate::cached(&key[n..]).0.finish(s, t),
     }?;
-    for (&x, y) in t.iter().zip(z1.iter_mut()) {
-        *y = rounded(x)?;
+    if s.scheduled {
+        for (&x, y) in t.iter().zip(z1.iter_mut()) {
+            *y = rounded_checked(x, &mut s.overflow);
+        }
+    } else {
+        for (&x, y) in t.iter().zip(z1.iter_mut()) {
+            *y = rounded(x)?;
+        }
     }
     match expanded {
         Source::Stream(key, big_f) => stream::target::<T, false>(f, big_f, &key[..n], hm, z1, t)?,
-        Source::Cached(key, big_f) => stream::target::<T, true>(f, big_f, &key[..n], hm, z1, t)?,
+        Source::Cached(key, big_f) => {
+            let result = stream::target::<T, true>(f, big_f, &key[..n], hm, z1, t);
+            if s.scheduled {
+                // FAST has a fixed nonzero denominator. Its only error is
+                // accumulator overflow. Feed a safe zero target to the
+                // remaining tree and discard the complete signing result.
+                let bad = result.is_err();
+                s.overflow |= bad;
+                let mask = core::hint::black_box(-i64::from(!bad));
+                for v in t.iter_mut() {
+                    *v = T::from_bits(v.bits() & mask);
+                }
+            } else {
+                result?;
+            }
+        }
         Source::Full(key) => stored_target(hm, z1, t, |i| (key[i].raw(), key[n + i].raw()))?,
         Source::Roots(key) => stored_target(hm, z1, t, |i| {
             (i128::from(key[i]) << 8, i128::from(key[n + i]) << 8)
@@ -452,6 +473,28 @@ pub struct Reused<'a> {
     pub work: &'a mut [Limbs],
     pub point: &'a mut [u16],
     pub z1: &'a mut [i16],
+}
+
+// A compact lane has 40 fractional bits. Round the signed floor to
+// nearest even and retain a sticky error instead of exiting mid-vector.
+fn rounded_checked(x: impl Lane, overflow: &mut bool) -> i16 {
+    let raw = x.raw();
+    let q = raw >> 64;
+    let value = q + i128::from((raw as u64) > (1u64 << 63) - (q as u64 & 1));
+    let bad = value != i128::from(value as i16);
+    *overflow |= bad;
+    (value as i16) & !(-i16::from(bad))
+}
+
+fn compact_left_checked<'a>(
+    t: &'a mut [Limbs],
+    overflow: &mut bool,
+) -> (&'a mut [i16], &'a mut [i16]) {
+    let n = t.len();
+    for i in 0..n {
+        t[i / 4][i % 4] = rounded_checked(t[i], overflow);
+    }
+    t.as_flattened_mut()[..2 * n].split_at_mut(n)
 }
 
 fn compact_left(t: &mut [Limbs]) -> Result<(&mut [i16], &mut [i16]), Error> {
@@ -602,5 +645,22 @@ fn compact_rounding_boundaries() {
     }
     for x in [i128::MIN, i128::MAX] {
         assert_eq!(Word::store(x).err(), Some(Error::Overflow));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checked_rounding_accumulates_faults() {
+    let mut fault = false;
+    for v in [-32769i64, -32768, -1, 0, 1, 32767, 32768] {
+        for offset in [-1i64, 0, 1] {
+            let x = Word((v << 40) + (1 << 39) + offset);
+            let expected = rounded(x);
+            let mut bad = false;
+            assert_eq!(rounded_checked(x, &mut bad), expected.unwrap_or(0));
+            assert_eq!(bad, expected.is_err());
+            rounded_checked(x, &mut fault);
+            assert!(fault);
+        }
     }
 }

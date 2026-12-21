@@ -123,7 +123,48 @@ pub(crate) fn mp_half(a: u32, p: u32) -> u32 {
 // Each middle sum is at most 65535^2 + 65535. The final carry
 // is the upper half of an exact 32 by 32 product.
 #[cfg_attr(all(feature = "experimental_compact", target_arch = "arm"), inline(never))]
-pub(crate) const fn mul32(x: u32, y: u32) -> u64 {
+pub(crate) fn mul32(x: u32, y: u32) -> u64 {
+    short_product(x, y)
+}
+
+// Inline in the fixed-point butterflies and signed limb products to
+// avoid spilling live coefficients around each halfword multiply.
+#[inline(always)]
+pub(crate) fn short_product(x: u32, y: u32) -> u64 {
+    #[cfg(all(feature = "experimental_compact", target_arch = "arm",
+              target_feature = "thumb2", target_feature = "mclass"))]
+    {
+        let (lo, hi): (u32, u32);
+        // SAFETY: register-only 16x16 products. Each ADDS contributes
+        // the low half of a cross product and its ADC consumes both
+        // the carry and the remaining high half. No long multiply.
+        unsafe {
+            core::arch::asm!(
+                "uxth {a}, {x}",
+                "uxth {b}, {y}",
+                "lsr {x}, {x}, #16",
+                "lsr {y}, {y}, #16",
+                "mul {low}, {a}, {b}",
+                "mul {a}, {a}, {y}",
+                "mul {b}, {b}, {x}",
+                "mul {y}, {y}, {x}",
+                "adds {x}, {low}, {a}, lsl #16",
+                "adc {y}, {y}, {a}, lsr #16",
+                "adds {x}, {x}, {b}, lsl #16",
+                "adc {y}, {y}, {b}, lsr #16",
+                x = inout(reg) x => lo, y = inout(reg) y => hi,
+                a = out(reg) _, b = out(reg) _, low = out(reg) _,
+                options(pure, nomem, nostack)
+            );
+        }
+        (u64::from(hi) << 32) | u64::from(lo)
+    }
+    #[cfg(not(all(feature = "experimental_compact", target_arch = "arm",
+                  target_feature = "thumb2", target_feature = "mclass")))]
+    mul32_const(x, y)
+}
+
+const fn mul32_const(x: u32, y: u32) -> u64 {
     if !cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
         return (x as u64) * (y as u64);
     }
@@ -141,7 +182,7 @@ pub(crate) const fn mul32(x: u32, y: u32) -> u64 {
 #[inline(always)]
 pub(crate) fn mul_limb(x: u32, y: i64) -> u64 {
     if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
-        mul32(x, y as u32).wrapping_add((x.wrapping_mul((y >> 32) as u32) as u64) << 32)
+        short_product(x, y as u32).wrapping_add((x.wrapping_mul((y >> 32) as u32) as u64) << 32)
     } else {
         (x as u64).wrapping_mul(y as u64)
     }
@@ -180,6 +221,13 @@ fn compact_montgomery_residues() {
 #[cfg_attr(all(feature = "experimental_compact", target_arch = "arm"), inline(never))]
 #[cfg_attr(not(all(feature = "experimental_compact", target_arch = "arm")), inline(always))]
 pub(crate) fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
+    montgomery_product(a, b, p, p0i)
+}
+
+// In the transform loops one factor and the modulus are invariant.
+// Keep their split halves available across adjacent butterflies.
+#[inline(always)]
+pub(crate) fn montgomery_product(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
     // Fuse both short products in one leaf so the low word and
     // Montgomery correction stay in registers across the reduction.
     if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
@@ -192,16 +240,44 @@ pub(crate) fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
         let hi = ah * bh + (mid >> 16);
         // Subtractive REDC: w*p and a*b have identical low words.
         // The high-word difference lies in (-p,p), with no borrow.
-        let w = ((mid << 16) | (lo & 65535)).wrapping_mul(p0i.wrapping_neg());
+        // Form the low word independently of the carry chain.
+        // The root-dependent factor is invariant within a block.
+        let w = a.wrapping_mul(b.wrapping_mul(p0i.wrapping_neg()));
         // w is a full word. Split the cross terms before adding
         // them to avoid overflowing a word or synthesizing UMULL.
         let (wl, wh) = (w & 65535, w >> 16);
         let (pl, ph) = (p & 65535, p >> 16);
         let t = wl * ph + ((wl * pl) >> 16);
         let u = wh * pl;
-        let carry = ((t & 65535) + (u & 65535)) >> 16;
-        let d = hi.wrapping_sub(wh * ph + (t >> 16) + (u >> 16) + carry);
-        // Keep LLVM from turning the correction into a predicated move.
+        // t + low16(u) fits since ph < 2^15. Keep this split
+        // explicit so LLVM cannot fuse the correction into UMULL.
+        #[cfg(all(target_arch = "arm", target_feature = "thumb2", target_feature = "mclass"))]
+        let low = {
+            let lo: u32;
+            // SAFETY: extract the low halfword without touching memory.
+            unsafe {
+                core::arch::asm!("uxth {lo}, {u}", lo = out(reg) lo, u = in(reg) u,
+                    options(pure, nomem, nostack, preserves_flags));
+            }
+            lo
+        };
+        #[cfg(not(all(target_arch = "arm", target_feature = "thumb2", target_feature = "mclass")))]
+        let low = u & 65535;
+        let d = hi.wrapping_sub(wh * ph + ((t + low) >> 16) + (u >> 16));
+        // Use a shifted register mask instead of spilling a compiler
+        // barrier on every butterfly. The correction is unconditional.
+        #[cfg(all(target_arch = "arm", target_feature = "thumb2", target_feature = "mclass"))]
+        {
+            let correction: u32;
+            // SAFETY: pure register computation of p & tbmask(d).
+            unsafe {
+                core::arch::asm!("and {c}, {p}, {d}, asr #31",
+                    c = out(reg) correction, p = in(reg) p, d = in(reg) d,
+                    options(pure, nomem, nostack, preserves_flags));
+            }
+            return d.wrapping_add(correction);
+        }
+        #[cfg(not(all(target_arch = "arm", target_feature = "thumb2", target_feature = "mclass")))]
         return d.wrapping_add(p & core::hint::black_box(tbmask(d)));
     }
     mp_mmul_const(a, b, p, p0i)
@@ -211,9 +287,9 @@ pub(crate) fn mp_mmul(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
 // compiler barrier in the compact path is not const on Rust 1.82.
 #[inline(always)]
 pub(crate) const fn mp_mmul_const(a: u32, b: u32, p: u32, p0i: u32) -> u32 {
-    let z = mul32(a, b);
+    let z = mul32_const(a, b);
     let w = (z as u32).wrapping_mul(p0i);
-    let d = (((z + mul32(w, p)) >> 32) as u32).wrapping_sub(p);
+    let d = (((z + mul32_const(w, p)) >> 32) as u32).wrapping_sub(p);
     d.wrapping_add(p & tbmask(d))
 }
 

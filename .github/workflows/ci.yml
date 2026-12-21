@@ -51,6 +51,44 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: libraries/opensk
 
+  fndsa-fixed:
+    name: FN-DSA fixed-point timing regression
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: /libraries/
+          sparse-checkout-cone-mode: false
+      - name: Test scheduled signing and inspect linked Cortex-M3 images
+        working-directory: libraries/fn-dsa/fn-dsa-sign
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.99.1 --profile minimal
+          cross=nightly-2026-06-03
+          rustup toolchain install "$cross" --profile minimal --component rust-src --component llvm-tools-preview
+          python3 tools/qemu/test_check_timing.py
+          rustc +1.99.1 --edition 2021 -O --cfg 'feature="experimental_compact"' tools/check_keygen_parity.rs -o "$RUNNER_TEMP/check-parity"
+          "$RUNNER_TEMP/check-parity"
+          python3 tools/gaussian_analysis.py
+          cargo +1.99.1 test --manifest-path ../fn-dsa-kgen/Cargo.toml --release --locked --lib --features experimental_compact
+          FN_DSA_FIXED_VECTORS="$RUNNER_TEMP/fixed.vectors" cargo +1.99.1 test --release --locked --lib --features experimental_timing
+          python3 ../../opensk/tools/check_fndsa.py vectors < "$RUNNER_TEMP/fixed.vectors"
+          # Populate the cross-build cache before the isolated offline link.
+          cargo +"$cross" build --locked --release --lib -Zbuild-std=core,alloc --target thumbv7m-none-eabi --features experimental_timing,div_emu,sqrt_emu
+          dump="$(rustc +"$cross" --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+          PYTHONPATH=tools/qemu python3 - "$dump" <<'PY'
+          import sys, tempfile
+          from pathlib import Path
+          import check_timing, keygen
+          with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
+              keygen.compile_generators(Path(work), Path(out), pipeline=True, timing=True)
+              for n in (512, 1024):
+                  check_timing.inspect(Path(out) / f"pipeline-{n}.elf", sys.argv[1])
+          PY
+
   fndsa-float:
     name: FN-DSA binary64
     runs-on: ${{ matrix.os }}

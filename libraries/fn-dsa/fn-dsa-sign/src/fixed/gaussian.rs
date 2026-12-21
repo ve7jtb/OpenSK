@@ -35,7 +35,10 @@ const EXP: [u64; 13] = [
 pub struct Sampler {
     source: crate::sampler::Sampler<SHAKE256_PRNG>,
     pub(super) n: usize,
-    scheduled: bool,
+    pub(super) scheduled: bool,
+    // Sticky faults are distinct from ordinary proposal exhaustion.
+    pub(super) invalid_sigma: bool,
+    pub(super) overflow: bool,
     pub(super) exhausted: bool,
     min_sigma: i128,
     inv_sigma: i128,
@@ -54,6 +57,8 @@ impl Sampler {
             source: crate::sampler::Sampler::new(n.trailing_zeros(), seed),
             n,
             scheduled: false,
+            invalid_sigma: false,
+            overflow: false,
             exhausted: false,
             min_sigma,
             inv_sigma,

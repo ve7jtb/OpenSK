@@ -67,23 +67,28 @@ pub(super) fn prepare(state: &mut [u64; 25]) {
         *lane = lane.rotate_right(angle);
     }
     for lane in state {
-        #[cfg(not(feature = "short_products"))]
-        {
-            *lane = split(*lane);
-        }
-        #[cfg(feature = "short_products")]
-        {
-            // LLVM may turn the final 16-bit exchange into UMULL.
-            // Keep the exchange on two independent 32-bit words.
-            let x = swap(*lane, 0x2222222222222222, 1);
-            let x = swap(x, 0x0c0c0c0c0c0c0c0c, 2);
-            let x = swap(x, 0x00f000f000f000f0, 4);
-            let x = swap(x, 0x0000ff000000ff00, 8);
-            let (a, b) = (x as u32, (x >> 32) as u32);
-            let lo = (a & 65535) | (b << 16);
-            let hi = (b & 0xffff0000) | (a >> 16);
-            *lane = u64::from(lo) | (u64::from(hi) << 32);
-        }
+        *lane = split_lane(*lane);
+    }
+}
+
+#[inline(always)]
+fn split_lane(lane: u64) -> u64 {
+    #[cfg(not(feature = "short_products"))]
+    {
+        split(lane)
+    }
+    #[cfg(feature = "short_products")]
+    {
+        // LLVM may turn the final 16-bit exchange into UMULL.
+        // Keep the exchange on two independent 32-bit words.
+        let x = swap(lane, 0x2222222222222222, 1);
+        let x = swap(x, 0x0c0c0c0c0c0c0c0c, 2);
+        let x = swap(x, 0x00f000f000f000f0, 4);
+        let x = swap(x, 0x0000ff000000ff00, 8);
+        let (a, b) = (x as u32, (x >> 32) as u32);
+        let lo = (a & 65535) | (b << 16);
+        let hi = (b & 0xffff0000) | (a >> 16);
+        u64::from(lo) | (u64::from(hi) << 32)
     }
 }
 
@@ -149,6 +154,142 @@ impl PRNG for Stream {
 }
 
 impl Stream {
+    /// Sample a public-size prefix and 32 possible final words. The
+    /// callback returns the zero-based index of the last consumed tail.
+    /// The caller supplies temporary storage and wipes it after use.
+    #[inline(never)]
+    pub fn keygen_window(
+        &mut self,
+        prefix: usize,
+        work: &mut [u64],
+        choose: impl FnOnce(&[u16]) -> u8,
+    ) {
+        // A rate block holds 68 words. For these prefixes the shortest
+        // and longest reads can end in just two adjacent blocks.
+        let blocks = match prefix {
+            0 => 1,
+            511 => 8,
+            1023 => 16,
+            _ => panic!("invalid keygen prefix"),
+        };
+        let sh = &mut self.0;
+        assert_eq!(sh.ptr & 1, 0);
+        let offset = sh.ptr / 2;
+        let (saved, buf) = work.split_at_mut(25);
+        let buf = &mut buf[..17 * (blocks + 1)];
+        for (i, dst) in buf.chunks_exact_mut(17).enumerate() {
+            if i != 0 {
+                permute(&mut sh.state.0);
+            }
+            if i == blocks - 1 {
+                saved.copy_from_slice(&sh.state.0);
+            }
+            for (d, &lane) in dst.iter_mut().zip(&sh.state.0) {
+                *d = join(lane).to_le();
+            }
+        }
+        // SAFETY: aligned u64 storage is also aligned for u16, and
+        // every bit pattern is valid. No other view is used concurrently.
+        let (_, words, _) = unsafe { buf.align_to_mut::<u16>() };
+        Self::align_window(words, offset);
+        let last = choose(&words[..prefix + 32]);
+        assert!(last < 32);
+        // Represent a rate boundary as the end of the previous block.
+        // back is one iff the final consumed word preceded the last block.
+        let used = offset + prefix + 1 + usize::from(last);
+        let delta = used.wrapping_sub(68 * blocks);
+        let back = (delta.wrapping_sub(1) >> (usize::BITS - 1)) as u64;
+        let mask = core::hint::black_box(0u64.wrapping_sub(back));
+        for (a, &b) in sh.state.0.iter_mut().zip(saved.iter()) {
+            *a ^= (*a ^ b) & mask;
+        }
+        sh.ptr = 2 * delta.wrapping_add((mask as usize) & 68);
+    }
+
+    // Offset is private. Each pass reads the same two public positions
+    // whether the shift bit is set or clear. Unused suffix words are scratch.
+    #[inline(never)]
+    fn align_window(words: &mut [u16], offset: usize) {
+        assert!(words.len() >= 68);
+        let odd = core::hint::black_box(0u16.wrapping_sub((offset & 1) as u16));
+        for i in 0..words.len() - 1 {
+            words[i] ^= (words[i] ^ words[i + 1]) & odd;
+        }
+        // All remaining displacements are even. Select two adjacent
+        // words together, retaining the same public access pattern.
+        // SAFETY: storage comes from whole u64 lanes, all u32 patterns
+        // are valid and the original exclusive borrow is suspended.
+        let (head, words, tail) = unsafe { words.align_to_mut::<u32>() };
+        assert!(head.is_empty() && tail.is_empty());
+        for bit in 0..6 {
+            let step = 1 << bit;
+            let mask = core::hint::black_box(0u32.wrapping_sub(((offset >> (bit + 1)) & 1) as u32));
+            for i in 0..words.len() - step {
+                words[i] ^= (words[i] ^ words[i + step]) & mask;
+            }
+        }
+    }
+
+    /// Replace a spent keygen stream with SHAKE256 of the encoded
+    /// public key. The stream is no longer usable for candidate draws.
+    #[inline(never)]
+    pub fn keygen_digest(&mut self, pk: &[u8], digest: &mut [u8]) {
+        assert_eq!(digest.len(), 64);
+        self.0.reset();
+        // Absorb directly into the interleaved state to avoid the
+        // native permutation's larger stack frame. The initial capacity
+        // is zero in either orientation. Only rate lanes are XORed.
+        let sh = &mut self.0;
+        let mut tail = pk;
+        while tail.len() >= SHAKE256::RATE {
+            let (block, rest) = tail.split_at(SHAKE256::RATE);
+            tail = rest;
+            for (lane, bytes) in sh.state.0.iter_mut().zip(block.chunks_exact(8)) {
+                *lane ^= split_lane(u64::from_le_bytes(bytes.try_into().unwrap()));
+            }
+            permute(&mut sh.state.0);
+        }
+        // Pad the final partial block, including exact rate multiples.
+        for (i, &b) in tail.iter().chain([0x1f].iter()).enumerate() {
+            sh.state.0[i >> 3] ^= split_lane(u64::from(b) << (8 * (i & 7)));
+        }
+        sh.state.0[16] ^= split(1 << 63);
+        sh.ptr = SHAKE256::RATE;
+        sh.flipped = true;
+        self.next_bytes(digest);
+    }
+
+    /// Keep a speculative keygen cursor in caller scratch instead of
+    /// stacking another sponge. Both cursors are in squeeze mode.
+    pub fn keygen_fork(
+        &mut self,
+        work: &mut [u64],
+        commit: bool,
+        draw: impl FnOnce(&mut Self, &mut [u64]),
+    ) {
+        let (saved, rest) = work.split_at_mut(25);
+        let ptr = self.0.ptr;
+        saved.copy_from_slice(&self.0.state.0);
+        draw(self, rest);
+        let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(!commit)));
+        for (a, &b) in self.0.state.0.iter_mut().zip(saved.iter()) {
+            *a ^= (*a ^ b) & mask;
+        }
+        self.0.ptr ^= (self.0.ptr ^ ptr) & mask as usize;
+    }
+
+    /// Select a complete squeeze state, including its position within the
+    /// rate block. Both streams are already in output mode.
+    #[inline(never)]
+    pub fn conditional_assign(&mut self, other: &Self, take: bool) {
+        let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(take)));
+        let (dst, src) = (&mut self.0, &other.0);
+        for (a, b) in dst.state.0.iter_mut().zip(&src.state.0) {
+            *a ^= (*a ^ *b) & mask;
+        }
+        dst.ptr ^= (dst.ptr ^ src.ptr) & mask as usize;
+    }
+
     #[inline(never)]
     fn mixed(sh: &mut SHAKE256, mut out: &mut [u8]) {
         // Mixed reads can straddle both lane and rate boundaries.
@@ -172,6 +313,45 @@ impl Stream {
 mod tests {
     use super::*;
     use crate::shake::{BufferedShake, SHAKE256_PRNG32};
+
+    #[test]
+    fn keygen_windows_match_serial_reads() {
+        // Every word cursor, including the initially unpermuted state,
+        // and every possible consumed tail length at both degrees.
+        for prefix in [0, 511, 1023] {
+            for offset in 0..=68 {
+                let mut initial = Stream::new(b"public window test");
+                for _ in 0..offset {
+                    initial.next_u16();
+                }
+                let mut serial = initial.clone();
+                let mut words = [0u16; 1055];
+                let words = &mut words[..prefix + 32];
+                for x in words.iter_mut() {
+                    *x = serial.next_u16();
+                }
+                let mut expected = initial.clone();
+                for _ in 0..prefix {
+                    expected.next_u16();
+                }
+                for tail in 0..32 {
+                    expected.next_u16();
+                    let mut actual = initial.clone();
+                    actual.keygen_window(prefix, &mut [0; 314], |batch| {
+                        assert!(batch
+                            .iter()
+                            .map(|&x| u16::from_le(x))
+                            .eq(words.iter().copied()));
+                        tail
+                    });
+                    let mut reference = expected.clone();
+                    for _ in 0..34 {
+                        assert_eq!(actual.next_u64(), reference.next_u64());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn lane_round_trip() {
@@ -265,6 +445,22 @@ mod tests {
                 stream.next_bytes(&mut actual[83..]);
                 assert_eq!(actual, expected);
             }
+        }
+    }
+}
+
+#[test]
+fn keygen_digest_discards_previous_stream() {
+    let mut stream = Stream::new(&[0x5a; 32]);
+    let mut buf = [0u8; 1794];
+    let mut out = [0u8; 65];
+    for size in [0, 1, 7, 8, 135, 136, 137, 271, 272, 897, 1793] {
+        for consumed in [0, 1, 135, 136, 137, 1023] {
+            stream.next_bytes(&mut buf[..consumed]);
+            let pk = &buf[..size];
+            let expected = crate::hashed_vrfykey_from_vrfykey(pk);
+            stream.keygen_digest(pk, &mut out[1..]);
+            assert_eq!(&out[1..], &expected);
         }
     }
 }

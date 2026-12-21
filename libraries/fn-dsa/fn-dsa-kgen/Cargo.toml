@@ -37,6 +37,7 @@ repository = "https://github.com/pornin/rust-fn-dsa"
 
 [features]
 experimental_compact = []
+experimental_large_budget = ["experimental_compact"]
 stack_scratch = []
 default = []
 no_avx2 = []

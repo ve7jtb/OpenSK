@@ -22,8 +22,44 @@
 // the number of words matches the size of the slice of another big
 // integer which uses stride 1).
 
-use super::mp31::{mul32, mul_limb};
-use super::mp31::{mp_add, mp_half, mp_mmul, mp_set_u, mp_sub, PRIMES, tbmask};
+use super::mp31::mul_limb;
+use super::mp31::{mp_half, mp_set_u, mp_sub, PRIMES};
+
+// High word of a 31 by 31 bit product. With both inputs below
+// 2^31 the two cross products plus the low carry fit in one word:
+// 2*32767*65535 + 65534 < 2^32. No wide multiplication on Thumb.
+#[inline(always)]
+fn high31(x: u32, y: u32) -> u32 {
+    let (xl, xh) = (x & 65535, x >> 16);
+    let (yl, yh) = (y & 65535, y >> 16);
+    let mid = xh * yl + xl * yh + ((xl * yl) >> 16);
+    xh * yh + (mid >> 16)
+}
+
+#[inline(always)]
+fn product31(x: u32, y: u32) -> u64 {
+    if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+        u64::from(x.wrapping_mul(y)) | (u64::from(high31(x, y)) << 32)
+    } else {
+        u64::from(x) * u64::from(y)
+    }
+}
+
+// Return the radix-2^31 digit and carry of x*y + add. Inputs x and y
+// are limbs, and add is at most two limbs summed. The total fits in
+// 62 bits. The carry includes bit 31 of the low word as well as the
+// overflow of the low-word addition.
+#[inline(always)]
+fn accumulate31(x: u32, y: u32, add: u32) -> (u32, u32) {
+    if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+        let (lo, overflow) = x.wrapping_mul(y).overflowing_add(add);
+        let hi = high31(x, y) + u32::from(overflow);
+        (lo & 0x7fff_ffff, (hi << 1) | (lo >> 31))
+    } else {
+        let z = product31(x, y) + u64::from(add);
+        (z as u32 & 0x7fff_ffff, (z >> 31) as u32)
+    }
+}
 
 // Multiply m by the small value x (non-negative). x MUST be less than 2^31.
 // The integer m uses base 2^31 with stride 1, and is modified to receive
@@ -31,9 +67,7 @@ use super::mp31::{mp_add, mp_half, mp_mmul, mp_set_u, mp_sub, PRIMES, tbmask};
 pub(crate) fn zint_mul_small(m: &mut [u32], x: u32) -> u32 {
     let mut cc = 0u32;
     for mw in m.iter_mut() {
-        let z = mul32(*mw, x) + (cc as u64);
-        *mw = (z as u32) & 0x7FFFFFFF;
-        cc = (z >> 31) as u32;
+        (*mw, cc) = accumulate31(*mw, x, cc);
     }
     cc
 }
@@ -48,13 +82,84 @@ pub(crate) fn zint_mul_small(m: &mut [u32], x: u32) -> u32 {
 pub(crate) fn zint_mod_small_unsigned(
     d: &[u32], dlen: usize, dstride: usize, p: u32, p0i: u32, R2: u32) -> u32
 {
-    let mut x = 0u32;
     let z = mp_half(R2, p);   // 2^63 = Montgomery representation of 2^31
+    // Let c = 2^31 - p. Since z = 2^63 mod p and p0i = -1/p
+    // modulo 2^32, z*p0i is floor(2^63/p) modulo 2^32, i.e.
+    // floor(c*2^32/p). Compute the public Shoup factor once.
+    let factor = z.wrapping_mul(p0i);
+    reduce_limbs(d, dlen, dstride, p, factor)
+}
+
+#[inline(always)]
+fn reduce_limbs(d: &[u32], dlen: usize, dstride: usize, p: u32, factor: u32) -> u32 {
+    let c = 0x8000_0000 - p;
+    // The leading multiply would have a zero accumulator. Both
+    // the starting position and the remaining trip count are public.
     let mut j = dlen * dstride;
+    if j == 0 {
+        return 0;
+    }
+    j -= dstride;
+    let mut x = mp_set_u(d[j], p);
+    #[cfg(all(feature = "experimental_compact", target_arch = "arm",
+              target_feature = "thumb2", target_feature = "mclass"))]
+    if j != 0 {
+        assert!(dlen <= 65535 && dstride <= 1024);
+        // SAFETY: the leading digit above bounds the descending indices.
+        // With the public size limits the product cannot wrap. The loop
+        // uses high31(x, factor) then subtracts (q+1)*p. Each signed
+        // correction is register-only and the back edge counts digits.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "uxth {lo}, {x}",
+                "lsr {hi}, {x}, #16",
+                "mul {q}, {lo}, {fh}",
+                "mla {q}, {hi}, {fl}, {q}",
+                "mul {lo}, {lo}, {fl}",
+                "mul {hi}, {hi}, {fh}",
+                "add {q}, {q}, {lo}, lsr #16",
+                "add {q}, {hi}, {q}, lsr #16",
+                "subs {j}, {j}, {step}",
+                "ldr {lo}, [{d}, {j}, lsl #2]",
+                "mvn {q}, {q}",
+                "mul {x}, {x}, {c}",
+                "mla {x}, {q}, {p}, {x}",
+                // For x < B = 2^31, the quotient error is below one.
+                // Normalize the residual minus p into [-p,0), then
+                // add a raw digit < B. The sum fits in [-p,B).
+                // Adding p only when negative keeps x in [0,B).
+                // Preserve the public SUBS flags until BNE.
+                "bic {hi}, {p}, {x}, asr #31",
+                "sub {x}, {x}, {hi}",
+                "add {x}, {x}, {lo}",
+                "and {hi}, {p}, {x}, asr #31",
+                "add {x}, {x}, {hi}",
+                "bne 2b",
+                x = inout(reg) x, j = inout(reg) j => _, step = in(reg) dstride,
+                d = in(reg) d.as_ptr(), p = in(reg) p, c = in(reg) c,
+                fl = in(reg) factor & 65535, fh = in(reg) factor >> 16,
+                hi = out(reg) _, lo = out(reg) _, q = out(reg) _,
+                options(nostack, readonly),
+            );
+        }
+        // B < 2p. One final subtraction suffices.
+        x = mp_set_u(x, p);
+    }
+    #[cfg(not(all(feature = "experimental_compact", target_arch = "arm",
+                  target_feature = "thumb2", target_feature = "mclass")))]
     while j > 0 {
         j -= dstride;
-        x = mp_mmul(x, z, p, p0i);
-        x = mp_add(x, mp_set_u(d[j], p), p);
+        // q underestimates floor(x*c/p) by at most one. The
+        // residual lies in [0,2p), so the low word is exact.
+        // p > 1.34*2^30 implies c/p < 1/2, hence factor < 2^31.
+        let q = if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+            high31(x, factor)
+        } else {
+            (super::mp31::short_product(x, factor) >> 32) as u32
+        };
+        x = mp_set_u(x.wrapping_mul(c).wrapping_sub(q.wrapping_mul(p)), p);
+        x = super::mp31::mp_add(x, mp_set_u(d[j], p), p);
     }
     x
 }
@@ -84,18 +189,92 @@ pub(crate) fn zint_mod_small_signed(
 //   0 <= s < 2^31
 // On input, d[] contains the same number of elements as a[], but it has
 // room for one extra word, which is set by this function.
+#[cfg_attr(feature = "experimental_compact", inline(always))]
 pub(crate) fn zint_add_mul_small(
     d: &mut [u32], dstride: usize, a: &[u32], s: u32)
 {
-    let mut cc = 0u32;
-    let mut j = 0;
-    for i in 0..a.len() {
-        let z = mul32(s, a[i]) + (d[j] as u64) + (cc as u64);
-        d[j] = (z as u32) & 0x7FFFFFFF;
-        j += dstride;
-        cc = (z >> 31) as u32;
+    #[cfg(all(feature = "experimental_compact", target_arch = "arm",
+              target_feature = "thumb2", target_feature = "mclass"))]
+    {
+        // Public lengths bound both the index product and the final store.
+        assert!(a.len() <= 65535 && dstride <= 1024 && a.len() * dstride < d.len());
+        if a.is_empty() {
+            d[0] = 0;
+            return;
+        }
+        // SAFETY: the exclusive output extends through a.len()*dstride.
+        // The input is read once in order. Each loop is accumulate31
+        // with the two halves of s kept in registers. Only ADDS sets
+        // the carry used by ADC. Bit 31 joins that carry in the last ORR.
+        // Each expansion consumes exactly one source limb and
+        // advances both pointers. Carry is live across expansions.
+        macro_rules! crt_step {
+            () => {
+                concat!(
+                    "ldr {v}, [{src}], #4\n",
+                    "ldr {lo}, [{dst}]\n",
+                    "uxth {vl}, {v}\n",
+                    "lsr {vh}, {v}, #16\n",
+                    "add {lo}, {lo}, {cc}\n",
+                    "mul {v}, {v}, {s}\n",
+                    "mul {cc}, {vh}, {sl}\n",
+                    "mla {cc}, {vl}, {sh}, {cc}\n",
+                    "mul {vl}, {vl}, {sl}\n",
+                    "adds {lo}, {lo}, {v}\n",
+                    "add {cc}, {cc}, {vl}, lsr #16\n",
+                    "mul {vh}, {vh}, {sh}\n",
+                    "adc {cc}, {vh}, {cc}, lsr #16\n",
+                    "lsr {v}, {lo}, #31\n",
+                    "bic {lo}, {lo}, #0x80000000\n",
+                    "orr {cc}, {v}, {cc}, lsl #1\n",
+                    "str {lo}, [{dst}]\n",
+                    "add {dst}, {dst}, {step}\n",
+                )
+            };
+        }
+        unsafe {
+            core::arch::asm!(
+                "mov {cc}, #0",
+
+                // Only the public limb count controls the block and tail loops.
+                "cmp {count}, #8",
+                "blo 3f",
+                "2:",
+                ".rept 8",
+                crt_step!(),
+                ".endr",
+                "sub {count}, {count}, #8",
+                "cmp {count}, #8",
+                "bhs 2b",
+                "3:",
+                "cmp {count}, #0",
+                "beq 5f",
+                "4:",
+                crt_step!(),
+                "subs {count}, {count}, #1",
+                "bne 4b",
+                "5:",
+                "str {cc}, [{dst}]",
+                src = inout(reg) a.as_ptr() => _, dst = inout(reg) d.as_mut_ptr() => _,
+                count = inout(reg) a.len() => _, step = in(reg) dstride * 4,
+                s = in(reg) s, sl = in(reg) s & 65535, sh = in(reg) s >> 16,
+                cc = out(reg) _, v = out(reg) _, vl = out(reg) _, vh = out(reg) _,
+                lo = out(reg) _, options(nostack),
+            );
+        }
     }
-    d[j] = cc;
+    #[cfg(not(all(feature = "experimental_compact", target_arch = "arm",
+                  target_feature = "thumb2", target_feature = "mclass")))]
+    {
+        let mut cc = 0u32;
+        let mut j = 0;
+        for i in 0..a.len() {
+            // The incoming carry and destination limb are both below 2^31.
+            (d[j], cc) = accumulate31(s, a[i], d[j] + cc);
+            j += dstride;
+        }
+        d[j] = cc;
+    }
 }
 
 // Normalize a modular big integer around 0: if x > floor(m/2), then x is
@@ -104,37 +283,23 @@ pub(crate) fn zint_add_mul_small(
 // x has stride 'xstride'. m has stride 1. Both values contain the same
 // number of elements.
 pub(crate) fn zint_norm_zero(x: &mut [u32], xstride: usize, m: &[u32]) {
-    let mut r = 0u32;
-    let mut bb = 0u32;
-    let mut j = m.len() * xstride;
-    let mut i = m.len();
-    while i > 0 {
-        // Get next word of m/2.
-        i -= 1;
-        let mw = m[i];
-        let hmw = (mw >> 1) | (bb << 30);
-        bb = mw & 1;
-
-        // Get next word of x.
-        j -= xstride;
-        let xw = x[j];
-
-        // We set cc to -1, 0 or 1, depending on whether hmw is lower than,
-        // equal to, or greater than xw.
-        let cc = hmw.wrapping_sub(xw);
-        let cc = (cc.wrapping_neg() >> 31) | tbmask(cc);
-
-        // If r != 0 then it is either 1 or -1, and we keep its value
-        // (comparison result has already been ascertained). Otherwise,
-        // we replace it with cc.
-        r |= cc & ((r & 1).wrapping_sub(1));
+    // Compare floor(m/2) with x from the low end. In radix 2^31
+    // each signed difference fits in i32 including the incoming
+    // borrow. The final borrow is one exactly when x > floor(m/2).
+    let mut borrow = 0;
+    let mut j = 0;
+    for i in 0..m.len() {
+        let next = m.get(i + 1).copied().unwrap_or(0);
+        let half = (m[i] >> 1) | ((next & 1) << 30);
+        borrow = half.wrapping_sub(x[j]).wrapping_sub(borrow) >> 31;
+        j += xstride;
     }
-
-    // At this point, r = -1, 0 or 1, depending on whether (m-1)/2 is
-    // lower than, equal to, or greater than x. We subtract m from x
-    // if and only if r < 0.
     let mut cc = 0;
-    let mk = tbmask(r);
+    let mk = 0u32.wrapping_sub(borrow);
+    // LLVM otherwise versions the loop on the final borrow, skipping
+    // the modulus loads when the subtraction is masked off.
+    #[cfg(feature = "experimental_compact")]
+    let mk = core::hint::black_box(mk);
     j = 0;
     for i in 0..m.len() {
         let xw = x[j].wrapping_sub(m[i] & mk).wrapping_sub(cc);
@@ -143,6 +308,23 @@ pub(crate) fn zint_norm_zero(x: &mut [u32], xstride: usize, m: &[u32]) {
         cc = xw >> 31;
     }
 }
+
+// The CRT multiplier is public and depends only on the prime index.
+#[cfg(feature = "experimental_compact")]
+const CRT_FACTORS: [(u32, u32); PRIMES.len()] = {
+    let mut out = [(0, 0); PRIMES.len()];
+    let mut i = 1;
+    while i < PRIMES.len() {
+        let p = PRIMES[i].p;
+        let s = PRIMES[i].s;
+        // f = -s/p mod 2^32. Thus p*f + s is divisible by 2^32.
+        // Only the constant evaluator needs the wide product.
+        let f = s.wrapping_mul(PRIMES[i].p0i);
+        out[i] = ((((p as u64) * (f as u64) + s as u64) >> 32) as u32, f);
+        i += 1;
+    }
+    out
+};
 
 // Rebuild several integers from their RNS representation. There are
 // 'num_sets' sets of 'n' integers. Within each set, the n integers
@@ -161,15 +343,22 @@ pub(crate) fn zint_rebuild_CRT(xx: &mut [u32], xlen: usize, n: usize,
     num_sets: usize, normalize_signed: bool, tmp: &mut [u32])
 {
     tmp[0] = PRIMES[0].p;
-    for i in 1..xlen {
+    for (i, prime) in PRIMES[..xlen].iter().enumerate().skip(1) {
         // At entry of each iteration:
         //  - the first i words of each integer have been converted
         //  - the first i words of tmp[] contain the product of the
         //    first i prime moduli (denoted q in later comments)
-        let p = PRIMES[i].p;
-        let p0i = PRIMES[i].p0i;
-        let R2 = PRIMES[i].R2;
-        let s = PRIMES[i].s;
+        let p = prime.p;
+        let p0i = prime.p0i;
+        // All coefficients and sets use the same public radix factor.
+        let factor = mp_half(prime.R2, p).wrapping_mul(p0i);
+        let s = prime.s;
+        // All residues at this level use the same public CRT multiplier.
+        // Reuse the NTT quotient approximation with the public factors.
+        #[cfg(feature = "experimental_compact")]
+        let (b, sf) = CRT_FACTORS[i];
+        #[cfg(not(feature = "experimental_compact"))]
+        let (b, sf) = (0, 0);
         for j in 0..num_sets {
             let set_base = j * (n * xlen);
             for k in 0..n {
@@ -185,16 +374,22 @@ pub(crate) fn zint_rebuild_CRT(xx: &mut [u32], xlen: usize, n: usize,
                 // with s_i = 1/q_i mod p_i.
                 let xq = &mut xx[set_base + k..];
                 let xp = xq[i * n];
-                let xr = zint_mod_small_unsigned(xq, i, n, p, p0i, R2);
-                let xt = mp_mmul(s, mp_sub(xp, xr, p), p, p0i);
+                let xr = reduce_limbs(xq, i, n, p, factor);
+                let delta = mp_sub(xp, xr, p);
+                let xt = if cfg!(feature = "experimental_compact") {
+                    super::poly::root_product(delta, b, sf, p)
+                } else {
+                    super::mp31::montgomery_product(s, delta, p, p0i)
+                };
                 zint_add_mul_small(xq, n, &tmp[..i], xt);
             }
         }
 
-        // Multiply xq_i (in tmp[]) with p_i to prepare for the next
-        // iteration (this is also useful for the last iteration: the
-        // product of all small primes is used for signed normalization).
-        tmp[i] = zint_mul_small(&mut tmp[0..i], p);
+        // The last product is used only for signed normalization.
+        // The unsigned caller reinitializes this scratch in zint_bezout.
+        if normalize_signed || i + 1 < xlen {
+            tmp[i] = zint_mul_small(&mut tmp[0..i], p);
+        }
     }
 
     // Apply signed normalization if requested.
@@ -258,6 +453,26 @@ fn zint_co_lin_div31_abs(a: &mut [u32], b: &mut [u32],
     (nega, negb)
 }
 
+// The co-linear reduction takes a radix-2^31 limb and a signed
+// coefficient in [-2^31, 2^31], including both endpoints.
+#[inline(always)]
+fn linear_product(x: u32, y: i64) -> u64 {
+    if !cfg!(feature = "experimental_compact") {
+        return mul_limb(x, y);
+    }
+    // Split the middle term before adding the signed cross product.
+    // For yh in [-32768, 32767] the sum u fits in i32. The positive
+    // endpoint yh = 32768 forces yl = t = 0, so it also fits.
+    let xl = x & 65535;
+    let xh = x >> 16;
+    let yl = y as u32 & 65535;
+    let yh = (y >> 16) as i32;
+    let t = xh * yl + ((xl * yl) >> 16);
+    let u = (xl as i32) * yh + (t & 65535) as i32;
+    let hi = xh as i32 * yh + (t >> 16) as i32 + (u >> 16);
+    u64::from(x.wrapping_mul(y as u32)) | ((hi as u64) << 32)
+}
+
 // Finish modular reduction. Rules:
 //   if neg == 0xFFFFFFFF, then -m <= a < 0
 //   if neg == 0x00000000, then 0 <= a < 2*m
@@ -306,27 +521,41 @@ fn zint_co_lin_mod(a: &mut [u32], b: &mut [u32],
     m: &[u32], m0i: u32, xa: i64, xb: i64, ya: i64, yb: i64)
 {
     // These operations are actually four combined Montgomery multiplications.
-    let mut cca = 0i64;
-    let mut ccb = 0i64;
+    let mut cca: i64;
+    let mut ccb: i64;
     let fa = a[0].wrapping_mul(xa as u32).wrapping_add(
         b[0].wrapping_mul(xb as u32)).wrapping_mul(m0i) & 0x7FFFFFFF;
     let fb = a[0].wrapping_mul(ya as u32).wrapping_add(
         b[0].wrapping_mul(yb as u32)).wrapping_mul(m0i) & 0x7FFFFFFF;
     let nlen = a.len();
-    for i in 0..nlen {
-        let aw = a[i] as u64;
-        let bw = b[i] as u64;
-        let mw = m[i] as u64;
-        let za = mul_limb(aw as u32, xa).wrapping_add(
-            mul_limb(bw as u32, xb)).wrapping_add(
-            mul32(mw as u32, fa)).wrapping_add(cca as u64);
-        let zb = mul_limb(aw as u32, ya).wrapping_add(
-            mul_limb(bw as u32, yb)).wrapping_add(
-            mul32(mw as u32, fb)).wrapping_add(ccb as u64);
-        if i > 0 {
-            a[i - 1] = (za as u32) & 0x7FFFFFFF;
-            b[i - 1] = (zb as u32) & 0x7FFFFFFF;
-        }
+    assert_eq!(nlen, b.len());
+    assert_eq!(nlen, m.len());
+    // The first digit contributes only a carry to each result.
+    {
+        let aw = a[0];
+        let bw = b[0];
+        let mw = m[0];
+        let za = linear_product(aw, xa).wrapping_add(
+            linear_product(bw, xb)).wrapping_add(
+            product31(mw, fa));
+        let zb = linear_product(aw, ya).wrapping_add(
+            linear_product(bw, yb)).wrapping_add(
+            product31(mw, fb));
+        cca = (za as i64) >> 31;
+        ccb = (zb as i64) >> 31;
+    }
+    for i in 1..nlen {
+        let aw = a[i];
+        let bw = b[i];
+        let mw = m[i];
+        let za = linear_product(aw, xa).wrapping_add(
+            linear_product(bw, xb)).wrapping_add(
+            product31(mw, fa)).wrapping_add(cca as u64);
+        let zb = linear_product(aw, ya).wrapping_add(
+            linear_product(bw, yb)).wrapping_add(
+            product31(mw, fb)).wrapping_add(ccb as u64);
+        a[i - 1] = (za as u32) & 0x7FFFFFFF;
+        b[i - 1] = (zb as u32) & 0x7FFFFFFF;
         cca = (za as i64) >> 31;
         ccb = (zb as i64) >> 31;
     }
@@ -581,6 +810,7 @@ const fn lzcnt(x: u32) -> u32 {
     target_arch = "aarch64",
     target_arch = "arm64ec")))]
 const fn lzcnt(x: u32) -> u32 {
+    use super::mp31::tbmask;
     let m = tbmask((x >> 16).wrapping_sub(1));
     let s = m & 16;
     let x = (x >> 16) ^ (m & (x ^ (x >> 16)));
@@ -721,6 +951,56 @@ mod tests {
     use core::convert::TryFrom;
     use num_traits::cast::ToPrimitive;
 
+    #[cfg(feature = "experimental_compact")]
+    #[test]
+    fn radix31_carries() {
+        use super::{accumulate31, zint_add_mul_small};
+        let max = 0x7fff_ffffu32;
+        for x in [0, 1, 65535, 65536, max - 1, max] {
+            for y in [0, 1, 65535, 65536, max - 1, max] {
+                for add in [0, 1, max, max + 1, 2 * max] {
+                    let wide = u64::from(x) * u64::from(y) + u64::from(add);
+                    assert_eq!(accumulate31(x, y, add), (wide as u32 & max, (wide >> 31) as u32));
+                }
+                let mut d = [max; 13];
+                let mut expected = d;
+                let mut cc = 0;
+                for j in 0..4 {
+                    let z = u64::from(x) * u64::from(y) + u64::from(max) + cc;
+                    expected[3 * j] = z as u32 & max;
+                    cc = z >> 31;
+                }
+                expected[12] = cc as u32;
+                zint_add_mul_small(&mut d, 3, &[x; 4], y);
+                assert_eq!(d, expected);
+            }
+        }
+    }
+
+    #[cfg(feature = "experimental_compact")]
+    #[test]
+    fn compact_limb_products() {
+        use super::{PRIMES, high31, mp_half, product31, zint_add_mul_small};
+        for prime in PRIMES.iter() {
+            let factor = mp_half(prime.R2, prime.p).wrapping_mul(prime.p0i);
+            assert!(factor < 1 << 31);
+        }
+        let max = 0x7FFF_FFFF;
+        let values = [0, 1, 0xFFFF, 0x1_0000, 0x7FFF_0000, max - 1, max];
+        for x in values {
+            for y in values {
+                let expected = u64::from(x) * u64::from(y);
+                assert_eq!(product31(x, y), expected);
+                assert_eq!(high31(x, y), (expected >> 32) as u32);
+            }
+        }
+        // (B^2 - 1) * ((B - 1) + 1) with B = 2^31. The second
+        // destination digit and its incoming carry are both maximal.
+        let mut d = [max, u32::MAX, max, u32::MAX, 0];
+        zint_add_mul_small(&mut d, 2, &[max, max], max);
+        assert_eq!(d, [0, u32::MAX, max, u32::MAX, max]);
+    }
+
     fn zint_to_big(x: &[u32], tmp: &mut [u32]) -> BigInt {
         let n = x.len();
         let t = &mut tmp[0..n];
@@ -827,5 +1107,94 @@ mod tests {
         bezout_inner("afbdf22375238ac3fa0726af4d0336d487ca76a0");
         bezout_inner("ef58f04bdc24d31021d432e85b6fd78098c76dd7628609");
         bezout_inner("595ca93d10e883e129cf67d49cb2e74e1fdadcd4bb76fc0e7e");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn strided_residues_match_wide_arithmetic() {
+    for prime in PRIMES.iter() {
+        for stride in [1, 3, 16] {
+            let mut words = [0xdeadbeefu32; 256];
+            for (i, x) in words.iter_mut().step_by(stride).take(16).enumerate() {
+                *x = [0, prime.p - 1, prime.p, 0x7fff_ffff, 1][i % 5];
+            }
+            for len in 0..=16 {
+                let expected = (0..len).rev().fold(0u64, |acc, i| {
+                    ((acc << 31) + u64::from(words[i * stride])) % u64::from(prime.p)
+                });
+                assert_eq!(
+                    zint_mod_small_unsigned(&words, len, stride, prime.p, prime.p0i, prime.R2),
+                    expected as u32
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn centered_residues_across_digit_boundaries() {
+    let mask = (1u64 << 31) - 1;
+    for m in [3, mask, mask + 2, 2 * mask + 3, (1u64 << 62) - 1] {
+        let modulus = [(m & mask) as u32, (m >> 31) as u32];
+        for x in [0, 1, m / 2 - 1, m / 2, m / 2 + 1, m - 1] {
+            let mut words = [(x & mask) as u32, 0xfeed_face, (x >> 31) as u32];
+            zint_norm_zero(&mut words, 2, &modulus);
+            let expected = if x > m / 2 { x.wrapping_sub(m) } else { x };
+            assert_eq!(words, [(expected & mask) as u32, 0xfeed_face,
+                               ((expected >> 31) & mask) as u32]);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "experimental_compact"))]
+#[test]
+fn compact_linear_and_crt_factors() {
+    for (i, prime) in PRIMES.iter().enumerate().skip(1) {
+        let (b, factor) = CRT_FACTORS[i];
+        assert_eq!(factor, prime.s.wrapping_mul(prime.p0i));
+        assert_eq!(b, super::mp31::montgomery_product(1, prime.s, prime.p, prime.p0i));
+    }
+    for x in [0, 1, 65535, 65536, 0x4000_ffff, 0x7fff_0000, 0x7fff_ffff] {
+        for y in [-2147483648i64, -2147483647, -65537, -65536, -1,
+                  0, 1, 65535, 65536, 2147483647, 2147483648] {
+            assert_eq!(linear_product(x, y), (i64::from(x) * y) as u64);
+        }
+    }
+    let mut state = 0x6829_75a1u32;
+    for _ in 0..65536 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let x = state & 0x7fff_ffff;
+        let y = i64::from(state.rotate_left(11) as i32);
+        assert_eq!(linear_product(x, y), (i64::from(x) * y) as u64);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn crt_block_boundaries() {
+    const MAX: u32 = 0x7fff_ffff;
+    for len in 0..=33 {
+        for stride in [1, 2, 3, 7] {
+            for s in [0, 1, 65535, 65536, MAX - 1, MAX] {
+                for pattern in [[MAX; 6], [0, 1, 65535, 65536, MAX - 1, MAX]] {
+                    let a: [u32; 33] = core::array::from_fn(|i| pattern[i % 6]);
+                    let mut d = [MAX; 232];
+                    let mut expected = d;
+                    let mut carry = 0u64;
+                    for i in 0..len {
+                        let v = u64::from(a[i]) * u64::from(s) + u64::from(MAX) + carry;
+                        expected[i * stride] = (v as u32) & MAX;
+                        carry = v >> 31;
+                    }
+                    expected[len * stride] = carry as u32;
+                    zint_add_mul_small(&mut d, stride, &a[..len], s);
+                    assert_eq!(d, expected);
+                }
+            }
+        }
     }
 }

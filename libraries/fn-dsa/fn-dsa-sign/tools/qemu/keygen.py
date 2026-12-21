@@ -12,7 +12,11 @@ from pathlib import Path
 import bench as b
 
 
-def compile_generators(work, out, pipeline=False, timing=False):
+def compile_generators(work, out, pipeline=False, timing=False, paired=False, bounded=False, large_budget=False):
+    if large_budget and not bounded:
+        raise ValueError("large budget requires bounded keygen")
+    if paired and bounded:
+        raise ValueError("choose one keygen schedule")
     crate = b.prepare(work)
     shutil.copy(b.SIGN / "tools/qemu/keygen.rs", crate / "tools/qemu")
     with (crate / "Cargo.toml").open("a") as manifest:
@@ -27,7 +31,7 @@ test = false
 """)
     cargo = crate / "Cargo.toml"
     cargo.write_text(cargo.read_text().replace(
-        "[features]", '[features]\ncompact_bench = ["fn-dsa-kgen/experimental_compact"]\npipeline = ["compact_bench"]'
+        "[features]", '[features]\ncompact_bench = ["fn-dsa-kgen/experimental_compact"]\npaired_bench = ["compact_bench"]\nbounded_bench = ["compact_bench"]\npipeline = ["compact_bench"]'
     ))
     for name in (("pipeline",) if pipeline else ("reference", "compact")):
         features = "experimental_fixed,div_emu,sqrt_emu"
@@ -37,6 +41,12 @@ test = false
             features += ",compact_bench"
         if pipeline:
             features += ",pipeline"
+        if bounded:
+            features += ",bounded_bench"
+            if large_budget:
+                features += ",fn-dsa-kgen/experimental_large_budget"
+        if paired:
+            features += ",paired_bench"
         layout = "compact" if pipeline else name
         for n in (1024, 512):
             subprocess.run([

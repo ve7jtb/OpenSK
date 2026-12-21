@@ -183,7 +183,7 @@ impl Factor {
 
 #[cfg(feature = "experimental_timing")]
 #[inline(always)]
-fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> {
+fn update_checked(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> (i64, bool) {
     let dot = |i: usize| i32::from(h) * a.0[i] + i32::from(z) * b.0[i];
     let lo = dot(0);
     let hi = dot(1) + (lo >> 12);
@@ -194,8 +194,19 @@ fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> 
     let y = dot(3) + (x >> 15) + ((old as i32 >> 15) & 32767);
     let mid = dot(4) + (y >> 15);
     let top = (old >> 30) + i64::from(mid) + (i64::from(dot(5)) << 15);
-    i32::try_from(top >> 2).map_err(|_| Error::Overflow)?;
-    Ok((top << 30) | (i64::from(y & 32767) << 15) | i64::from(x & 32767))
+    let overflow = (top >> 2) != i64::from((top >> 2) as i32);
+    let value = (top << 30) | (i64::from(y & 32767) << 15) | i64::from(x & 32767);
+    (value, overflow)
+}
+
+#[cfg(all(test, feature = "experimental_timing"))]
+fn update(old: i64, a: Factor, b: Factor, h: u16, z: i16) -> Result<i64, Error> {
+    let (value, overflow) = update_checked(old, a, b, h, z);
+    if overflow {
+        Err(Error::Overflow)
+    } else {
+        Ok(value)
+    }
 }
 
 #[cfg(not(feature = "experimental_timing"))]
@@ -225,8 +236,25 @@ pub(super) fn apply<T: CompactLane>(
     b: i128,
 ) -> Result<(), Error> {
     let (a, b) = (Factor::new(a), Factor::new(b));
+    #[cfg(feature = "experimental_timing")]
+    let mut overflow = false;
     for ((dst, &h), &z) in span.iter_mut().zip(hm).zip(z1) {
-        *dst = T::from_bits(update(dst.bits(), a, b, h, z)?);
+        #[cfg(feature = "experimental_timing")]
+        {
+            // The result is discarded on fault. Keeping the low bits
+            // is safe since every i64 is an admissible accumulator.
+            let (value, bad) = update_checked(dst.bits(), a, b, h, z);
+            overflow |= bad;
+            *dst = T::from_bits(value);
+        }
+        #[cfg(not(feature = "experimental_timing"))]
+        {
+            *dst = T::from_bits(update(dst.bits(), a, b, h, z)?);
+        }
+    }
+    #[cfg(feature = "experimental_timing")]
+    if overflow {
+        return Err(Error::Overflow);
     }
     Ok(())
 }
@@ -245,6 +273,7 @@ pub(super) fn target<T: CompactLane, const FAST: bool>(
 ) -> Result<(), Error> {
     let n = t.len();
     t.fill(T::from_bits(0));
+    let mut status = Ok(());
     for i in 0..n {
         if i % 4 == 0 {
             fn_dsa_comm::progress();
@@ -255,10 +284,11 @@ pub(super) fn target<T: CompactLane, const FAST: bool>(
         // signs on both factors at that public boundary and visit each
         // output once, preserving the per-output accumulation order.
         let (head, tail) = t.split_at_mut(i);
-        T::apply(tail, &hm[..n - i], &z1[..n - i], a, b)?;
-        T::apply(head, &hm[n - i..], &z1[n - i..], -a, -b)?;
+        // Eager evaluation keeps both spans and every coefficient live.
+        status = status.and(T::apply(tail, &hm[..n - i], &z1[..n - i], a, b));
+        status = status.and(T::apply(head, &hm[n - i..], &z1[n - i..], -a, -b));
     }
-    Ok(())
+    status
 }
 
 #[cfg(test)]
@@ -530,4 +560,13 @@ fn streamed_chunks_match_wide_convolution() {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "experimental_timing"))]
+#[test]
+fn overflow_does_not_skip_remaining_span() {
+    let mut span = [Word(i64::MAX), Word(0), Word(1)];
+    let result = apply(&mut span, &[1, 2, 3], &[0; 3], 1 << 24, 0);
+    assert_eq!(result, Err(Error::Overflow));
+    assert_eq!((span[1].0, span[2].0), (2, 4));
 }

@@ -37,7 +37,8 @@ python3 tools/qemu/check_timing.py "$SIGN_DIR" --objdump "$LLVM_OBJDUMP"
 
 Both runners use the original fixed-point host oracle and independently
 verify guest signatures with wrong-message controls. The checker requires
-equal SysTick-off counts across eight integrated seeds per degree. The
+equal SysTick-off signing counts across eight integrated seeds per degree
+and equal keygen counts within each public round-count group. The
 standalone check holds the key and message fixed and uses two signing
 seeds that select the first and second attempts. It requires equal
 counts across attempts and fill patterns.
@@ -66,6 +67,3085 @@ tick covers five instructions. The integrated peak includes interrupts,
 static storage, the shared work area and stack. The key slot is separate.
 Each scalar still consumes 64 proposals. Signing always schedules three
 attempts for 512 and four for 1024 on the successful test paths.
+
+### 80 rounds with a final screening width of 96 (17 December 2026)
+
+The solver used 0.19% fewer instructions per 1024 solve and the stack
+shrank by 16 bytes. The 24 extra screens outweighed those savings.
+Nordic 1024 keygen took **108.702192 s**, up 1.629012 s from the preceding
+build. It exceeds the 70 s and 18,000 byte goals by 38.702192 s and
+1,268 bytes. The fresh screening estimate meets the exhaustion goal.
+Only the opt-in `experimental_large_budget` schedule changes. It uses
+[79, 68, 70, 72, 96] for 1024 and [69, 86] for 512. Fixed solve counts
+remain 15 and 6 respectively.
+
+| Degree | Build | Nordic s | QEMU virtual s | Nordic cycles |
+|---|---|---:|---:|---:|
+| 1024 | Previous, width 72 | 107.073180 | 30.553059 | 6,852,683,527 |
+| 1024 | Optimized, width 72 control | 106.786167 | 30.509514 | 6,834,314,708 |
+| 1024 | Optimized, width 96 (final) | 108.294750 | 30.931391 | 6,930,863,957 |
+| 512 | Previous | 15.285661 | 4.360239 | 978,282,309 |
+| 512 | Optimized | 15.278227 | 4.359069 | 977,806,524 |
+
+| Degree | Static bytes | Nordic stack / total bytes | QEMU with SysTick stack / total bytes |
+|---|---:|---:|---:|
+| 1024 | 16,576 | 2,692 / 19,268 | 2,728 / 19,304 |
+| 512 | 8,384 | 2,180 / 10,564 | 2,216 / 10,600 |
+
+Each selected build ran 20 public fixtures on Cortex-M3 QEMU and the
+64 MHz nRF52840, with a separate SysTick boot per degree in QEMU. The
+width 72 control used one primary fixture per degree. At the same width
+the optimized 1024 build saved 0.287013 s on Nordic. Widening the last
+screen added 1.916025 s on that fixture. QEMU time is
+virtual. Nordic ran keygen from SRAM and resumed firmware after capture.
+Peaks exclude the separately stored 16/8 KiB expanded keys, application,
+transport and harness. The Nordic 1024 test image grew from 164,204 to
+165,996 bytes, separate from working data.
+
+#### Paired validation on fresh 1024 fixtures
+
+| Last width | Screens | Exhausted / 294,912 | Estimate | One-sided 95% upper bound |
+|---|---:|---:|---:|---:|
+| 72 | 361 | 15 | 0.005086% | 0.007832% |
+| 96 | 385 | 11 | 0.003730% | 0.006174% |
+
+For each byte i from 0 to 47, split SHAKE256 of ASCII
+`OpenSK-fixed-width96-holdout-20261217-v1` followed by i into 6,144
+consecutive 32-byte seeds. Fit the ordinary candidate stream through
+its first solution or the screen limit against both budgets. This model
+omits speculative bounded parity refill failures. The binomial limits
+assume independent representative trials. They apply to the model.
+All 15 predicted tails were replayed under both full schedules. Eleven
+exhausted both and cleared scratch. Four succeeded only at width 96.
+The first six seeds per chunk also passed both full schedules. All
+successful replays matched ordinary keygen. Independent signature checks
+passed on the four recovered keys and 288 spot checks. Four differences
+give limited evidence about the size of the gain. Both estimates are
+below 0.01%. Prefer width 72 for latency if this evidence suffices.
+Keep 96 as the experimental margin for further validation.
+
+#### Selection and checks
+
+Local Qwen4 reviewed the design with ntru-and-falcon-analysis and
+cryptopt-verified-arithmetic-optimization. The CRT factors are constants
+and the saved winner stays live across later screens, ruling out the
+suggested table saving and scratch overlap. The QEMU search crossed
+five carry loop unroll factors, four draw frame placements and four
+combinations of unsigned CRT product elision and wrapping sum order.
+Round 24 supplied the base for 27 additional frame trials. Refinement
+21 isolates final encoding from the solve stack. All 160 pilot and 54
+refinement signatures passed independent verification with negative
+controls.
+
+The selected Thumb-2 loop handles eight limbs per block with a scalar
+tail. The last unsigned CRT product is unused and its scratch is
+reinitialized before use. Signed normalization retains the product.
+On fixture 71, mean guest instructions per solve fell from 186,763,285
+to 186,400,403 for 1024 and 55,633,361 to 55,538,987 for 512.
+Z3 checked carry bounds, decomposition and block partitioning. Arm
+boundary tests covered 1,632 cases per degree. These are scoped checks.
+No end-to-end arithmetic proof or CryptOpt certificate was produced.
+
+All 40 Nordic keys matched QEMU byte for byte. Independent checks
+reconstructed G and verified fG − gF = 12289 in the negacyclic ring,
+the public key relation and digest, with modified-F negative controls.
+Signatures were generated on QEMU. The independent verifier accepted
+42 primary and interrupt vectors and two success controls and rejected
+wrong messages. Host tests passed 44 large, 44 compact and 13 default.
+The timing checker passed 19 tests. Instruction audits retain public
+encoding, index and formatting exclusions. Successful runs had identical
+cycles per degree on Nordic and matching instrumented QEMU trace hashes
+within each degree. Paired success and exhaustion traces matched through
+the digest. Status and cleanup remain observable. These tests cannot
+establish constant time across all inputs or devices.
+
+
+### 80 rounds restructuring NTRU scratch allocation (17 December 2026)
+
+The selected solver reduced Nordic FN-DSA-1024 key generation by
+1.381 seconds. **Total peak RAM stayed unchanged.** The first transform
+uses half the previous temporary space, but other phases still need the
+full arena. Reaching 70 seconds and 18,000 bytes on Nordic requires
+another 37.073 seconds and 1,284 bytes of savings.
+
+| Degree | Nordic seconds before → after | Reduction | Cycles per run | QEMU virtual seconds before → after |
+|---|---:|---:|---:|---:|
+| 1024 | 108.453808 → 107.073180 | 1.27% | 6,852,683,527 | 30.966616 → 30.553059 |
+| 512 | 15.460005 → 15.285661 | 1.13% | 978,282,309 | 4.412397 → 4.360239 |
+
+| Degree | Static bytes | Nordic stack / total | QEMU stack / total with SysTick | First descent step scratch before → after |
+|---|---:|---:|---:|---:|
+| 1024 | 16,576 | 2,708 / 19,284 | 2,744 / 19,320 | 12,288 → 6,144 |
+| 512 | 8,384 | 2,196 / 10,580 | 2,232 / 10,616 | 6,144 → 3,072 |
+
+The last column counts 32-bit words touched by the first step of shallow
+recomputation, expressed in bytes. It is part of the arena. Peaks exclude
+the separately stored 16 KiB / 8 KiB expanded keys, other firmware,
+transport and benchmark infrastructure. The Nordic SRAM test image
+grew by 1,024 bytes to 164,204 bytes. This image size is separate from
+data RAM. The baseline is the preceding 80-round solve experiment.
+
+#### Solver changes
+
+After consuming the deep saved pairs, the compact solver now reuses
+the tail of the same arena to retain the depth-two pair in RNS and NTT
+form. It reserves 4,096 bytes for 1024 and 2,048 for 512 inside existing
+scratch. For 1024 the solver creates the pair at depth five and restores
+it at depths four, three and two. For 512 it creates it at depth four.
+At depth two, the copy to the front releases the tail for reduction.
+A separate preparation frame keeps the cache bookkeeping off the stack
+during reconstruction and reduction.
+
+The first transform folds adjacent residues in place before starting the
+second polynomial. This replaces a three-polynomial workspace with one
+and a half polynomials. The depth-one conversion to RNS also has its own
+frame. These changes preserve the larger schedule of 15 / 6 solves,
+the screening widths, acceptance checks, signing retries and encodings.
+The solver changes also apply to the other compact schedules.
+
+Local Qwen4 reviewed buffer lifetimes and recomputation. The sweep crossed
+two cache depths, five first-step layouts and eight frame configurations.
+Every configuration ran both degrees on Cortex-M3 QEMU with selector 2.
+The 40 depth-two candidates took 30.555–30.587 virtual seconds for 1024.
+The 40 depth-three candidates took 30.573–30.608. Every initial candidate
+increased 1024 peak stack from 2,708 to 2,720–3,040 bytes. Eleven further
+frame tests examined the depth-two layout. Refinement 6 was the fastest
+tested layout that preserved the previous stack peak for both degrees.
+
+Selector 71 was profiled separately using QEMU translation blocks from
+entry to return of each compact solve, including its callees.
+
+| Degree | Slots | Mean instructions per solve before → after | Reduction |
+|---|---:|---:|---:|
+| 1024 | 15 | 190,209,590 → 186,763,285 | 1.81% |
+| 512 | 6 | 56,649,979 → 55,563,361 | 1.92% |
+
+#### Timing and independent verification
+
+The 64 MHz nRF52840 and QEMU each ran 20 primary fixtures per degree
+(selectors 71–89 and 91). Each Nordic key pair matched QEMU byte for
+byte. Separate Python checks verified the public key digest and the NTT
+relation between secret and public polynomials. QEMU keys, expanded
+slots and signatures matched the ordinary reference. Independent
+verification accepted 160 pilot, 22 refinement and 44 final signatures,
+with wrong-message rejection. The last group includes two additional
+SysTick boots and two success controls. Nordic ran keygen only, from
+SRAM, with the installed firmware resumed after each run.
+
+All 20 successes per degree gave a single Nordic cycle count, checked
+against a separate timer, and matching QEMU instruction and memory-address
+trace hashes within each degree. The 1024 traces covered 3,819,132,427
+instructions and 822,670,168 accesses. The 512 traces covered 545,029,868
+and 122,197,790. Exhaustion and success controls matched through the
+digest. Cleanup, status and external retries may still reveal failure.
+These checks cannot establish constant time for every input.
+
+The new host test compares each prepared pair with full descent, checks
+the live solution prefix, poisons released storage and exercises the
+short first-step buffer. It covers 16 polynomial pairs per degree.
+The larger and compact host suites each passed 43 tests, default passed
+12 and the instruction checker passed 19. Six images passed the scoped
+instruction checks with existing public exclusions. The checker now
+tracks control transfers in the separate cache preparation function.
+
+#### Exhaustion on fresh fixtures
+
+Each degree used 48 distinct suffix bytes and indices 6,144 through
+12,287. Each seed contained a four-byte little-endian index followed
+by 28 copies of the suffix. The batches below each contain 98,304
+fixtures, ordered by index range. The selected schedule is unchanged.
+
+| Degree | Failures 6144–8191 | 8192–10239 | 10240–12287 | Total / 294,912 | Observed | One-sided 95% upper bound |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024 | 4 | 6 | 16 | 26 | 0.00882% | 0.01223% |
+| 512 | 3 | 5 | 4 | 12 | 0.00407% | 0.00659% |
+
+Both pooled rates fall below 0.01%. For 1024, the last batch alone
+reached 0.01628% and the pooled upper bound exceeds the target.
+The exact binomial bounds assume independent trials with a common
+failure probability. Structured fixtures cannot certify production
+rates. The preceding run used different seeds, so the observed increase
+from 20 to 26 failures for 1024 does not establish a regression.
+
+The model flagged 533 inputs where at least one of three schedules
+would exhaust. Full replay of the selected schedule matched all
+predictions. All 38 failures cleared scratch. All 495 successful
+replays matched ordinary keys and passed independent signature checks
+and wrong-message controls.
+
+The next memory experiment should measure which live buffers overlap
+at the high-water mark before shrinking the arena. The first transform
+already fits in less space than the remaining phases. For latency,
+the 15 solve calls still account for about 73% of 1024 keygen
+instructions on selector 71. Meeting the Nordic target requires a
+much larger improvement than the measured cache savings.
+
+### 80 rounds reducing NTRU solve time and stack (17 December 2026)
+
+Round 20 reduced Nordic FN-DSA-1024 key generation by **1.260 seconds**
+and peak working RAM by **8 bytes**. It still needs 38.454 seconds and
+1,284 bytes of further savings on Nordic to meet 70 seconds and 18,000
+bytes. Both degrees stayed under 20,000 bytes in the isolated benchmark.
+The 1024 static workspace alone leaves 1,424 bytes for stack under the
+18,000-byte target. Further loop unrolling is unlikely to close that gap.
+
+| Degree | Nordic seconds before → after | Nordic cycles per run | QEMU virtual seconds before → after |
+|---|---:|---:|---:|
+| 1024 | 109.714003 → 108.453808 | 6,941,043,742 | 31.144548 → 30.966616 |
+| 512 | 15.552248 → 15.460005 | 989,440,309 | 4.424952 → 4.412397 |
+
+| Degree | Static bytes | Nordic stack | Nordic peak | QEMU stack with SysTick | QEMU peak |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 16,576 | 2,708 | 19,284 | 2,744 | 19,320 |
+| 512 | 8,384 | 2,196 | 10,580 | 2,232 | 10,616 |
+
+Static scratch size did not change. The saving came from the stack.
+Peaks exclude separately stored 16 KiB / 8 KiB expanded keys, transport,
+other firmware and benchmark infrastructure. The reference is the
+previous 280-round larger schedule. It remains opt-in through
+`experimental_large_budget`. Screening widths, acceptance, fixed solve
+counts (15 / 6), key encoding and signing retries are unchanged.
+
+#### Solve cost and round selection
+
+Local Qwen4 (`qwen4-coding:latest` on Ollama) reviewed scratch lifetime
+and the Thumb-2 carry chain. The experiment crossed four depth-one lane
+and load orders, five loop widths and four ways of grouping the limb
+products. All 80 source configurations ran both degrees on Cortex-M3
+QEMU using selector 2. They produced 20 distinct timing pairs.
+Rounds 20, 40, 60 and 80 tied. Round 20 keeps the original product
+expressions. The selected code processes one lane at a time and uses
+eight strided column steps per block followed by a scalar tail. The
+column length and stride are public. A shared assembly macro keeps
+the full blocks and tail identical.
+
+| Steps per block | Pilots | Best 1024 virtual seconds | Best 512 virtual seconds |
+|---:|---:|---:|---:|
+| 1 | 16 | 31.148129 | 4.425570 |
+| 2 | 16 | 31.094741 | 4.421594 |
+| 3 | 16 | 31.031159 | 4.415428 |
+| 4 | 16 | 30.999800 | 4.413387 |
+| 8 | 16 | 30.966616 | 4.412397 |
+
+A separate QEMU translation-block profile on selector 71 counted
+instructions from entry to return of each `compact::solve` call,
+including its callees. These are means across the fixed slots in
+one key generation per image. The Nordic times above cover full keygen.
+
+| Degree | Calls | Mean instructions per solve before → after | Reduction |
+|---|---:|---:|---:|
+| 1024 | 15 | 191,692,359 → 190,209,590 | 0.77% |
+| 512 | 6 | 56,911,542 → 56,649,979 | 0.46% |
+
+#### Independent checks and timing limits
+
+The selected build ran 20 times per degree on both QEMU and the 64 MHz
+nRF52840 using selectors 71–89 and 91. The board ran from SRAM and
+resumed its installed firmware after each run. Each degree had a single
+Nordic cycle count. A separate timer checked counter wrap. Each board
+key pair matched its QEMU counterpart and passed independent SHAKE and
+NTT checks. QEMU keys, expanded slots and signatures matched the ordinary
+reference. An independent verifier accepted all 160 pilot signatures
+and 44 final signatures, including two extra SysTick runs and two
+successful controls. It rejected the wrong messages. Nordic only ran
+key generation.
+
+All 20 successes per degree had matching instruction and memory-address
+trace hashes on QEMU. The totals were 3,870,827,002 instructions and
+833,525,173 accesses for 1024, and 551,549,576 and 123,624,668 for 512.
+The exhaustion and success controls from the 280-round experiment
+matched through the digest in both degrees. Status, cleanup and caller
+retries can still reveal failure. Trace equality on these fixtures does
+not establish constant time for every input or physical leakage resistance.
+
+The instruction checker now pins all eight carry chains plus the tail.
+Six images passed the scoped checks with existing public exclusions.
+Each Cortex-M3 degree passed 1,872 signed carry cases, covering lengths
+0–25, four strides, two patterns and nine multipliers. Host tests passed
+for larger (42), compact (42), default (12) and checker (19) configurations.
+The expanded carry case also passed separately on the host.
+
+#### Fresh exhaustion sample
+
+For each degree, the experiment used 48 fresh suffix bytes. A seed
+consisted of a four-byte little-endian index and 28 copies of its suffix.
+After observing the first 98,304 cases, we added two more disjoint
+index ranges of 98,304 cases each without changing the implementation.
+
+| Degree | Failures 0–2047 | 2048–4095 | 4096–6143 | Total / 294,912 | Observed rate | Nominal 95% upper bound |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024 | 7 | 2 | 11 | 20 | 0.00678% | 0.00985% |
+| 512 | 5 | 4 | 3 | 12 | 0.00407% | 0.00659% |
+
+The pooled observations meet the 0.01% goal. The last 1024 batch alone
+reached 0.01119%. The one-sided exact binomial bounds assume independent
+trials and a fixed sample size. The structured seeds and decision to
+extend the sample after the first batch make those bounds illustrative.
+The measurements do not certify a production failure rate. The prior
+experiment used different inputs, so the difference in observed rates
+cannot be attributed to the solver changes.
+
+The screen and solve stream model flagged 544 inputs where at least
+one of the three budgets would exhaust. Full replay of the selected
+budget agreed on all 544 outcomes. The 32 failures cleared their
+workspace. The 512 successes matched ordinary keys and passed independent
+signature verification and wrong-message controls. Use the larger-budget
+commands in the next section to rebuild the benchmark.
+
+### 280 rounds of larger fixed-budget key generation (17 December 2026)
+
+FN-DSA-1024 took **109.714003 seconds on Nordic** and peaked at **19,292 bytes**
+there. It missed both the 70-second and 18,000-byte targets. Both degrees
+stayed under 20,000 bytes and exhausted 3 of 98,304 fresh fixtures each
+(0.00305%). Shortening the scans saved time at the cost of one additional
+exhaustion per degree compared with the previous larger schedule.
+
+The new schedule is opt-in through the key generator's
+`experimental_large_budget` feature. The faster `experimental_compact`
+schedule alone remains unchanged. Its previous Nordic times were 78.971334
+and 10.524726 seconds respectively. The old larger schedule has a QEMU
+baseline only. The percentages below compare the two larger schedules.
+
+| Degree | Larger budget, QEMU virtual seconds before → after | Reduction | Nordic seconds | Nordic cycles per run |
+|---|---:|---:|---:|---:|
+| 1024 | 35.191701 → 31.144548 | 11.50% | 109.714003 | 7,021,696,222 |
+| 512 | 5.064932 → 4.424952 | 12.64% | 15.552248 | 995,343,877 |
+
+| Degree | Static bytes | Peak stack QEMU / Nordic | QEMU peak bytes | Nordic peak bytes |
+|---|---:|---:|---:|---:|
+| 1024 | 16,576 | 2,752 / 2,716 | 19,328 | 19,292 |
+| 512 | 8,384 | 2,240 / 2,204 | 10,624 | 10,588 |
+
+These peaks include keygen workspace and measured stack. They exclude
+the separately stored 16 KiB / 8 KiB expanded keys, benchmark harness,
+transport and other firmware. No candidate reduced the measured stack.
+The worst QEMU case leaves 672 bytes below 20,000. The QEMU peak
+includes an extra SysTick-enabled boot per degree. Primary timing used
+interrupts off. Virtual seconds are specific to this Cortex-M3 emulator
+configuration. The nRF52840 ran from SRAM at 64 MHz with a timer cross-check
+for cycle counter wrap. Neither measurement predicts smart-card latency.
+
+#### Candidate selection
+
+Local Ollama `qwen4-coding:latest` reviewed screening widths, removing
+a batch and stack use. A deterministic search (seed 2801217) generated
+280 distinct schedules per degree. Each group always runs three solver
+slots. The pilot harness patched only the public width words in a matching
+group-count template and ran one full QEMU pipeline per candidate with
+selector 2. Each ELF was checked against its template and its UART ticks
+were checked against the recorded time. The final builds used Rust source.
+
+| Degree | Groups | Pilots | QEMU range in seconds | Lowest development exhaustions | Round at that count with shortest time |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 5 | 210 | 28.941–34.989 | 0 | 92 |
+| 1024 | 4 | 70 | 26.117–31.220 | 6 | 266 |
+| 512 | 2 | 280 | 4.056–4.967 | 1 | 195 |
+
+Selection prioritized the fewest exhaustions on 98,304 stored candidate
+streams per degree, then fewer screens. Round 92 uses widths
+`79,68,70,72,72` (541 → 361 screens, 15 solves). Round 195 uses
+`69,86` (214 → 155 screens, 6 solves). Removing a group was faster
+for 1024 but increased development failures. Widths and solve counts
+are fixed before key generation. There is no early exit on success.
+
+#### Exhaustion and replay
+
+The separate evaluation used 48 previously unused suffixes sampled
+without replacement. Each seed starts with a little-endian 32-bit index
+from 0 through 2047 followed by 28 copies of the suffix. The table uses
+the same 98,304 inputs per degree for all three schedules.
+
+| Degree | Faster compact | Prior larger | Selected larger | Extra failure vs prior larger (suffix, index) |
+|---|---:|---:|---:|---|
+| 1024 | 97 | 2 | 3 | 72, 1707 |
+| 512 | 84 | 2 | 3 | 88, 280 |
+
+All 181 inputs predicted to fail under any schedule were replayed with
+each implementation. All outcomes agreed. Four failed under all three.
+The independent verifier accepted signatures from the 177 recoverable
+inputs and rejected wrong messages. The one-sided 95% exact binomial
+upper bound for 3 in 98,304 is 0.00789% per degree **if** trials are
+independent with a common failure probability. These structured fixtures
+support an observed rate below 0.01%. They cannot guarantee a production
+rate or rule out rare failures.
+
+#### Timing and correctness checks
+
+The final build ran the same 20 selectors (71–89 and 91) per degree on
+QEMU and Nordic. Every Nordic encoded key pair matched QEMU byte for byte.
+A separate Python check verified the public-key SHAKE digest and
+`f*h = g` at each NTT point. QEMU keys, expanded slots and signatures
+matched the ordinary reference on the primary fixtures. The independent
+verifier checked 560 pilot signatures and 44 final signatures including
+the two interrupt runs and two successful controls, with wrong-message
+rejection. Nordic testing covered key generation only.
+
+Each degree produced a single Nordic cycle count and matching QEMU
+instruction and memory-address trace hashes across the 20 successes.
+
+| Degree | Traces | Instructions | Memory accesses |
+|---|---:|---:|---:|
+| 1024 | 20 | 3,893,068,537 | 833,725,348 |
+| 512 | 20 | 553,118,954 | 123,660,758 |
+
+For each pair below, exhaustion and success had matching trace hashes
+through the key digest.
+
+| Degree | Index | Exhaustion / success suffix | Prefix instructions | Prefix accesses |
+|---|---:|---|---:|---:|
+| 1024 | 488 | 181 / 182 | 3,893,058,419 | 833,719,122 |
+| 512 | 571 | 139 / 140 | 553,114,370 | 123,657,734 |
+
+Status and cleanup remain observable. An immediate external retry could
+reveal exhaustion. The samples do not prove constant time or resistance
+to physical leakage. Six target images passed the scoped instruction
+checks with the existing public exclusions. Host tests passed for the
+larger (42), compact (42) and default (12) configurations and for the
+instruction checker (19).
+
+To reproduce the larger budget, run the first command in `fn-dsa-kgen`
+and the other two in `fn-dsa-sign`. Use the ordinary `pipeline.py --timing`
+output for PIPELINE_DIR and the output printed by paired.py for LARGE_DIR.
+
+```sh
+cargo +1.99.1 test --release --offline --locked --lib --features experimental_large_budget -- --include-ignored
+python3 tools/qemu/paired.py "$PIPELINE_DIR" --large-budget
+python3 tools/qemu/trace_paired.py "$LARGE_DIR" "$TRACE_PLUGIN" --objdump "$LLVM_OBJDUMP" --large-budget
+```
+
+### Eighty rounds of inverse FFT, CRT and modular arithmetic (17 December 2026)
+
+The selected build cut Nordic FN-DSA-1024 key generation by 1.304 seconds.
+It still exceeds 70 seconds and 18,000 bytes. None of the 80 pilots
+reduced peak stack. The selected build keeps the original solve counts
+and screen widths. A separate experiment below measures the latency
+cost of reducing exhaustion.
+
+| Degree | QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 22.770446 → 22.392625 | 80.275521 → 78.971334 | 5,054,165,359 |
+| 512 | 3.036679 → 2.993927 | 10.667032 → 10.524726 | 673,582,485 |
+
+| Degree | Static bytes | QEMU peak bytes | Nordic peak bytes | Peak stack bytes, QEMU / Nordic |
+|---|---:|---:|---:|---:|
+| 1024 | 16,576 | 19,328 | 19,292 | 2,752 / 2,716 |
+| 512 | 8,384 | 10,832 | 10,796 | 2,448 / 2,412 |
+
+Both platforms ran selectors 71 through 89 and 91 once per degree.
+Cortex-M3 QEMU times are virtual. Nordic used a 64 MHz nRF52840 with
+a separate microsecond timer to resolve cycle counter wrap. Each run
+used SRAM and resumed installed firmware. Times exclude interrupts.
+Memory includes two extra SysTick-enabled QEMU boots, one per degree.
+The smallest margin below 20,000 bytes was 672 bytes. Totals exclude
+the separately stored 16 KiB and 8 KiB expanded keys, benchmark code,
+transport and other firmware. No whole-card measurement is available.
+
+#### Profile and selection
+
+QEMU instruction counts below use selector 71 before and after.
+Counts cover the named functions. The profiling plugin includes
+harness work in its total, so use the replay figures below for the
+keygen interval alone.
+
+| Routine | 1024 before | 1024 after | 512 before | 512 after |
+|---|---:|---:|---:|---:|
+| Inverse FFT stages | 330,356,181 | 329,050,935 | 42,729,720 | 42,572,484 |
+| CRT reconstruction | 318,159,972 | 310,409,397 | 34,073,860 | 33,165,768 |
+| Modular linear combinations | 278,795,340 | 240,623,640 | 31,418,552 | 27,139,904 |
+
+Local Qwen4 reviewed register use, limb arithmetic and loop structure.
+The largest reduction came from the modular linear combinations. The
+selected implementation checks slice lengths once and handles the
+first limb separately because it only produces carries. It splits
+the signed product into halfwords, including the positive endpoint
+2^31. CRT uses a 2,464-byte table of public multipliers computed at
+compile time. Each inverse butterfly shares its rounding increment
+and uses ASRS followed by RRX on Thumb-2.
+
+Pilots 61 and 78 tied at 22.378072 virtual seconds for 1024. Pilot
+63 took 22.385139 seconds with a 5,888-byte smaller linked QEMU text
+section. The smaller footprint favored pilot 63. The Nordic SRAM
+image grew from 161,432 to 163,992 bytes relative to the previous
+build. The final code factors out the shift and keeps generic arithmetic
+available. The tables above use the resulting rebuilt binaries.
+
+#### Fixed work and exhaustion
+
+The selected 1024 schedule runs three groups of three solves after
+124, 118 and 139 screens. The 512 schedule uses four solves after 107
+screens. Signing retains four and three attempts respectively. The
+separate larger budget adds two groups of three solves after 80 screens
+each at 1024. At 512 it uses two groups of three after 107 screens each.
+
+| Degree | Fresh inputs | Previous failures | Selected failures | Larger budget failures | Larger budget QEMU virtual s |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 98,304 | 101 | 101 (0.1027%) | 1 (0.0010%) | 35.191701 |
+| 512 | 98,304 | 94 | 94 (0.0956%) | 2 (0.0020%) | 5.064932 |
+
+At most nine failures in 98,304 meet the 0.01% target. Both larger budgets met this threshold on the fresh sample.
+
+The 48 suffix bytes were drawn without replacement using a fixed seed
+of 801217, excluding prior fixture groups. Each suffix fills the final
+28 bytes following a four-byte little-endian index from 0 through 2,047.
+The host identified tail cases by tracking the screen positions up to
+the first successful solve. The previous and selected builds share the
+same schedule prediction. All 195 cases predicted to exhaust any
+budget were replayed through each of the three implementations. The
+192 successes matched ordinary generation and their signatures passed
+independent verification. Sample frequencies do not establish a
+population bound below 0.01%.
+
+The larger schedule ran 20 primary QEMU boots per degree using the same
+selectors, plus one SysTick-enabled boot each. All 42 key pairs, expanded
+slots and signatures matched the selected build and the signatures passed
+independent verification. Each degree had one primary tick count and one
+pair of instruction and address fingerprints across its 20 replays.
+Peak RAM was 19,328 and 10,624 bytes. The Nordic series used the faster
+selected build. The larger schedule has no physical timing measurement.
+Its source and results are archived separately.
+
+#### Verification and timing boundary
+
+All 40 Nordic key pairs matched QEMU byte for byte. The 40 primary
+QEMU keys, expanded slots and signatures matched ordinary generation.
+Python checked the key digest and public-key equation at every NTT
+point. The independent verifier accepted 44 final signature records
+and rejected the corresponding wrong messages. These cover 42 pipeline
+runs and two successful controls.
+
+Each degree produced one Nordic cycle count, one primary QEMU tick
+count and one pair of ordered instruction and data-address fingerprints.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 20 | 2,799,078,180 | 616,951,533 |
+| 512 | 20 | 374,240,878 | 83,806,761 |
+
+Success and exhaustion controls matched through the public-key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---|---:|---:|
+| 1024 | 1597 | 135 / 136 | 2,799,068,043 | 616,945,322 |
+| 512 | 1435 | 11 / 12 | 374,236,258 | 83,803,721 |
+
+The comparison excludes final output clearing and status return.
+Exhaustion remains observable. A caller starting another budget can
+expose that decision through latency. These checks do not prove
+constant time for arbitrary inputs or rule out physical leakage.
+
+The host passed 42 compact tests, 12 default tests and 18 instruction
+checker tests. The Cortex-M3 arithmetic harness checked rounding at
+wrap boundaries, 307 CRT factor pairs, signed limb endpoints and
+65,536 additional signed products. It also exercised the existing
+reciprocal, square, root and CRT tests. Six QEMU images passed the
+instruction audit with the existing public exclusions. The checker
+now pins the modular loop control flow and all four ASRS/RRX pairs.
+
+#### All 80 pilot rounds
+
+Each pilot used selector 2 once per degree in QEMU. All 160 signatures
+passed independent verification with negative controls. Every pilot
+used 2,716 and 2,412 stack bytes respectively. The tables give virtual
+seconds for 1024 and 512. Each row groups four separate experiments.
+
+* Rounds 1–20 varied rounding, shift instructions, store order and
+  indexed versus chunked traversal in the inverse FFT.
+* Rounds 21–40 tested CRT loop order, multiply-subtract instructions,
+  public quotient factors and tables of 40 or 64 prefix products.
+* Rounds 41–60 tested four signed product formulations with loop
+  peeling, length checks, inlining and two-limb unrolling.
+* Rounds 61–80 combined candidates and tested call boundaries. Pilots
+  67 and 68 failed the existing CRT subtraction instruction check and
+  were excluded from selection. Their signatures still verified.
+
+| FFT round | 1024 / 512 | CRT round | 1024 / 512 | Linear round | 1024 / 512 | Combined round | 1024 / 512 |
+|---|---:|---|---:|---|---:|---|---:|
+| 1 | 22.770446 / 3.036679 | 21 | 22.743501 / 3.033784 | 41 | 22.774928 / 3.037428 | 61 | 22.378072 / 2.990081 |
+| 2 | 22.770446 / 3.036679 | 22 | 22.770446 / 3.036679 | 42 | 22.770207 / 3.036625 | 62 | 22.402036 / 2.992729 |
+| 3 | 22.760004 / 3.035421 | 23 | 22.757839 / 3.035892 | 43 | 22.710745 / 3.029857 | 63 | 22.385139 / 2.992829 |
+| 4 | 22.816745 / 3.042649 | 24 | 22.739586 / 3.033769 | 44 | 22.562959 / 3.013338 | 64 | 22.409102 / 2.995477 |
+| 5 | 22.883929 / 3.051134 | 25 | 22.757839 / 3.035892 | 45 | 22.808692 / 3.040652 | 65 | 22.386905 / 2.992315 |
+| 6 | 22.770446 / 3.036679 | 26 | 22.789011 / 3.040369 | 46 | 22.542880 / 3.011251 | 66 | 22.410868 / 2.994964 |
+| 7 | 22.770446 / 3.036679 | 27 | 22.789011 / 3.040369 | 47 | 22.542641 / 3.011198 | 67 | 22.416284 / 2.997184 |
+| 8 | 22.752517 / 3.034323 | 28 | 22.727171 / 3.032476 | 48 | 22.465072 / 3.002450 | 68 | 22.440248 / 2.999832 |
+| 9 | 22.809258 / 3.041551 | 29 | 22.708441 / 3.029414 | 49 | 22.489036 / 3.005098 | 69 | 22.385559 / 2.991179 |
+| 10 | 22.898114 / 3.052941 | 30 | 22.727171 / 3.032476 | 50 | 22.591285 / 3.016588 | 70 | 22.409523 / 2.993827 |
+| 11 | 23.048441 / 3.070770 | 31 | 22.740067 / 3.032536 | 51 | 22.704769 / 3.029630 | 71 | 22.411732 / 2.996093 |
+| 12 | 23.048441 / 3.070770 | 32 | 22.740067 / 3.032536 | 52 | 22.717080 / 3.030954 | 72 | 22.403966 / 2.994355 |
+| 13 | 22.878217 / 3.049087 | 33 | 22.711976 / 3.029945 | 53 | 22.765486 / 3.036331 | 73 | 22.385139 / 2.992829 |
+| 14 | 22.934958 / 3.056315 | 34 | 22.710207 / 3.028900 | 54 | 22.725207 / 3.031783 | 74 | 22.447050 / 2.999798 |
+| 15 | 22.949144 / 3.058122 | 35 | 22.711976 / 3.029945 | 55 | 22.682120 / 3.026941 | 75 | 22.424162 / 2.997497 |
+| 16 | 22.857333 / 3.046571 | 36 | 22.731164 / 3.030284 | 56 | 22.532720 / 3.010368 | 76 | 22.404666 / 2.993345 |
+| 17 | 22.857333 / 3.046571 | 37 | 22.731164 / 3.030284 | 57 | 22.532720 / 3.010368 | 77 | 22.396900 / 2.991607 |
+| 18 | 22.821475 / 3.041859 | 38 | 22.704023 / 3.027934 | 58 | 22.679013 / 3.026620 | 78 | 22.378072 / 2.990081 |
+| 19 | 22.878217 / 3.049087 | 39 | 22.701375 / 3.026666 | 59 | 22.617221 / 3.019678 | 79 | 22.439984 / 2.997050 |
+| 20 | 22.924516 / 3.055057 | 40 | 22.704023 / 3.027934 | 60 | 22.599472 / 3.017765 | 80 | 22.417096 / 2.994749 |
+
+### Twenty rounds of fixed-budget NTRU key generation (16 December 2026)
+
+Round 18 reduced FN-DSA-1024 key generation by 1.475 seconds on Nordic.
+The selected build kept the nine-solve budget and the same peak RAM.
+It still exceeds both the 70-second and 18,000-byte targets. The
+larger budget below measures the cost of reducing exhaustion.
+
+| Degree | Cortex-M3 QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 23.289165 → 22.770446 | 81.750859 → 80.275521 | 5,137,633,357 |
+| 512 | 3.074744 → 3.036679 | 10.759580 → 10.667032 | 682,690,023 |
+
+| Degree | QEMU peak bytes | Nordic peak bytes | Peak stack bytes, QEMU / Nordic |
+|---|---:|---:|---:|
+| 1024 | 19,328 | 19,292 | 2,752 / 2,716 |
+| 512 | 10,832 | 10,796 | 2,448 / 2,412 |
+
+The final measurements used the same public selectors as the previous
+series, 71 through 89 and 91. Each platform ran twenty inputs per degree.
+QEMU used virtual time on Cortex-M3. Nordic used the nRF52840 at 64 MHz
+with a separate timer to resolve cycle counter wrap. Keygen ran in SRAM.
+The harness resumed the installed firmware after each run.
+
+Primary timings exclude interrupts. The QEMU memory peaks include
+a separate SysTick-enabled run per degree. Static storage was 16,576
+and 8,384 bytes. The closest approach to the 20,000-byte ceiling left
+672 bytes. The totals exclude the separately stored 16 KiB or
+8 KiB expanded key, transport, other firmware and benchmark code.
+They do not establish whole-card RAM consumption or Infineon latency.
+
+#### Profile and implementation
+
+QEMU basic-block counts for degree 1024 used selector 2 before and 71
+after. The profile spans entry to key generation through the handoff
+to expansion and includes harness work. The two specialized forward
+FFT functions are combined below.
+
+| Routine | Before, instructions | After, instructions |
+|---|---:|---:|
+| Forward FFT stages | 324,315,759 | 295,156,845 |
+| CRT reconstruction | 334,602,432 | 318,159,972 |
+| Forward NTT | 210,999,409 | 197,426,466 |
+| Inverse NTT | 164,574,889 | 158,925,440 |
+| Inverse FFT stages | 330,356,181 | 330,356,181 |
+| Modular linear combinations | 278,795,340 | 278,795,340 |
+
+Local Qwen4 reviewed screening arithmetic and the measured CRT costs.
+The selected code uses a smaller signed product only for forward
+transforms of bounded Gaussian draws. NTRU and inverse transforms
+retain the full-width product. The bound and rounding are documented
+in vect.rs. The last forward and first inverse NTT stages process
+adjacent pairs. Blocks with at least four butterflies convert their
+root once. CRT reconstruction uses the same quotient estimate for a
+public multiplier shared by all residues at a level.
+
+#### Twenty QEMU pilots
+
+Each entry is one complete run per degree with selector 2. All forty
+key pairs, expanded slots and signatures matched the reference bytes.
+An independent verifier checked each signature and a wrong message.
+Unselected pilots are performance experiments only.
+
+| Round | Change | 1024 virtual s | 512 virtual s |
+|---|---|---:|---:|
+| 1 | Specialize adjacent pairs in the forward NTT. | 23.243544 | 3.066852 |
+| 2 | Specialize adjacent pairs in the inverse NTT. | 23.344285 | 3.082516 |
+| 3 | Combine both pair stages. | 23.298664 | 3.074623 |
+| 4 | Round 3 with a conversion threshold of four. | 23.135386 | 3.050478 |
+| 5 | Round 3 with a conversion threshold of eight. | 23.159305 | 3.054177 |
+| 6 | Round 3 with MLS for limb reduction. | 23.298664 | 3.074623 |
+| 7 | Round 6 with a separate modulus subtraction. | 23.298664 | 3.074623 |
+| 8 | Round 6 with one CRT factor conversion per level. | 23.167124 | 3.055949 |
+| 9 | Round 7 with one CRT factor conversion per level. | 23.167124 | 3.055949 |
+| 10 | Round 7 with inline modular linear combinations. | 23.249722 | 3.068578 |
+| 11 | Round 1 with a bounded high word for the screening FFT. | 23.010143 | 3.039146 |
+| 12 | Round 3 with the same FFT specialization. | 23.065262 | 3.046917 |
+| 13 | Round 11 with explicit signed halfword narrowing. | 23.147474 | 3.055546 |
+| 14 | Round 12 with explicit signed halfword narrowing. | 23.202593 | 3.063317 |
+| 15 | Round 11 with two shifted partial products. | 23.103753 | 3.050216 |
+| 16 | Round 12 with two shifted partial products. | 23.158873 | 3.057988 |
+| 17 | Round 4 with the bounded screening FFT. | 22.901985 | 3.022772 |
+| 18 | Round 17 with the shared CRT factor conversion. | 22.770446 | 3.004099 |
+| 19 | Round 18 without the adjacent inverse stage. | 22.847412 | 3.015737 |
+| 20 | Round 19 with out-of-line scaled polynomial subtraction. | 22.852853 | 3.016444 |
+
+Round 20 added 20 bytes of stack per degree. All other pilots matched
+the baseline stack. The selected build also widened the 512 scan from
+104 to 107 after the pilots. This explains the difference between
+round 18 and final 512 timings.
+
+#### Fixed budgets and exhaustion
+
+The selected build uses three groups of three solves at 1024 with
+screen widths 124, 118 and 139. At 512 it uses four solves after 107
+screens. Signing still uses four and three attempts respectively.
+The larger experimental build uses four groups of three solves with
+125 screens each at 1024, and two groups of three with 100 screens
+each at 512. It was tested separately in the benchmark workspace.
+
+| Degree | Dataset | Inputs | Previous failures | Selected failures | Larger budget failures |
+|---|---|---:|---:|---:|---:|
+| 1024 | Development | 98,304 | 103 | 103 | 7 |
+| 512 | Development | 98,304 | 75 | 72 | 1 |
+| 1024 | Additional check | 8,192 | 7 | 7 | 0 |
+| 512 | Additional check | 8,192 | 1 | 1 | 0 |
+| 1024 | Held out | 98,304 | 98 | 98 | 11 |
+| 512 | Held out | 98,304 | 82 | 81 | 1 |
+
+On held-out inputs the selected failure rates were 0.0997% and
+0.0824%. The larger budget reached 0.0112% and 0.0010% respectively.
+At this sample size, at most nine failures meet the strict 0.01%
+target. All 180 held-out cases that exhausted any schedule were
+replayed through all three implementations. The 168 successful
+recoveries matched ordinary generation and passed independent
+signature verification.
+
+In the 1024 development set, 100 of the 103 failures needed more than
+nine solves. Increasing only screen widths cannot recover these keys.
+The larger budget recovered 167 development keys beyond the selected
+build. They matched ordinary generation and their signatures passed
+independent verification. The selected 512 budget recovered three
+keys relative to the previous build. The additional check used suffixes
+26, 106, 171 and 245. The held-out inputs used 48 further distinct
+suffixes sampled without replacement. Each fixture starts with the
+little-endian index 0 through 2,047 and repeats its suffix for 28 bytes.
+
+| Degree | Larger budget QEMU virtual s | Peak bytes, interrupts off |
+|---|---:|---:|
+| 1024 | 30.172610 | 19,292 |
+| 512 | 4.977606 | 10,588 |
+
+The larger budget had one QEMU pilot per variant. Both signatures
+verified independently. The 20-run Nordic and QEMU series used the
+faster selected build. The failure counts measure deterministic test
+sets. They do not certify a population failure rate below 0.01%.
+
+#### Verification and timing boundary
+
+Each group of twenty had one cycle count on Nordic and one tick count
+on QEMU. All forty Nordic key pairs matched QEMU byte for byte.
+The forty primary QEMU outputs matched ordinary key generation,
+expansion and signing. Python checked the public-key equation at
+each NTT point and the key digest. The independent verifier accepted
+47 records and rejected their wrong-message controls, covering
+42 QEMU pipeline runs, two success controls and three recovered keys.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 20 | 2,846,305,701 | 630,870,378 |
+| 512 | 20 | 379,584,854 | 85,383,993 |
+
+Ordered instruction and memory address fingerprints matched for each
+degree. One matched success and exhaustion pair per degree also had
+identical fingerprints up to and including the public-key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---|---:|---:|
+| 1024 | 1597 | 135 / 136 | 2,846,295,564 | 630,864,167 |
+| 512 | 1435 | 11 / 12 | 379,580,234 | 85,380,953 |
+
+The audit pins both forward FFT specializations, the predicated NTT
+operations and the CRT subtraction loop. Six QEMU images passed with
+the existing public exclusions. Host tests passed for compact keygen
+(40), default keygen (12) and the instruction checker (18). Cortex-M3
+arithmetic checks included the new signed high-word bounds, the CRT
+multipliers, 65,921 reciprocal and scaling cases, 65,536 squares and
+65,536 randomized CRT cases.
+
+The exhaustion comparison stops before clearing output and returning
+status. A failure is visible and an external retry can expose another
+budget through latency. These measurements do not prove constant
+time or exclude power and electromagnetic leakage.
+
+### Ten more rounds of FFT and screening optimization (16 December 2026)
+
+The selected build saved 0.835 seconds on Nordic for FN-DSA-1024 and
+0.085 seconds for FN-DSA-512. It used eight fewer stack bytes on the
+board for each degree. One additional fixed screen recovered one key
+per degree in the development set. Exhaustion on a separate sample of
+8,192 inputs per degree was unchanged.
+
+| Degree | Cortex-M3 QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 23.464874 → 23.289165 | 82.586212 → 81.750859 | 5,232,054,975 |
+| 512 | 3.087952 → 3.074744 | 10.844465 → 10.759580 | 688,613,105 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | Peak stack bytes, QEMU / Nordic |
+|---|---:|---:|---:|
+| 1024 | 19,336 → 19,328 | 19,300 → 19,292 | 2,752 / 2,716 |
+| 512 | 10,840 → 10,832 | 10,804 → 10,796 | 2,448 / 2,412 |
+
+Each platform ran selectors 71 through 89 and 91 for each degree.
+The baseline used a different set of inputs. Each final group of
+twenty had one QEMU tick count and one Nordic cycle count. Primary
+timings exclude interrupts. Two extra SysTick-enabled QEMU boots
+contribute to the memory peaks. A separate microsecond timer resolved
+cycle counter wrap on the 64 MHz nRF52840. Nordic ran key generation
+in SRAM and resumed the installed firmware after every measurement.
+
+Static allocation (16,576 or 8,384 bytes) plus measured stack left
+at least 672 bytes below 20,000. This assumes separate storage for
+the 16 KiB and 8 KiB expanded keys. Benchmark code, other firmware
+and transport are excluded. These measurements cannot establish a
+whole-device RAM bound on the SLC38IMA800A8.
+
+#### Ten QEMU pilots and build selection
+
+Each pilot used selector 2 once per degree, with interrupts disabled.
+All twenty pilot signatures passed independent verification. Times are
+virtual seconds. These pilots are excluded from the final series.
+
+| Round | Change tested | 1024 s | 512 s |
+|---|---|---:|---:|
+| 1 | Extract bit 32 of the public root sum with SBFX and sign-extend it to a mask. | 23.222207 | 3.057402 |
+| 2 | Combine the two sign corrections for the third FFT product. | 23.464874 | 3.087952 |
+| 3 | Combine rounds 1 and 2. No gain over round 1. | 23.222207 | 3.057402 |
+| 4 | Explicitly extract low and high halfwords as suggested by local Qwen4. | 23.307307 | 3.068105 |
+| 5 | Schedule both partial product groups in inline Thumb-2 assembly. | 23.486350 | 3.090978 |
+| 6 | Move the assembly into a separate function. | 24.605839 | 3.229624 |
+| 7 | Use round 1 and return screening results packed in one register. | 23.222191 | 3.057404 |
+| 8 | Derive the degree from the public number of slots. | 23.222207 | 3.057402 |
+| 9 | Combine rounds 7 and 8. The 512 stack grew by eight bytes. | 23.222191 | 3.057406 |
+| 10 | Use a unary slot count with wider screening. | 23.245317 | 3.068535 |
+
+Round 1 preserved the independent rounding of all three FFT products.
+The inverse transform checker now checks both register moves in its
+two-instruction predication block. The unary slot update generated a
+conditional OR on the pass bit, so the selected build retained the
+original slot updates and the wider schedule.
+
+Summing the adjacent f and g bytes in one pass reduced the screening
+frame. The peak then moved to the depth-one polynomial transform.
+Two preliminary Nordic measurements per degree showed a four-byte
+increase over the previous baseline. Separating the conversion routines
+increased the QEMU stack further. Isolating the pointwise subtraction
+instead brought the interrupt-disabled stack down to 2,716 and 2,412
+bytes. All final measurements use that version.
+
+#### Fixed work and exhaustion
+
+| Degree | Screen widths, before → after | Solves | Parity windows | Exhaustions in 90,112 development inputs | Exhaustions in 8,192 additional inputs |
+|---|---|---:|---:|---:|---:|
+| 1024 | 124 + 117 + 139 → 124 + 118 + 139 | 9 | 1,600 | 90 → 89 | 14 → 14 |
+| 512 | 103 → 104 | 4 | 452 | 67 → 66 | 9 → 9 |
+
+The additional inputs used a four-byte little-endian index from 0
+through 2,047 followed by 28 copies of 28, 103, 172 or 246 decimal.
+Both versions replayed all 180 inputs predicted to exhaust either
+budget. The recovered keys (suffix 19, index 1264 for 1024 and suffix
+238, index 1912 for 512) matched ordinary generation. No previous
+success was lost. Width selection used the development data, so these
+results do not establish a reduction in population failure probability.
+
+The generator completes every slot and retains the first acceptable
+key. It returns failure on exhaustion without starting a second budget.
+Signing retains four attempts at 1024 and three at 512.
+
+#### Independent verification and timing
+
+All forty physical key pairs matched the corresponding QEMU bytes. The
+forty primary QEMU key pairs, expanded keys and signatures also matched
+ordinary generation. Python checked the public-key equation at every
+transform point and verified the digest. The independent verifier
+accepted 46 final signature records and rejected the corresponding
+wrong messages. These cover 42 QEMU pipeline signatures, two success
+controls and two host signatures made with the recovered keys.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 20 | 2,911,145,682 | 644,465,796 |
+| 512 | 20 | 384,343,045 | 86,441,247 |
+
+The ordered instruction and memory address fingerprints matched across
+the twenty successes per degree. These exhaustion and success controls
+also matched through the public-key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 1597 | 135 / 136 | 2,911,135,545 | 644,459,585 |
+| 512 | 1435 | 11 / 12 | 384,338,425 | 86,438,207 |
+
+The Cortex-M3 arithmetic harness checked complex products for all
+non-axis roots and their conjugates against generic multiplication.
+It also checked 65,921 scaling and reciprocal cases, 65,536 squares,
+and 65,536 randomized CRT cases. Host checks covered 40 compact tests,
+12 default tests, 18 instruction checker tests and 1,032 scripted
+parity cases. Six QEMU images passed the instruction audit with
+existing public exclusions.
+
+The exhaustion comparison ends before output clearing and status
+return. Failure remains observable and a caller that launches another
+budget can reveal that decision through latency. This evidence does
+not prove constant time for arbitrary inputs or exclude physical
+side channels.
+
+### Ten iterations of fixed-budget key generation (16 December 2026)
+
+FN-DSA-1024 took 0.161 seconds less on Nordic and 0.017 virtual
+seconds less on QEMU. The selected build spent most of its arithmetic
+savings on eleven more candidate screens at 1024 and two more at 512.
+Across 90,112 deterministic inputs per degree, these screens recovered
+two 1024 keys and three 512 keys. Both variants used four fewer stack
+bytes on Nordic.
+
+| Degree | Cortex-M3 QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 23.481566 → 23.464874 | 82.746813 → 82.586212 | 5,285,517,597 |
+| 512 | 3.103757 → 3.087952 | 10.913799 → 10.844465 | 694,045,749 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | Peak stack bytes, QEMU / Nordic |
+|---|---:|---:|---:|
+| 1024 | 19,336 → 19,336 | 19,304 → 19,300 | 2,760 / 2,724 |
+| 512 | 10,840 → 10,840 | 10,808 → 10,804 | 2,456 / 2,420 |
+
+The final series used selectors 51 through 70 on both platforms.
+Each degree returned identical QEMU ticks and identical Nordic cycles
+across twenty successful runs per platform. The previous series used
+different seeds. Primary timings exclude interrupts. Two additional
+QEMU boots with SysTick enabled contribute to peak RAM. Nordic ran
+key generation in SRAM on the 64 MHz nRF52840. A separate timer
+resolved cycle counter wrap. The installed firmware resumed after
+each run.
+
+The largest measured static allocation plus stack left 664 bytes
+below 20,000. Static buffers account for 16,576 bytes at 1024 and
+8,384 at 512. The 16 KiB and 8 KiB expanded key slots require separate
+storage. Benchmark code, other firmware and transport are excluded.
+These measurements cannot establish whole-device RAM use on Infineon.
+
+#### Iteration results
+
+Each pilot used selector 2 once per degree on QEMU. Times are virtual
+seconds with interrupts disabled. All twenty pilot signatures passed
+independent verification. Only iteration 10 went into the final
+twenty-seed series on each platform.
+
+| Round | Change and decision | 1024 s | 512 s |
+|---:|---|---:|---:|
+| 1 | Use a precomputed transform multiplier for blocks of at least two butterflies. Retained. | 23.448763 | 3.098753 |
+| 2 | Raise the threshold to eight. Slower. | 23.552826 | 3.114533 |
+| 3 | Precompute even for a single butterfly. Slower. | 23.594771 | 3.120996 |
+| 4 | Compute only the product high word, threshold four. Rejected because LLVM generated UMULL. | 22.859687 | 3.012441 |
+| 5 | High word only, threshold two. Rejected for the same instruction. | 22.795444 | 3.002247 |
+| 6 | Force a halfword extraction, threshold one. Slower. | 23.669378 | 3.132356 |
+| 7 | Start from round 1 and scale by 12,289 with shifts and carries in registers. | 23.368654 | 3.087789 |
+| 8 | Square fixed-point inputs with one doubled mixed product. | 23.272260 | 3.074497 |
+| 9 | Unroll both 32-step reciprocal halves. | 23.254123 | 3.072015 |
+| 10 | Remove redundant loop control, split the first FFT root into halves and widen the fixed scans. Selected. | 23.464874 | 3.087952 |
+
+Local Qwen4 suggested computing just the high word and reusing the
+public factor halves. Its proposed bound was too small. A 31-bit
+residue times a 32-bit factor can approach 2^63. The selected build
+retains the checked short-product implementation. The reciprocal
+checker now requires both complete carry chains. The first screening
+FFT stage takes signed bytes, so the sum and difference are in
+[-256, 255] and each halfword product fits in signed 32 bits.
+
+#### Exhaustion and fixed work
+
+| Degree | Screen widths, before → after | Solves | Parity windows | Exhaustions in 81,920 development inputs | Exhaustions in 8,192 additional inputs |
+|---|---|---:|---:|---:|---:|
+| 1024 | 124 + 117 + 128 → 124 + 117 + 139 | 9 | 1,596 | 85 → 84 | 7 → 6 |
+| 512 | 101 → 103 | 4 | 448 | 63 → 60 | 7 → 7 |
+
+The additional inputs used a four-byte little-endian index from 0
+through 2,047 followed by 28 copies of 19, 86, 165 or 238 decimal.
+Both versions replayed the 162 cases predicted to exhaust either
+budget. All five recovered keys matched ordinary generation and no
+prior success was lost. The small counts and use of the development
+data to select widths limit conclusions about the failure probability
+on unseen inputs.
+
+The generator runs all slots, keeps the first acceptable key and
+returns failure on exhaustion. It never automatically launches a
+second budget. Signing still schedules four attempts for 1024 and
+three for 512.
+
+#### Independent verification and timing
+
+All forty Nordic key pairs matched QEMU byte for byte. The forty
+primary QEMU key pairs, expanded slots and signatures matched ordinary
+generation. Python checked the public-key equation at every transform
+point and verified the digest. The independent verifier accepted
+49 final records and rejected all wrong-message controls. These include
+42 QEMU pipeline signatures, two success controls and five host
+signatures from recovered keys. Pilot records are counted separately.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 20 | 2,933,109,274 | 666,994,479 |
+| 512 | 20 | 385,993,987 | 88,945,441 |
+
+The same 20 inputs produced four distinct key-generation times on
+the cached ordinary 1024 QEMU image and two on the ordinary 512 image.
+The fixed-budget images produced one time per degree. This comparison
+checks that the fixture set exercises variation in ordinary generation.
+
+Ordered instruction and memory address fingerprints matched within
+each group of twenty. Each exhaustion and success pair also matched
+through the public-key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 1597 | 135 / 136 | 2,933,099,137 | 666,988,268 |
+| 512 | 1435 | 11 / 12 | 385,989,367 | 88,942,401 |
+
+The Cortex-M3 arithmetic harness checked 65,921 scaling and reciprocal
+inputs and 65,536 squares, including boundary values. Host checks
+passed for 40 compact tests, 12 default tests, 18 instruction checker
+tests and 1,032 scripted parity cases. All six final QEMU images
+passed the linked instruction audit with existing public exclusions.
+
+The failure comparison stops before output clearing and status return.
+Exhaustion remains visible and a caller that retries can reveal that
+decision through latency. The measurements do not prove constant time
+for arbitrary inputs or rule out physical side channels.
+
+### Twenty-run evaluation of transform and CRT changes (16 December 2026)
+
+On Nordic the fixed-budget generator saved 1.103 seconds for FN-DSA-1024
+and 0.137 seconds for FN-DSA-512. Both variants used 20 fewer stack
+bytes on the board. The wider fixed scans recovered one key per degree
+in the development data. The additional sample showed no change in
+exhaustion.
+
+| Degree | Cortex-M3 QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 23.981521 → 23.481566 | 83.850053 → 82.746813 | 5,295,796,053 |
+| 512 | 3.169198 → 3.103757 | 11.051233 → 10.913799 | 698,483,116 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | Peak stack bytes, QEMU / Nordic |
+|---|---:|---:|---:|
+| 1024 | 19,344 → 19,336 | 19,324 → 19,304 | 2,760 / 2,728 |
+| 512 | 10,864 → 10,840 | 10,828 → 10,808 | 2,456 / 2,424 |
+
+Each degree used twenty new deterministic public inputs (fixture
+selectors 20 through 39) on both platforms. All twenty measurements
+per degree had identical ticks on QEMU and identical cycles on Nordic.
+The previous series used different inputs. Timing runs disabled
+interrupts. Two extra QEMU boots with SysTick enabled contribute to
+the memory peaks. A microsecond timer resolved 32-bit cycle counter
+wrap on the 64 MHz nRF52840. Nordic ran key generation in SRAM and
+resumed installed firmware after each measurement.
+
+The largest measured static workspace plus stack left 664 bytes
+below 20,000. Static buffers account for 16,576 bytes at 1024 and
+8,384 at 512. The budget assumes separate 16 KiB and 8 KiB expanded
+key slots. Code, transport and other firmware overhead are excluded.
+These figures cannot establish a whole-device bound on the SLC38IMA800A8.
+
+#### Implementation
+
+* In long number-theoretic transform blocks, convert the public root
+  from Montgomery form once and reuse its Shoup factor for at least
+  four butterflies. Short blocks retain Montgomery multiplication.
+  Explicit slice splits avoid compiler-generated division. The linked
+  instruction audit pins both paths. The choice depends on stage length.
+* In the Thumb-2 residue loop, each intermediate digit stays below
+  2^31. Canonical reduction occurs after the loop. For CRT centering,
+  a low-to-high borrow computes the mask for the subtraction. Local
+  Qwen4 suggested tightening the subtraction. Its proposed conditional
+  instructions and borrow handling were unsuitable. The implementation
+  loads both operands and subtracts the masked value on every iteration.
+* The public-key digest absorbs directly into the interleaved SHAKE
+  state, avoiding the larger native permutation stack frame. Tests
+  cover partial and exact rate blocks and both encoded key lengths.
+
+Before the transform change, four Nordic pilots per degree took
+83.780 and 11.061 seconds respectively. The latter was a regression.
+Those eight measurements are excluded from the final series.
+
+#### Fixed work and exhaustion
+
+| Degree | Screen widths, before → after | Solves | Parity windows | Exhaustions in 73,728 development inputs | Exhaustions in 8,192 additional inputs |
+|---|---|---:|---:|---:|---:|
+| 1024 | 124 + 117 + 125 → 124 + 117 + 128 | 9 | 1,552 | 80 → 79 | 6 → 6 |
+| 512 | 100 → 101 | 4 | 440 | 58 → 57 | 6 → 6 |
+
+Every call runs all slots and retains the first acceptable key. The
+signer still schedules four attempts at 1024 and three at 512. The
+additional inputs encode indices 0 through 2,047 in little-endian order
+followed by 28 copies of 23, 91, 163 or 241 decimal. Replaying the
+150 possible exhaustion cases with both generator versions confirmed
+the predictions and found no lost successes. Both recovered keys matched
+ordinary key generation. The development data informed the chosen
+widths. The observed counts do not establish a lower failure probability
+on unseen inputs.
+
+#### Independent verification and timing
+
+All forty Nordic key pairs matched the corresponding QEMU bytes.
+The forty primary QEMU pipeline outputs matched ordinary generation
+for key pairs, expanded slots and signatures. Python checked the
+public key equation at every transform point and verified the digest.
+The independent verifier accepted 46 records and rejected every
+wrong-message control. These comprised 42 QEMU pipeline records,
+two success controls and two host signatures from recovered keys.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 20 | 2,935,195,708 | 675,359,009 |
+| 512 | 20 | 387,969,633 | 90,646,161 |
+
+Per degree, the ordered instruction and memory address fingerprints
+matched across all twenty successful inputs. Each success and exhaustion
+pair below also matched through the public key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 1597 | 135 / 136 | 2,935,185,571 | 675,352,798 |
+| 512 | 1435 | 11 / 12 | 387,965,013 | 90,643,121 |
+
+Host tests passed for compact (39) and default (12) key generation, both common
+library configurations (16 each), 18 instruction checker tests and 1,032 scripted
+parity cases. The Cortex-M3 arithmetic build compared 15,092 root
+products across all 308 primes against wide arithmetic and Montgomery
+reduction. It also checked centered residues at digit boundaries,
+strided reductions and 65,536 randomized CRT cases. Six QEMU images
+passed the instruction audit with existing public exclusions.
+
+The failure comparison ends before output clearing and status return.
+Exhaustion remains observable. Automatically starting another budget
+can reveal retries through latency. These checks cover the measured
+builds and inputs. They cannot prove constant time on arbitrary inputs
+or exclude physical side channels.
+
+### Twenty-run evaluation of fixed-budget key generation (16 December 2026)
+
+The revised generator reduced FN-DSA-1024 key generation by 0.316 s
+on Nordic. Its measured peak fell by 16 bytes on Nordic and 32 bytes
+on QEMU with interrupts. Wider fixed
+screens recovered one 1024 key and five 512 keys on the development
+inputs. Exhaustion on a separate 8,192 inputs per degree was unchanged.
+
+| Degree | Cortex-M3 QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 24.222527 → 23.981521 | 84.165771 → 83.850053 | 5,366,403,388 |
+| 512 | 3.193715 → 3.169198 | 11.081689 → 11.051233 | 707,278,924 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | Peak stack bytes, QEMU / Nordic |
+|---|---:|---:|---:|
+| 1024 | 19,376 → 19,344 | 19,340 → 19,324 | 2,768 / 2,748 |
+| 512 | 10,880 → 10,864 | 10,844 → 10,828 | 2,480 / 2,444 |
+
+Each platform ran twenty public seeds per degree, including the ten
+from the preceding evaluation. Each degree had one QEMU tick count
+and one Nordic cycle count across its twenty runs with interrupts
+disabled. Two additional QEMU boots with SysTick enabled contribute
+to the memory peaks. Nordic ran key generation in SRAM on a 64 MHz
+nRF52840. A separate timer resolved cycle counter wrap. The probe
+resumed installed firmware after every run.
+
+Static workspace (16,576 or 8,384 bytes) plus measured stack left
+at least 656 bytes below 20,000. This budget assumes separate storage
+for the 16 KiB or 8 KiB expanded key. It excludes benchmark code,
+transport and other firmware. The measurements do not establish a
+whole-device bound on the SLC38IMA800A8.
+
+#### Arithmetic and fixed work
+
+Following a local Qwen4 review, CRT reconstruction now computes the
+public Shoup factor once per prime. The Thumb-2 loop uses 16-bit
+partials and maps the estimated remainder minus p into the interval
+[-p, 0) before adding a reduced digit. Its loop branch uses flags
+from the public index decrement. The instruction checker pins that
+sequence. Separate preparation, reconstruction and reduction functions
+let the intermediate NTRU steps reuse stack space.
+
+The first Nordic pilot used 369 screens for 1024 and took 84.232 s.
+The final version uses a shorter modular correction and 366 screens.
+Both variants retain their full solve counts and first acceptable
+key selection. Signing retains four attempts for 1024 and three for
+512. No automatic second budget was added.
+
+| Degree | Screen widths, before → after | Solves | Parity windows | Exhaustions in 65,536 development inputs | Exhaustions in 8,192 additional inputs |
+|---|---|---:|---:|---:|---:|
+| 1024 | 124 + 117 + 114 → 124 + 117 + 125 | 9 | 1,540 | 72 → 71 | 9 → 9 |
+| 512 | 98 → 100 | 4 | 436 | 58 → 53 | 5 → 5 |
+
+The additional inputs use indices 0 through 2,047 in little-endian
+order followed by 28 copies of 16, 89, 156 or 243 decimal. Both
+generator versions replayed all 144 fixtures predicted to exhaust
+either budget. No previously successful fixture was lost. The
+development inputs informed schedule selection, so their gains
+cannot establish a lower population failure probability.
+
+#### Independent checks and timing limits
+
+All forty Nordic key pairs matched the corresponding QEMU bytes.
+The forty primary QEMU key pairs, expanded keys and signatures
+matched ordinary generation. Python independently checked the public
+key equation at every transform point and checked the public key
+digest. The independent verifier accepted 50 signature records
+and rejected the corresponding wrong messages. This covers 42 QEMU
+pipeline records, two success controls and six host signatures from
+recovered keys. An initial host export used the wrong signature
+length for 512. Correcting the fixture export resolved that failure.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 20 | 2,997,690,107 | 688,656,853 |
+| 512 | 20 | 396,149,776 | 92,745,857 |
+
+Ordered instruction and memory address fingerprints matched across
+the twenty successes per degree. The following exhaustion and success
+controls also matched through the public key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 1597 | 135 / 136 | 2,997,679,970 | 688,650,642 |
+| 512 | 1435 | 11 / 12 | 396,145,156 | 92,742,817 |
+
+The Cortex-M3 arithmetic test compared strided reductions against
+wide arithmetic across all table primes, lengths 0 through 9 and
+strides 1 through 4. It also exercised 65,536 randomized CRT cases.
+The host passed 37 compact tests, 10 default tests, 17 instruction
+checker tests and 1,032 scripted parity cases. Six QEMU images passed
+the long multiply and division audit with existing public exclusions.
+
+Exhaustion remains visible to callers. The comparison stops before
+output clearing and status return. Retrying after exhaustion can
+reveal a second budget through latency. The tested traces and cycle
+counts provide evidence for these builds and fixtures only. They do
+not prove constant time or exclude physical side channels.
+
+### Ten-run evaluation of CRT carry propagation (16 December 2026)
+
+The fixed-budget generator keeps nine solves for FN-DSA-1024 and four
+for FN-DSA-512. It now scans six more candidates in the first 1024 batch
+and one more at 512. Each invocation completes every batch and retains
+the first acceptable key. Signing still uses four and three attempts
+respectively. No key format or acceptance criterion changed.
+
+| Degree | QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 24.466702 → 24.222527 | 84.562685 → 84.165771 | 5,386,609,347 |
+| 512 | 3.218101 → 3.193715 | 11.120374 → 11.081689 | 709,228,106 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,384 → 19,376 | 19,348 → 19,340 | 2,800 / 2,764 |
+| 512 | 10,888 → 10,880 | 10,852 → 10,844 | 2,496 / 2,460 |
+
+The ten public seeds per degree were the same as in the preceding
+benchmark. Each group of ten produced identical QEMU ticks and identical
+Nordic cycle counts. QEMU times use the Cortex-M3 virtual clock with
+SysTick disabled. Two extra interrupt-enabled boots contribute to the RAM
+peaks. Nordic measured key generation alone in SRAM on a 64 MHz nRF52840
+with interrupts disabled. A separate microsecond timer resolved the cycle
+counter wrap. The installed firmware resumed after each measurement.
+
+Measured static workspace plus peak stack stayed at least 624 bytes
+below 20,000. The separate 16 KiB and 8 KiB expanded slots, benchmark
+code, firmware and transport overhead are outside the totals. This was
+not an Infineon hardware measurement.
+
+#### Implementation and tradeoffs
+
+A local Qwen4 review suggested computing the CRT carry in 32-bit words.
+The proposed carry omitted bit 31. The corrected implementation takes
+the low-word overflow into the high word and shifts bit 31 into the
+next digit's carry. A Rust-only pilot gave negligible speed improvement.
+The Thumb-2 multiply-add loop keeps the multiplier halves and carry in
+registers and checks public bounds before the loop. The timing checker
+pins the carry sequence, including the instructions between ADDS and ADC.
+The workspace and encoding assertions still check the exact lengths.
+Removing their panic formatting operands reduced stack use.
+
+A pilot with 363 screens at 1024 and 99 at 512 was faster on the
+emulator but took 84.854 and 11.123 seconds on Nordic, both slower
+than the previous build. The table excludes the pilot. Each target
+ran the final schedule ten times per degree.
+
+| Degree | Screen widths, before → after | Parity windows | Exhaustions on 57,344 development inputs | Exhaustions on 8,192 fresh inputs |
+|---|---|---:|---:|---:|
+| 1024 | 118 + 117 + 114 → 124 + 117 + 114 | 1,496 | 66 → 65 | 7 → 7 |
+| 512 | 97 → 98 | 428 | 54 → 53 | 5 → 5 |
+
+The fresh seeds contain a four-byte little-endian index from 0 through
+2,047 followed by 28 repetitions of 5, 94, 177 or 232 decimal. Both
+versions reproduced all 132 predicted exhaustion cases. In 130 cases
+both failed and wiped the arena. The recovered 1024 key (suffix 135,
+index 853) and 512 key (suffix 82, index 1383) matched ordinary
+generation. No prior success was lost on the tested inputs. Exhaustions
+fell from 73 to 72 and 59 to 58 per 65,536 inputs respectively. The
+fresh set showed no change. A lower population failure rate remains
+unproven.
+
+#### Independent checks and timing limits
+
+All 20 Nordic key pairs matched the corresponding QEMU bytes. The
+primary QEMU pipeline outputs matched the ordinary generator's keys,
+expanded slots and signatures. Python checked the public-key relation
+and SHAKE digest. The independent verifier accepted 26 signature records
+and rejected all wrong-message controls. They comprise 22 pipeline
+records, two successful controls and two host signatures made with the
+recovered keys.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 10 | 3,027,815,914 | 698,715,670 |
+| 512 | 10 | 399,214,416 | 93,655,081 |
+
+Within each degree the ordered instruction and address fingerprints
+matched across all ten successes. Each pair below also matched through
+the public-key digest across success and exhaustion. The old 1024
+control at index 853 now succeeds, so the comparison uses index 1597.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 1597 | 135 / 136 | 3,027,805,777 | 698,709,459 |
+| 512 | 1435 | 11 / 12 | 399,209,796 | 93,652,041 |
+
+A separate Cortex-M3 build compared 65,536 deterministic randomized
+CRT multiply and strided multiply-add cases with wide arithmetic.
+The host passed 37 compact tests, 10 default tests, 16 instruction
+checker tests and 1,032 scripted parity cases. All six linked images
+passed the audit for long multiplies and division with the existing
+public exclusions.
+
+Exhaustion is visible at the API boundary. The paired comparison ends
+before output clearing and status return. An automatic second budget
+would expose that retry through latency. These results cannot prove
+constant-time execution for arbitrary inputs or exclude other physical
+side channels.
+
+### Ten-run fixed-budget key generation (16 December 2026)
+
+Each degree used ten different public seeds on both targets. Within a
+degree, all ten Nordic cycle counts matched and all ten QEMU keygen
+ticks matched. Two additional QEMU runs enabled SysTick to measure
+interrupt overhead. Nordic measured key generation alone. QEMU also
+expanded each key and signed a test message.
+
+| Degree | QEMU virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles per run |
+|---|---:|---:|---:|
+| 1024 | 24.790243 → 24.466702 | 85.649395 → 84.562685 | 5,412,011,867 |
+| 512 | 3.259416 → 3.218101 | 11.262545 → 11.120374 | 711,703,965 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,392 → 19,384 | 19,356 → 19,348 | 2,808 / 2,772 |
+| 512 | 10,896 → 10,888 | 10,860 → 10,852 | 2,504 / 2,468 |
+
+The Cortex-M3 virtual clock counts guest instructions. The table uses
+SysTick off for time and includes SysTick in the RAM peaks. The nRF52840
+ran the Thumb-2 benchmark from SRAM at 64 MHz with interrupts off. A
+microsecond timer disambiguated cycle-counter wrap. The board resumed
+its installed firmware after each run. The figures include static
+workspace and measured stack. The smallest margin was 616 bytes below
+20,000. Separate 16 KiB and 8 KiB expanded slots, harness code, platform
+firmware and transport overhead are excluded. No Infineon device was
+measured.
+
+#### Changes and tradeoffs
+
+The Arm polynomial update splits the signed multiplier once per column
+and propagates carries with short multiplies and register shifts. The
+loop uses a fixed stride and public limb count. Moving the bounds check
+out of the loop reduced the number of instructions per limb. The bounded
+entry point still checks the exact arena length. Omitting the two length
+values from its panic diagnostic saved eight stack bytes. Separating key
+encoding into another frame raised the peak in a pilot and was discarded.
+
+The first successful candidate wins. Key generation still completes all
+nine solves at 1024 and all four at 512. The 1024 final batch gains
+twelve screens and the single 512 batch gains two. The signer retains
+four and three attempts respectively.
+
+| Degree | Fixed screen widths, before → after | Parity windows | Exhaustions on 49,152 development inputs | Exhaustions on 8,192 fresh inputs |
+|---|---|---:|---:|---:|
+| 1024 | 118 + 117 + 102 → 118 + 117 + 114 | 1,472 | 60 → 55 | 11 → 11 |
+| 512 | 95 → 97 | 424 | 50 → 48 | 6 → 6 |
+
+The development inputs are the previous combined set. Each fresh seed
+starts with a four-byte little-endian index from 0 through 2,047 and
+repeats 7, 83, 158 or 240 decimal in the remaining 28 bytes. Both
+generators replayed all 127 predicted exhaustion cases. The 120 cases
+that still exhausted cleared their work areas. All seven recovered
+keys matched ordinary generation and passed expansion, signing and
+independent verification. No previous success was lost. The fresh set
+shows no measured reduction in exhaustion, so the combined improvements
+of 71 → 66 and 56 → 54 per 57,344 inputs do not establish a lower
+population failure rate.
+
+#### Timing and correctness checks
+
+The 1024 seeds were 2, 90, 1, 46, 26, 145, 174, 225, 3 and 4. The 512
+seeds were 1, 181, 33, 2, 3, 4, 5, 6, 7 and 8. All 20 Nordic key pairs
+matched QEMU byte for byte. Independent Python arithmetic checked the
+public-key relation and SHAKE digest. The 20 primary QEMU pipelines
+matched ordinary key generation, expansion and signature bytes.
+The independent verifier accepted all 31 signature records and rejected
+each wrong-message control. The records cover 22 pipeline boots, two
+successful exhaustion controls and seven host signatures from recovered
+keys.
+
+| Degree | Full traces | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 10 | 3,058,337,790 | 717,418,503 |
+| 512 | 10 | 402,262,621 | 95,306,299 |
+
+Ordered instruction and address fingerprints matched within each degree.
+Separate control builds used the same index and varied only
+the repeated suffix within each pair. Both fingerprints matched through
+the return from the public-key digest.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 853 | 135 / 136 | 3,058,327,642 | 717,412,301 |
+| 512 | 1435 | 11 / 12 | 402,257,978 | 95,303,259 |
+
+The six linked ordinary, paired and bounded images passed the instruction
+audit with the existing public exclusions. The checker pins the limb
+carry sequence and rejects substituted loads or dropped carry operations.
+The Cortex-M3 test compared signed column arithmetic with a wide integer
+reference on 54 boundary combinations and 65,536 deterministic
+randomized columns with signed multipliers and strides from one to four.
+The host checks included 36 compact and 10 default generator tests,
+15 timing checker tests and 1,032 scripted parity cases.
+
+Exhaustion remains visible at the API boundary. Retrying a budget
+automatically would reveal that retry in latency. These measurements
+do not prove constant-time behavior on all inputs or exclude physical
+side channels.
+
+### Fixed-budget key generation with 31-bit products (16 December 2026)
+
+FN-DSA-1024 key generation took **85.649395 s on Nordic**, down 3.22%.
+The highest measured RAM use was **19,392 bytes** on QEMU with
+interrupts enabled. The wider scans recovered ten 1024 keys and fifteen
+512 keys across 49,152 public inputs per degree. Only one recovery per
+degree was on inputs held out of schedule selection.
+
+#### Key generation measurements
+
+| Degree | QEMU Cortex-M3 virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 25.262128 → 24.790243 | 88.503238 → 85.649395 | 5,481,561,257 |
+| 512 | 3.356497 → 3.259416 | 11.751039 → 11.262545 | 720,802,860 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,400 → 19,392 | 19,364 → 19,356 | 2,816 / 2,780 |
+| 512 | 10,904 → 10,896 | 10,868 → 10,860 | 2,512 / 2,476 |
+
+QEMU times use the virtual instruction clock with SysTick off. The peaks
+include tests with SysTick on. The nRF52840 ran from SRAM at 64 MHz with
+interrupts off. A microsecond timer resolved the 1024 cycle-counter wrap.
+The installed firmware resumed after each run. These measurements cover
+static workspace and observed stack. The tightest margin was 608 bytes
+below 20,000. The separate 16 KiB and 8 KiB expanded key slots, harness
+code, firmware and transport overhead are outside these totals. No
+Infineon hardware was tested.
+
+#### Where the savings came from
+
+On the previous 1024 image, rebuilding coefficients by CRT took 486 million
+guest instructions. The main forward and inverse FFT stages together
+took 661 million. The compact Arm path now exploits the 31-bit bounds on
+the CRT limbs and reduction factors. The sum of the two cross products
+and the carry fits in a 32-bit register. The FFT root product propagates
+two halfword carries separately, retaining the signed high word and
+each original rounding. An explicit Thumb UXTH keeps LLVM from forming
+a long multiply. Returning from the inverse stages before the last
+butterfly saved eight stack bytes on each target and degree.
+
+With the old scan widths, the arithmetic and stack pilot took 24.059672
+and 3.212574 virtual seconds for 1024 and 512. The results above include
+30 more 1024 screens and four more 512 screens. The first successful key
+is retained. All batches execute, including empty slots and slots after
+a winner. The ordinary generator's schedule and the signer's fixed
+four and three attempts are unchanged.
+
+| Degree | Screen widths, before → after | Solves | Fixed parity windows |
+|---|---|---:|---:|
+| 1024 | 88 + 117 + 102 → 118 + 117 + 102 | 9 | 1,424 |
+| 512 | 91 → 95 | 4 | 416 |
+
+Each batch stops advancing the committed stream at its last occupied
+slot if full, or at the scan boundary otherwise. Widening a scan cannot
+move either boundary earlier on the same valid stream. Extra speculative
+draws can still exhaust parity. Under the earlier independent uniform-word
+model the parity-only union bounds on the screens are 674 × 2⁻⁶⁴ and
+190 × 2⁻⁶⁴ respectively. They exclude screening and solver failures.
+
+#### Exhaustion on deterministic public inputs
+
+| Inputs per degree | 1024 failures, before → after | 512 failures, before → after |
+|---|---:|---:|
+| 40,960 development streams | 51 → 42 | 59 → 45 |
+| 8,192 held-out streams | 19 → 18 | 6 → 5 |
+| 49,152 combined | 70 → 60 | 65 → 50 |
+
+The development set is the preceding build's combined set. The held-out
+seeds start with a four-byte little-endian index from 0 through 2,047.
+The remaining 28 bytes repeat 11, 73, 152 or 249 decimal. Both bounded
+generators replayed all 135 cases where either schedule predicted
+exhaustion. Both versions matched all predictions. In 110 cases both
+failed and cleared the arena.
+All 25 recoveries matched ordinary key generation byte for byte and
+have regression tests for the work counts and first key. No observed
+success was lost. The held-out differences are too small to establish a
+population failure rate.
+
+#### Verification and timing limits
+
+The 16 QEMU pipeline boots reproduced the ordinary keys, expanded
+slots and signatures. The four Nordic key pairs matched QEMU exactly.
+An independent Python check verified the SHAKE digest and the public
+key relation at each transform point. The independent signature verifier
+accepted 43 records and rejected every wrong-message control. These
+include 16 pipeline records, two successful controls below and signatures
+made on the host after expanding all 25 newly recovered keys.
+
+| Degree | Traced successes | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 8 | 3,098,780,421 | 737,720,741 |
+| 512 | 3 | 407,426,964 | 97,792,469 |
+
+Ordered instruction and memory-access fingerprints matched within each
+degree. Nordic cycles matched for seeds 2 and 90 at 1024 and 1 and 181
+at 512. Separate QEMU builds compared exhaustion and success through
+the return from the public-key digest. Only the repeated seed suffix
+changed within each pair. Both fingerprints matched across outcomes.
+Each failing boot returned only a 12-byte failure record.
+
+| Degree | Index | Failure / success suffix | Instructions through digest | Memory accesses |
+|---|---:|---:|---:|---:|
+| 1024 | 853 | 135 / 136 | 3,098,770,273 | 737,714,539 |
+| 512 | 1435 | 11 / 12 | 407,422,321 | 97,789,429 |
+
+The final invariant check now combines the validity and exhaustion bits
+before branching. The previous compiler output tested the result flag
+separately before public-key reconstruction. The linked audit checks
+the combined test and rejects changes to the predicated FFT register
+moves. Both degrees passed in ordinary, paired and bounded modes. No
+long multiply or divide was found in the protected paths. The existing
+exclusions for public encoding, expansion indices and formatting remain.
+
+The host passed 35 compact keygen tests, 10 default keygen tests and 15
+timing checker tests. The standalone parity harness now passes the mode
+explicitly and checks 516 ordinary and 516 bounded cases, including
+first acceptance beyond tail 64. A separate Cortex-M3 build compared
+FFT and CRT products with reference arithmetic, checked maximal carries
+and the reduction factor bound for every prime, then reproduced the 512
+pipeline output.
+
+The caller still learns whether the budget exhausted. The comparison
+across outcomes ends at the public-key digest, before output clearing
+and status return. Starting a second budget on failure would expose
+that retry in response time. Matching traces and cycle counts on these
+fixtures cannot prove constant-time execution on every input or rule
+out other physical side channels.
+
+### Non-restoring reciprocal and wider fixed scans (previous build)
+
+The experimental generator runs the full schedule even after the first
+successful solve. The 1024 first batch grows by seven screens. The 512
+batch grows by three. All other scan widths and solve counts are unchanged.
+The ordinary authenticator path, signing budgets and formats are unchanged.
+
+| Degree | Screen widths, before → after | Solves | Fixed parity windows |
+|---|---|---:|---:|
+| 1024 | 81 + 117 + 102 → 88 + 117 + 102 | 9 | 1,304 |
+| 512 | 88 → 91 | 4 | 400 |
+
+Four windows cover the two polynomial draws per screen, per replay
+(two per solve) and in the final reconstruction. The parity-only screen
+union bounds under the earlier independent uniform-word model are
+614 × 2⁻⁶⁴ and 182 × 2⁻⁶⁴. These exclude screening and solver exhaustion.
+
+#### Key generation measurements
+
+| Degree | QEMU Cortex-M3 virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 25.502733 → 25.262128 | 89.575745 → 88.503238 | 5,664,207,239 |
+| 512 | 3.387639 → 3.356497 | 11.899500 → 11.751039 | 752,066,489 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,416 → 19,400 | 19,384 → 19,364 | 2,824 / 2,788 |
+| 512 | 10,920 → 10,904 | 10,888 → 10,868 | 2,520 / 2,484 |
+
+QEMU virtual seconds use SysTick off. The peaks include interrupt-enabled
+runs. Nordic ran key generation from SRAM at 64 MHz on an nRF52840 with
+interrupts disabled. A microsecond timer resolved the 1024 cycle-counter
+wrap. The board resumed its installed firmware after each measurement.
+The totals include static workspace and measured stack and leave at least
+600 bytes below 20,000. They exclude harness code, separate 16 KiB and
+8 KiB expanded key slots, firmware and transport overhead. No Infineon
+hardware was measured.
+
+#### Arithmetic and stack changes
+
+The reciprocal loop tracks the trial difference and uses the carry
+from doubling it to select the next signed correction. Each bit takes
+seven Thumb instructions instead of ten, with two fixed 32-bit passes.
+The last inverse FFT butterfly omits a product whose root factor is zero.
+The remaining two products retain their individual roundings. Montgomery
+reduction forms its correction independently of the high-word carry chain.
+
+Separating the adjoint scaling and norm accumulation from the FFTs
+reduced the screening stack. Inlining the outer NTT subtraction and
+the CRT multiply-add reduced the solver peak. With the old screen widths
+the combined pilot took 25.077697 and 3.318773 QEMU seconds respectively.
+The measurements above include the additional screens.
+
+#### Exhaustion on deterministic public inputs
+
+| Inputs per degree | 1024 failures, before → after | 512 failures, before → after |
+|---|---:|---:|
+| 32,768 earlier streams | 43 → 41 | 50 → 47 |
+| 8,192 held-out streams | 11 → 10 | 12 → 12 |
+| 40,960 combined | 54 → 51 | 62 → 59 |
+
+Each extended seed starts with a four-byte little-endian index from 0
+through 2,047. The other 28 bytes repeat the suffix. The earlier streams
+are the combined set from the previous section below. New suffixes 31,
+64, 159 and 227 (decimal) were held out of schedule selection.
+
+All 116 cases exhausting either modeled budget were run through both
+bounded generators. The six recovered keys matched ordinary generation
+and passed independent public-key relation and SHAKE checks. The other
+110 still exhausted. Failed calls cleared their arenas. No previous
+success was lost on these sets. All six recoveries have regression tests
+for exact work counts and key bytes. The held-out set gained one 1024
+key and no 512 keys. The sample does not establish a population rate.
+
+#### Verification and timing limits
+
+The 16 QEMU boots matched the ordinary key, expansion and signature
+bytes. The independent verifier accepted each signature and rejected
+the wrong-message controls. The four Nordic keys matched QEMU byte for
+byte and passed independent SHAKE and public-key relation checks.
+
+| Degree | Traced successes | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 8 | 3,157,765,963 | 687,856,067 |
+| 512 | 3 | 419,562,152 | 93,326,984 |
+
+The ordered instruction and address fingerprints matched within each
+degree. The Nordic cycle counts matched for seeds 2 and 90 at 1024 and
+1 and 181 at 512. A separate 1024 build fixed the seed index to 1352.
+Suffix 49 exhausted and 50 succeeded. Through the return from the last
+reconstruction draw both recorded 3,154,905,473 instructions and
+687,246,851 accesses with the same ordered fingerprints. The failing
+boot emitted only the 12-byte failure record.
+
+The linked audit covered both degrees in ordinary, paired and bounded
+modes. It now checks the FFT stages and residue helper as well as fixed
+slot order and parity windows. The public encoding, formatting and
+expansion-index exclusions are unchanged. Use the bounded reproduction
+commands below with a matching ordinary baseline. The comparison reused
+ordinary UART records after checking ELF identity and extended the host
+watchdog for concurrent guests.
+
+The host suites passed 33 compact keygen tests, 10 default keygen
+tests and 14 timing checker tests. An additional Cortex-M3 build
+compared the assembly reciprocal against general fixed-point division
+on zero, signed power-of-two boundaries and 65,536 deterministic
+inputs. It then reproduced the ordinary 512 key, expansion and
+signature. The instruction audit pins the seven-operation carry chain
+in both halves of the reciprocal and checks the final inverse stage.
+
+The result still reveals exhaustion. Automatically starting another
+budget can expose this in response latency. Matching public-fixture
+traces and cycle counts do not prove constant time for all inputs or
+rule out leakage on physical devices.
+
+### Fixed-budget screening and stack reduction (previous build)
+
+The experimental generator keeps nine solves at 1024 and four at 512.
+It uses the time saved in the FFT to screen ten more candidates at 1024
+and two more at 512. The public widths are fixed before sampling. A key
+found early is retained by masked selection while all remaining slots
+execute. Exhaustion clears the arena and returns failure. The default
+authenticator path, key formats and signing budgets are unchanged.
+
+| Degree | Screen widths, before → after | Solves | Fixed parity windows |
+|---|---|---:|---:|
+| 1024 | 81 + 104 + 105 → 81 + 117 + 102 | 9 | 1,276 |
+| 512 | 86 → 88 | 4 | 388 |
+
+A full batch resumes after the last selected survivor, which can be
+earlier than the scan boundary. Widths count executed screens, including
+speculative work. Two windows per polynomial cover the screens, both
+draws per solve and final reconstruction. Using the earlier independent
+uniform-word model, the parity-only union bounds for the screens are
+600 × 2⁻⁶⁴ and 176 × 2⁻⁶⁴. They exclude screening and NTRU exhaustion.
+
+#### Key generation measurements
+
+| Degree | QEMU Cortex-M3 virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 25.932118 → 25.502733 | 90.931225 → 89.575745 | 5,732,847,666 |
+| 512 | 3.460089 → 3.387639 | 12.130841 → 11.899500 | 761,568,011 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,496 → 19,416 | 19,460 → 19,384 | 2,840 / 2,808 |
+| 512 | 11,008 → 10,920 | 10,972 → 10,888 | 2,536 / 2,504 |
+
+QEMU virtual time uses SysTick off. Peak RAM includes SysTick-on boots.
+The nRF52840 ran keygen from SRAM at 64 MHz with interrupts disabled.
+The independent microsecond timer resolved the DWT counter wrap at 1024.
+The installed firmware resumed after each test. Static buffers and
+watermarked stack are included. The harness image, separate 16 KiB and
+8 KiB expanded key slots and application and transport overhead are
+excluded. The highest measured total leaves 584 bytes below 20,000.
+These figures are for test harnesses. No Infineon hardware was measured.
+
+#### Where the savings came from
+
+The first forward butterfly on integer screening inputs uses the equal
+real and imaginary components of the first root. Multiplying the integer
+sum and difference is exact in Q32.32. The later stages still perform the
+three separately rounded products. Both FFT directions now use explicit
+real and imaginary half-blocks. A pilot using zipped chunk iterators
+introduced two Thumb division instructions on public lengths. Explicit
+block indices removed them without changing the instruction exclusions.
+
+The deepest stack write in the 512 pilot came from hashing the encoded
+public key. The generator now resets the spent reconstruction stream and
+writes the digest straight into the signing key. The residue transform
+also returns before CRT reconstruction so the two stages can reuse stack
+space. Tests compare FFT outputs with scalar indexing and generic complex
+multiplication, and compare reused SHAKE state with fresh public-key hashes.
+
+#### Fixed-budget exhaustion
+
+| Corpus per degree | 1024 failures, before → after | 512 failures, before → after |
+|---|---:|---:|
+| 24,576 development streams | 37 → 33 | 37 → 35 |
+| 8,192 held-out streams | 11 → 10 | 15 → 15 |
+| 32,768 combined | 48 → 43 | 52 → 50 |
+
+For each suffix byte, the first four seed bytes encode indices 0 through
+2,047 in little-endian order and the other 28 bytes repeat the suffix.
+Development suffixes were 121, 49, 167, 202, 37, 82, 151, 219, 22, 68,
+139 and 208 in decimal. The held-out suffixes were 14, 57, 135 and 201.
+They were excluded from width selection. All 100 inputs that exhausted
+either schedule were replayed through both bounded generators. Seven
+recovered keys matched ordinary generation and passed independent
+public-key and digest checks. The remaining 93 still exhausted. Every
+failed replay wiped its arena. No prior success was lost on these sets.
+
+Changing the 1024 batch boundary can lose successes on other streams.
+The held-out sample gained one 1024 key and no 512 keys. These small
+differences do not establish a lower population exhaustion rate.
+
+#### Verification and remaining timing risk
+
+The 16 QEMU boots matched the ordinary key, expansion and signature
+bytes. The independent verifier accepted each signature and rejected
+the wrong-message controls. The four Nordic keys matched QEMU byte for
+byte and passed independent SHAKE and public-key relation checks.
+
+| Degree | Traced successes | Instructions per keygen | Memory accesses per keygen |
+|---|---:|---:|---:|
+| 1024 | 8 | 3,187,841,669 | 709,069,339 |
+| 512 | 3 | 423,454,812 | 96,647,909 |
+
+The ordered instruction and address fingerprints matched within each
+degree. The Nordic cycle counts matched for seeds 2 and 90 at 1024 and
+1 and 181 at 512. A separate 1024 build fixed the seed index to 1352.
+Suffix 49 exhausted and 50 succeeded. Through the return from the last
+reconstruction draw both recorded 3,184,922,799 instructions and
+708,397,134 accesses with the same ordered fingerprints. The failing
+boot emitted only the 12-byte failure record.
+
+The linked audit covered both degrees in ordinary, paired and bounded
+modes. It now checks the FFT stages and residue helper as well as fixed
+slot order and parity windows. The public encoding, formatting and
+expansion-index exclusions are unchanged. Use the bounded reproduction
+commands below with a matching ordinary baseline. The comparison reused
+ordinary UART records after checking ELF identity and extended the host
+watchdog for concurrent guests.
+
+The release suites passed 33 compact keygen tests including the extended
+runs, 10 default keygen tests, 16 shared primitive tests and 14 timing
+checker tests. The seven recovered cases have dedicated regression
+coverage for key identity and exact screen and solve counts.
+
+The final result distinguishes exhaustion from success. A caller that
+automatically starts another budget can expose this event in response
+latency. The measurements cover selected public fixtures on pinned
+builds. They do not establish constant time for every input or exclude
+power, electromagnetic or device-specific timing leakage.
+
+### Nine fixed solves for FN-DSA-1024 (previous build)
+
+The experimental 1024 generator now runs three batches of three solves.
+The ninth solve recovers repeated-byte seed 225. Changing the batch
+boundaries can also lose previously successful streams. The 512 generator
+retains one batch of four solves. Neither generator returns early on
+finding a key. Both retain the first valid solution and wipe the arena on
+exhaustion. The experimental budget is separate from the authenticator
+default. Signing still schedules four attempts at 1024 and three at 512.
+
+| Degree | Screen widths, previous → current | Solves | Parity windows |
+|---|---|---:|---:|
+| 1024 | 126 + 165 → 81 + 104 + 105 | 8 → 9 | 1,236 |
+| 512 | 80 → 86 | 4 → 4 | 380 |
+
+A full batch resumes after its last selected survivor. A partial batch
+continues at the scan boundary. Empty slots execute dummy work. The same
+two windows per polynomial cover every screen, both replays per solve
+and final reconstruction. Applying the earlier independent uniform word
+model to the screens gives parity exhaustion bounds of 580 × 2⁻⁶⁴ and
+172 × 2⁻⁶⁴ respectively. These bounds exclude screening and solver failure.
+
+#### Key generation measurements
+
+| Degree | QEMU Cortex-M3 virtual seconds, before → after | Nordic seconds, before → after | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 26.591295 → 25.932118 | 91.657349 → 90.931225 | 5,819,598,417 |
+| 512 | 3.733085 → 3.460089 | 12.846406 → 12.130841 | 776,373,827 |
+
+| Degree | QEMU peak bytes, before → after | Nordic peak bytes, before → after | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,664 → 19,496 | 19,628 → 19,460 | 2,920 / 2,884 |
+| 512 | 11,472 → 11,008 | 11,436 → 10,972 | 2,624 / 2,588 |
+
+QEMU times use SysTick off. Peak RAM includes the interrupt-enabled
+boots. The 1024 peak leaves 504 bytes below 20,000. The Nordic harness
+ran key generation alone from SRAM on an nRF52840 at 64 MHz with
+interrupts disabled. A separate microsecond timer disambiguated one
+DWT counter wrap at 1024. The installed firmware resumed after each run.
+RAM totals cover static workspace and measured stack. They exclude
+the harness image, separate 16 KiB and 8 KiB expanded key slots and
+full firmware and transport costs. No Infineon hardware was measured.
+
+The first nine-solve pilot with 306 screens took 26.403465 virtual
+seconds and 92.619319 seconds on Nordic. Reducing the total to 290
+screens brought both times below the previous eight-solve build.
+Degree-specific storage removes one 1024 cursor and halves the 512
+saved polynomial. Mirrored coefficient pairs share a modular inversion
+through a prefix product in existing scratch. Zero denominators are
+isolated and masked. The solver reuses shifted columns and Montgomery
+coefficients and skips unused inverse transforms on public dimensions.
+More transform roots reside in read-only storage. CRT reduction uses a
+public precomputed quotient factor for the radix.
+
+#### Exhaustion on deterministic public inputs
+
+| Inputs per degree | 1024 exhausted, before → after | 512 exhausted, before → after |
+|---|---:|---:|
+| 8,192 held-out streams | 19 → 12 | 25 → 15 |
+| 8,192 development streams | 17 → 10 | 13 → 10 |
+| 256 repeated-byte seeds | 1 → 0 | 0 → 0 |
+
+The extended seeds use a little-endian 32-bit index from 0 through
+2,047 followed by 28 identical bytes. The held-out suffixes are
+0x25, 0x52, 0x97 and 0xdb. The development suffixes are 0x79, 0x31,
+0xa7 and 0xca. Development results informed the schedule choice.
+These are sample counts. They do not establish a population failure rate.
+
+At 1024, the new schedule recovered nine held-out streams and lost two
+that previously succeeded (suffix 0x52 at index 999 and 0x97 at 1063).
+The development set also gained nine and lost two. At 512, the wider
+scan gained ten held-out streams and three development streams without a
+loss. The previous and current generators replayed all 78 extended
+fixtures where either budget exhausted. Every successful replay matched
+ordinary key generation. The independent checker recomputed the public
+key relation at every transform point and checked the SHAKE digest.
+Every failed replay cleared the arena.
+
+#### Verification and timing limits
+
+- All 16 QEMU boots reproduced the ordinary encoded key, expansion and
+  signature. The independent verifier accepted the signatures and
+  rejected the wrong-message controls. The four Nordic keys matched
+  QEMU byte for byte and passed the independent public-key checks.
+- All eight 1024 traces matched at 3,241,514,761 instructions and
+  736,291,624 memory accesses. All three 512 traces matched at
+  432,511,059 instructions and 100,861,003 memory accesses. Ordered
+  instruction and memory-address fingerprints matched within each
+  degree. Nordic cycle counts matched across seeds 2 and 90 at 1024
+  and seeds 1 and 181 at 512.
+- A separate 1024 fixture fixed the first four seed bytes to index 1352.
+  Suffix 0x31 exhausted and 0x32 succeeded. Through the return from the
+  final reconstruction draw, both recorded 3,238,586,886 instructions,
+  735,615,168 memory accesses and identical ordered fingerprints.
+  The failing boot emitted only the 12-byte failure record.
+- The release suites passed 31 compact and 10 default keygen tests.
+  All 14 timing checker tests passed. The linked audit covered both
+  degrees in ordinary, paired and bounded modes, including the batch
+  inverse, shifted columns, fixed slots and parity windows. Existing
+  public encoding, index and formatting exclusions still apply.
+
+Use the bounded commands in the parity section below. The timing run
+reused archived ordinary boots after comparing their ELF images. Seed
+225 was run separately against both images and is now part of the
+bounded reproduction scripts. Only the host watchdog was extended
+for concurrent runs.
+
+Matching traces bound the evidence to these public fixtures, the pinned
+compiler and the tested binaries. They do not prove constant time or
+resistance to physical leakage. Exhaustion is visible. Returning failure
+and silently starting another budget would expose different latencies.
+Do not automatically repeat a failed call.
+
+### Faster transforms and wider fixed scans (previous build)
+
+The experimental generator keeps four NTRU solves per batch and runs
+every slot, including dummy slots. The work saved in the transforms and
+CRT reconstruction goes partly to screening more candidates. The
+authenticator default, signing attempt counts and key formats are unchanged.
+
+| Degree | Screens, previous → current | Solves | Parity windows per call |
+|---|---:|---:|---:|
+| 1024 | 124 + 130 → 126 + 165 | 8 | 1,232 |
+| 512 | 70 → 80 | 4 | 356 |
+
+The public scan lengths and two windows per polynomial fix the sampler
+work. A full batch resumes after its fourth survivor. A partial batch
+resumes at its scan boundary. Widening both 1024 scans can only extend
+the reach of the schedule on a complete serial stream. Exhausting a
+required parity draw still invalidates the entire call. The earlier
+parity analysis gives union bounds of 582 × 2⁻⁶⁴ and 160 × 2⁻⁶⁴ for
+1024 and 512 respectively under the independent uniform word model.
+Those bounds exclude screening and NTRU exhaustion.
+
+#### Arithmetic and stack changes
+
+The NTT and inverse NTT split each public-size block into two halves
+and process paired coefficients. Inlining the same short Montgomery
+product keeps the modulus and factor halves available across butterflies.
+CRT reduction starts with the leading limb instead of multiplying an
+initial zero. The first-limb handling depends only on public lengths.
+The compact lift shares the solver frame and the orthogonal norm check
+uses a separate frame. Tests cover strided residues against wide
+arithmetic, forward and inverse transforms, parity exhaustion, fixed
+stage counts and byte-for-byte agreement with ordinary generation.
+
+#### Key generation measurements
+
+| Degree | QEMU virtual seconds, previous → current | Nordic seconds, previous → current | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 27.764112 → 26.591295 (−4.22%) | 99.911829 → 91.657349 (−8.26%) | 5,866,070,291 |
+| 512 | 3.944033 → 3.733085 (−5.35%) | 14.148824 → 12.846406 (−9.21%) | 822,169,968 |
+
+| Degree | QEMU peak bytes, previous → current | Nordic peak bytes, previous → current | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,672 → 19,664 | 19,640 → 19,628 | 3,088 / 3,052 |
+| 512 | 11,480 → 11,472 | 11,448 → 11,436 | 3,088 / 3,052 |
+
+The Cortex-M3 QEMU times use SysTick off. Peak measurements include
+SysTick on QEMU. The nRF52840 ran from SRAM at 64 MHz with interrupts
+disabled. The microsecond timer resolves one DWT wrap at 1024.
+Nordic times use seed 2 for 1024 and seed 1 for 512. The board resumed
+its installed firmware after each run. The 1024 peak leaves 336 bytes
+below 20,000. The separate 16 KiB and 8 KiB expanded key slots and
+full firmware and transport overhead are outside these measurements.
+No Infineon device was measured.
+
+#### Exhaustion
+
+| Inputs per degree | 1024 failures, previous → current | 512 failures, previous → current |
+|---|---:|---:|
+| 8,192 fresh extended seeds | 25 → 23 | 36 → 16 |
+| 8,192 earlier extended seeds | 19 → 17 | 21 → 13 |
+| 256 repeated-byte seeds | 1 → 1 | 0 → 0 |
+
+The full new generator replayed all 61 fresh cases that exhausted
+either modeled schedule. All 22 recovered keys matched ordinary generation.
+The other 39 calls cleared the arena. No prior success was lost on these
+sets. All 511 successes on the repeated-byte sets matched ordinary keys.
+
+The earlier set uses suffixes 0x79, 0x31, 0xa7 and 0xca. The fresh set
+uses 0x93, 0xe7, 0x5d and 0x2f. Each suffix fills 28 bytes after a
+little-endian index from 0 to 2047. The serial model records survivor
+positions through the first successful solve and applies each fixed
+schedule to those positions. The counts are empirical.
+
+All 40 failures on the earlier set were reproduced with the previous
+bounded generator and replayed through the current one. Ten recovered
+keys matched ordinary generation and passed independent SHAKE and
+public-key checks. Thirty exhausted calls cleared their arenas. At 1024,
+indices 412 and 2033 with suffix 0xa7 now succeed. All 17 remaining
+failures needed more than eight solves, including 11 needing exactly
+nine. More screening alone cannot recover those inputs.
+
+A three-batch pilot with three solves per batch reached a ninth solve,
+but changed which inputs exhausted the budget. The 64 + 96 + 92
+schedule lost previously successful inputs in the development corpus.
+The selected schedule retains the prior slot count and batch structure.
+Repeated-byte seed 225 at 1024 still needs nine solves and emitted only
+the QEMU failure record.
+
+#### Verification and timing limits
+
+- At 1024, all 7 QEMU traces each recorded 3,323,911,873 instructions
+  and 784,002,250 memory accesses in keygen.
+- At 512, all 3 QEMU traces each recorded 466,635,596 instructions
+  and 110,081,624 memory accesses in keygen.
+- The ordered instruction and address fingerprints matched within each
+  degree. All ten instrumented UART records matched the plain boots.
+- All 15 QEMU boots reproduced ordinary key, expansion and signature
+  payloads. Independent signature verification and wrong-message
+  controls passed. Nordic measured identical cycle counts on seeds
+  2 and 90 at 1024 and 1 and 181 at 512. Each of the four keys matched
+  QEMU and passed independent SHAKE and public-key relation checks
+  at every NTT point.
+- All 29 compact, nine default and 14 timing-audit tests passed.
+  All six linked bounded, paired and ordinary images passed the audit.
+  Paired and ordinary guests reproduced the seed 2 reference outputs.
+
+The linked audit pins control transfers for both transforms and the
+inlined lift. It covers the existing long-product and division checks
+with the documented public-index, encoding and formatting exclusions.
+The transform contains predicated register arithmetic for modular
+correction. Trace equality on successful public fixtures is evidence
+about those paths only. Failure is observable, and caller retries can
+expose it. These measurements do not establish physical constant time.
+
+Use the reproduction commands below with an ordinary timing baseline.
+This comparison reused archived ordinary UART fixtures after checking
+the corresponding ELF files byte for byte. The concurrent run extended
+only the host watchdog. Guest timer settings were unchanged.
+
+### Bounded parity and fixed-budget key generation (previous build)
+
+The experimental bounded generator now caps each polynomial at two
+32-word parity windows. Both windows run even when the first tail works.
+The sampler retains the first acceptable coefficient and its exact SHAKE
+position. If neither window succeeds on a required draw, a sticky flag
+invalidates the result. All remaining screens, solves and reconstruction
+still run. The generator wipes the arena and returns `None`. A discarded
+speculative g draw after a noninvertible f does not advance the stream
+or count as a required draw. Ordinary and paired generation retain their
+refill behavior.
+
+| Degree | Previous screens | Current screens | Fixed solves | Parity windows per call |
+|---|---:|---:|---:|---:|
+| 1024 | 124 + 124 | 124 + 130 | 8 | 1,084 |
+| 512 | 68 | 70 | 4 | 316 |
+
+The first 1024 batch still resumes after the fourth survivor or the end
+of its scan, whichever comes first. The extra six screens go to the last
+batch, where they can reach late candidates without changing that first
+boundary. They cannot rescue a stream needing nine solves.
+
+SHAKE alignment handles the one-word shift separately and processes the
+remaining shifts in pairs of 16-bit words. FFT root sums have signed high
+words in the range −2 through 1. Two masks replace a general product while
+retaining all three fixed-point roundings. The seed uses the first 32
+bytes of the arena and is wiped before screening. Expanding the scale
+helper inline produced two long multiplies and was discarded.
+
+#### Measured key generation
+
+| Degree | Cortex-M3 QEMU seconds, previous → current | Nordic seconds, previous → current | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 28.027507 → 27.764112 (−0.94%) | 101.339903 → 99.911829 (−1.41%) | 6,394,357,053 |
+| 512 | 3.980273 → 3.944033 (−0.91%) | 14.358985 → 14.148824 (−1.46%) | 905,524,745 |
+
+| Degree | QEMU peak bytes, previous → current | Nordic peak bytes, previous → current | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,696 → 19,672 | 19,664 → 19,640 | 3,096 / 3,064 |
+| 512 | 11,504 → 11,480 | 11,472 → 11,448 | 3,096 / 3,064 |
+
+QEMU timings are virtual seconds with SysTick off. Peak RAM includes
+SysTick on QEMU. Nordic ran from SRAM on an nRF52840 at 64 MHz, with
+the installed firmware resumed after each run. Both 1024 timers read
+99,911,829 µs. The 512 readings differed by one microsecond while DWT
+cycles matched. The timer resolves one DWT wrap at 1024. The table uses
+seed 2 at 1024 and seed 1 at 512.
+
+The worst measured 1024 peak leaves 328 bytes below 20,000. The separate
+16 KiB and 8 KiB expanded key slots, firmware and transport are outside
+that budget. No Infineon silicon was measured.
+
+#### Exhaustion and parity checks
+
+| Public inputs per degree | 1024 failures, previous → current | 512 failures, previous → current |
+|---|---:|---:|
+| 8,192 fresh extended seeds | 19 → 19 | 26 → 21 |
+| 2,048 tuning seeds (0x5a) | 7 → 6 | 10 → 9 |
+| 256 repeated-byte seeds | 1 → 1 | 0 → 0 |
+
+Each extended set starts with a little-endian index from 0 to 2047
+and repeats a suffix byte 28 times. The fresh sets use 0x79, 0x31,
+0xa7 and 0xca. The model applies both budgets to the same serial
+stream. Every case that exhausted either schedule was replayed through
+the full new generator, including all 45 fresh cases. All five fresh
+recoveries matched ordinary generation and all 40 failures cleared the
+arena. No old success was lost on these fixtures. The tuning set
+recovered 1024 index 323 at survivor seven, position 189. The fresh
+sample showed no reduction at 1024. These counts are empirical.
+
+Exhaustive evaluation of each packed table gives 32,768 odd outputs from
+65,536 input words. Under the independent uniform word model, the chance
+of missing the required parity 64 times is 2⁻⁶⁴ per polynomial. A union
+bound over at most 508 required screening draws at 1024 gives 2.76 × 10⁻¹⁷
+per call, and 140 draws at 512 give 7.59 × 10⁻¹⁸. This calculation only
+covers parity. It does not bound NTRU or screening exhaustion.
+
+Test-only forced rejections cover first-window failure, two-window
+exhaustion and ordinary refill. The tests check the next 34 SHAKE words
+after successful forced draws, exact window and stage counts, and a
+zeroed arena on failure. All 511 successful keys across the two
+256-seed repeated-byte sets matched the ordinary generator. The 1024
+seed 225 still needs a ninth solve. QEMU emitted only the failure record.
+
+#### Verification and timing limits
+
+- Seven 1024 traces each executed 3,470,514,052 instructions and made
+  988,295,004 memory accesses. Three 512 traces each executed 493,004,087
+  instructions and made 141,272,240 accesses. Ordered instruction and
+  address fingerprints matched within each degree.
+- Nordic cycles matched for seeds 2 and 90 at 1024, and 1 and 181 at 512.
+  All four keys passed independent SHAKE digest and public-key relation
+  checks at every NTT point.
+- All 15 QEMU boots matched the ordinary generator for encoded keys,
+  expanded keys and signatures. Independent signature verification and
+  wrong-message controls passed. The initial comparison used an older
+  bounded baseline that failed on seed 90. The corrected comparison uses
+  the ordinary pipeline and the saved guest UART records.
+- Both integrated images passed the linked instruction audit with the
+  existing public encoding, expansion index and formatting exceptions.
+  The bounded sampler takes the public mode branch, calls two windows
+  and normalizes the result with IT/MOVNE. The refill branch is in the
+  ordinary arm. The audit checks both the call sequence and masked shifts.
+- Host tests passed 28 compact, eight default, 15 common-library and
+  14 timing-audit tests. Ordinary and paired guest images also passed
+  the audit and reproduced seed 2 at both degrees.
+
+These checks cover public fixtures. The final success or failure remains
+observable, and an automatic caller retry would expose it. Equal traces
+on the sampled successes and forced host tests do not establish physical
+constant time. The authenticator default and signing retries are unchanged.
+The reproduction commands below still apply. Use the ordinary
+`pipeline.py --timing` output as the baseline.
+
+### Wider fixed-budget keygen with a smaller stack (previous build)
+
+The experimental `generate_bounded` keeps four NTRU slots per batch.
+It now tests 124 candidates per batch at 1024 and 68 at 512. Moving
+the scan into `screen_four` lets its temporary SHAKE cursor leave the
+stack before the solves. The Thumb-2 code inlines the existing halfword
+product in fixed-point and signed limb arithmetic. The extra screening
+uses part of the time saved by avoiding calls and register spills.
+
+| Degree | Previous screens | Current screens | Solves | Expanded key |
+|---|---:|---:|---:|---:|
+| 1024 | 2 × 112 | 2 × 124 | 8 | 16 KiB |
+| 512 | 1 × 64 | 1 × 68 | 4 | 8 KiB |
+
+The batch count, scan width and number of solves depend only on degree.
+Every slot runs, including dummies. Masks retain the first valid solution
+and its cursor. The next batch starts at the earlier of the scan end and
+the position immediately after the fourth survivor. On the same serial
+stream, neither boundary can move backward when the starting position
+or width increases. This preserves keys already reached by the previous
+schedule. It does not guarantee success on every input.
+
+#### Exhaustion and correctness
+
+| Public inputs per degree | 1024 failures, prior → current | 512 failures, prior → current |
+|---|---:|---:|
+| 256 repeated-byte seeds, full generators | 2 → 1 | 0 → 0 |
+| 2,048 seeds, 0x5a suffix, tuning model | 7 → 7 | 15 → 10 |
+| 2,048 seeds, 0xa5 suffix, tuning model | 4 → 3 | 13 → 9 |
+| 2,048 fresh seeds, 0x3c suffix, model with tail replay | 8 → 7 | 12 → 7 |
+
+All 511 successful repeated-byte keys matched ordinary generation.
+Seed 90 at 1024 needed candidate 246 and now succeeds. Seed 225 needed
+a ninth solve. It still exhausts the budget and the arena is wiped.
+The model uses serial screening and solves, then applies each schedule
+to the same survivor positions. Extended seeds start with a little-endian
+32-bit index from 0 through 2047. The suffix fills the remaining 28 bytes.
+The two older extended sets informed the width choice.
+
+The fresh comparison replays all 20 inputs that exhausted either schedule
+through the complete new generator. Six recovered keys matched the
+ordinary generator. The 14 failures left the arena zeroed. No previous
+success was lost on these sets. These are sample counts, not probability
+bounds. The 1024 change on the fresh sample is one additional key.
+
+#### Benchmarks
+
+QEMU Cortex-M3 times are virtual seconds without SysTick. The Nordic
+nRF52840 ran standalone keygen from SRAM at 64 MHz. Both targets used
+degree-matched public inputs. The Nordic comparison uses seed
+2 at 1024 and seed 1 at 512. The previous build exhausted seed 90.
+
+| Degree | QEMU seconds, prior → current | Nordic seconds, prior → current | Nordic reduction | Nordic cycles |
+|---|---:|---:|---:|---:|
+| 1024 | 28.853058 → 28.027507 | 107.959440 → 101.339903 | 6.13% | 6,485,753,754 |
+| 512 | 4.129114 → 3.980273 | 15.380878 → 14.358985 | 6.64% | 918,975,022 |
+
+| Degree | QEMU peak bytes, prior → current | Nordic peak bytes, prior → current | QEMU / Nordic stack bytes |
+|---|---:|---:|---:|
+| 1024 | 19,832 → 19,696 | 19,800 → 19,664 | 3,120 / 3,088 |
+| 512 | 11,640 → 11,504 | 11,608 → 11,472 | 3,120 / 3,088 |
+
+Peak RAM includes the shared work area, static storage and stack, with
+SysTick enabled for the QEMU peak. Expanded keys are separate. The
+1024 run leaves 304 bytes below 20,000 before adding firmware or
+transport overhead. The 1024 Nordic counter wrapped once, resolved
+with the independent microsecond timer. The board resumed its installed
+firmware after each run. No Infineon device was measured.
+
+#### Timing and verification
+
+- At 1024, the 7 QEMU replays each executed 3,503,438,388 instructions
+  and made 1,003,043,844 memory accesses in keygen.
+- At 512, the 3 QEMU replays each executed 497,534,098 instructions
+  and made 143,456,114 memory accesses in keygen.
+- Ordered instruction and address fingerprints matched within each degree.
+  The inputs include the first and last winning slots. Nordic measured
+  equal cycles for seeds 2 and 90 at 1024 and 1 and 181 at 512.
+- All 15 QEMU boots matched ordinary generation, expansion and signing.
+  Independent signature verification and wrong-message controls passed.
+  All four Nordic keys matched QEMU and passed independent digest and
+  public-key relation checks at every NTT point. The seed 225 QEMU
+  run emitted only the failure record.
+- Both Thumb images passed the linked instruction audit. The audit now
+  checks the isolated scan and the four unrolled solve and save calls.
+  The existing exclusions for public indices, encoding and formatting
+  remain. Ordinary and paired guest builds passed their audits and
+  reproduced the reference outputs on seed 2.
+- Host checks passed eight default tests, 25 compact tests including the
+  extended comparison, and 13 Python timing tests.
+
+The result remains experimental. Exhaustion is observable and returns
+`None` without an automatic retry. A caller retrying on failure would
+expose that boundary. Rare parity refills remain possible. Equality
+on these successful inputs does not establish constant time or physical
+leakage resistance. The default authenticator and signing attempt counts
+are unchanged.
+
+Run from `fn-dsa-sign` with the ordinary timing pipeline and rebuilt
+trace plugin described below. Set `BOUNDED_DIR` to the output directory
+printed by the second command.
+
+```sh
+cargo test --manifest-path ../fn-dsa-kgen/Cargo.toml --release --locked --features experimental_compact --lib -- --include-ignored --nocapture
+python3 tools/qemu/paired.py "$PIPELINE_DIR" --bounded
+python3 tools/qemu/trace_paired.py "$BOUNDED_DIR" /tmp/fndsa-trace.dylib --objdump "$LLVM_OBJDUMP" --bounded
+```
+
+### Four solves per bounded batch (previous build)
+
+The opt-in `generate_bounded` now screens once for up to four survivors,
+then runs all four NTRU solves, including empty slots. The first valid
+key wins by masked selection. With four survivors the next scan resumes
+after the fourth. With fewer it resumes at the end of the scan. The
+number of screens and solves depends only on the public degree.
+There is no retry on exhaustion. The function wipes the arena and
+returns `None`. A caller that retries would expose another timing boundary.
+
+| Degree | Previous batches × screens | New batches × screens | Solves | Expanded key |
+|---|---:|---:|---:|---:|
+| 1024 | 4 × 60 | 2 × 112 | 8 | 16 KiB |
+| 512 | 2 × 32 | 1 × 64 | 4 | 8 KiB |
+
+At 1024 this saves 16 screens and allows up to four survivors to share
+a scan. A valid key past candidate 224 can still be missed. At 512
+all 64 candidates fit in a single scan. The 56-screen pilot had more
+failures on the tuning set and was discarded. The compact sampler now
+compares two thresholds per 32-bit addition. Each 16-bit sum is at most
+65,534, so carries cannot cross between lanes. All 65,536 input words
+matched scalar cut counts and signs at each degree. All 516 scripted
+parity cases passed.
+
+#### Exhaustion and key equivalence
+
+| Corpus per degree | 1024 exhausted, before → after | 512 exhausted, before → after |
+|---|---:|---:|
+| 256 repeated-byte seeds, full generators | 3 → 2 | 0 → 0 |
+| 2,048 tuning seeds, schedule model | 9 → 7 | 18 → 15 |
+| 2,048 fresh seeds, schedule model | 6 → 4 | 18 → 13 |
+
+In the full generator runs, the recovered 1024 key for seed 145 needed
+seven survivors. Seed 90 needed 246 screens and seed 225 needed nine
+solves. Both exhausted safely. All 510 successes matched the ordinary
+generator byte for byte. No previously successful seed was lost in any
+of these sets. This is a finite sample, not a failure bound.
+
+The model uses actual serial screening and solves through the first
+valid key and applies each schedule's cursor rules to the survivor
+positions. The extended seeds start with a little-endian 32-bit index
+from 0 to 2047. The remaining 28 bytes are 0x5a for tuning and 0xa5 for
+the fresh set. A separate full-generator check replayed all 24 fresh
+inputs that exhausted either schedule. Seven recovered keys matched
+ordinary generation and 17 failures left a zero arena.
+
+#### Time and memory
+
+QEMU Cortex-M3 times are virtual seconds with SysTick off. Nordic
+measurements used standalone SRAM keygen on the 64 MHz nRF52840.
+Times compare the previous fixed budget with this revision. The board
+resumed its installed firmware after each run.
+
+| Degree | QEMU seconds | Nordic seconds | Nordic change | Nordic cycles |
+|---|---:|---:|---:|---:|
+| 1024 | 29.423886 → 28.853058 | 111.482367 → 107.959440 | -3.16% | 6,909,404,140 |
+| 512 | 4.144355 → 4.129114 | 15.622419 → 15.380878 | -1.55% | 984,376,167 |
+
+| Degree | QEMU stack / total bytes | Nordic stack / total bytes | QEMU RAM increase |
+|---|---:|---:|---:|
+| 1024 | 3,256 / 19,832 | 3,224 / 19,800 | 408 |
+| 512 | 3,256 / 11,640 | 3,224 / 11,608 | 408 |
+
+Peak RAM includes QEMU interrupt runs. The 1024 benchmark has only
+168 bytes of margin below 20,000. The expanded key slot is separate.
+These measurements exclude transport and other firmware overhead.
+No Infineon hardware was measured. The 1024 Nordic counter wrapped
+once, resolved with the independent microsecond timer.
+
+#### Timing evidence and limitations
+
+- At 1024, 6 QEMU boots each executed 3,606,632,257 instructions and
+  made 1,160,858,493 memory accesses inside keygen.
+- At 512, 3 QEMU boots each executed 516,139,194 instructions and
+  made 165,757,059 memory accesses inside keygen.
+- Ordered instruction and data-address fingerprints matched within each
+  degree. The 1024 seeds included first-slot success, seed 145 in slot
+  seven and seed 174 in slot eight. The 512 fixtures included seed 181
+  in slot four. Both Nordic measurements per degree had equal cycles.
+- All 14 bounded QEMU boots matched ordinary keys, expansions and
+  signatures. Independent signature verification and wrong-message
+  controls passed. All four Nordic keys matched QEMU and passed checks
+  of the public key digest and f·h = g at every NTT point.
+- Both linked images passed the Thumb audit with existing exclusions.
+  The extra conditional instruction in each threshold scan handles the
+  public table remainder. Rebuilt ordinary and paired guests passed
+  their audits and reproduced seed 2 outputs for both degrees.
+- Eight default tests, 24 compact tests, the extended schedule test
+  and 12 Python timing tests passed.
+
+The timing measurements cover successful fixtures. Failure is observable,
+and the parity sampler can still refill. The measured traces do not prove
+constant time or physical side-channel resistance. Signing retains four
+attempts at 1024 and three at 512. Authenticator dispatch is unchanged.
+
+#### Reproduction
+
+Run from `fn-dsa-sign`. Supply the ordinary timing output directory as
+`PIPELINE_DIR` and the new directory printed by the paired runner as
+`BOUNDED_DIR`. Build the trace plugin as described below.
+
+```sh
+cargo test --manifest-path ../fn-dsa-kgen/Cargo.toml --release --locked --features experimental_compact --lib -- --include-ignored --nocapture
+python3 tools/qemu/paired.py "$PIPELINE_DIR" --bounded
+python3 tools/qemu/trace_paired.py "$BOUNDED_DIR" /tmp/fndsa-trace.dylib --objdump "$LLVM_OBJDUMP" --bounded
+```
+
+### Fixed retry budget for compact key generation (previous build)
+
+**The new opt-in schedule removes the exit between retry pairs at
+degree 1024. It can fail.** In 256 public fixtures, 253 succeeded at
+1024 and all 256 succeeded at 512. All 509 successful encoded key pairs
+matched the ordinary generator exactly. The three exhausted 1024 seeds
+(90, 145 and 225) had needed five rounds previously. These counts are
+observations on deterministic test data, not a bound on failure probability.
+
+Use `compact::generate_bounded` only for experiments. It retains the
+first successful SHAKE cursor and signed F using masks and finishes every
+scheduled slot. Each round still performs two full NTRU solves, including
+dummy slots. The smaller screen batches reduce repeated screening beyond
+the second survivor. Successful callers still have to wipe the key arena.
+On exhaustion the generator completes the final arithmetic with dummy
+inputs, clears the entire arena and returns `None`. It never starts another
+pair. A caller that retries exposes another timing boundary.
+
+| Degree | Rounds | Screens per round | Total screens | Full solves | Exhausted |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 4 | 60 | 240 | 8 | 3 / 256 |
+| 512 | 2 | 32 | 64 | 4 | 0 / 256 |
+
+The ordinary and paired APIs remain available. At 1024 the paired
+generator finished 233 of 256 fixtures in one pair. For those common
+cases the bounded schedule is slower. For two-pair wins it is faster.
+At 512 the smaller batch reduced latency even for the one-pair case.
+Signing still uses four attempts for 1024 and three for 512. No change
+was made to authenticator dispatch or the separate 16 and 8 KiB expanded
+key slots.
+
+#### Matched public inputs
+
+QEMU Cortex-M3 numbers are virtual seconds with SysTick off. The
+nRF52840 ran keygen from SRAM at 64 MHz and resumed the installed
+firmware after each measurement. The previous paired image was rerun
+for 1024 seed 46 on both targets. One-pair baselines are from the
+preceding paired measurements. Each time is for key generation alone.
+
+| Degree and seed | Winning round | QEMU paired → bounded (s) | Nordic paired → bounded (s) |
+|---|---:|---:|---:|
+| 1024 seed 2 | 1 | 15.815228 → 29.423886 | 60.036344 → 111.482367 |
+| 1024 seed 46 | 3 | 31.586887 → 29.423886 | 119.919459 → 111.482368 |
+| 512 seed 1 | 1 | 4.339191 → 4.144355 | 16.384652 → 15.622419 |
+| 512 seed 33 | 2 | 4.339191 → 4.144355 | 16.384652 → 15.622418 |
+
+For the third-round 1024 win this saves 6.8% in QEMU and 7.0%
+on Nordic. For the first-round 1024 win Nordic latency increases by
+85.7%. The 512 Nordic reduction is 4.7%.
+
+| Degree | QEMU stack / peak RAM (bytes) | Nordic stack / peak RAM (bytes) | Nordic cycles |
+|---|---:|---:|---:|
+| 1024 | 2,848 / 19,424 | 2,816 / 19,392 | 7,134,871,539 |
+| 512 | 2,848 / 11,232 | 2,816 / 11,200 | 999,834,771 |
+
+QEMU peak includes SysTick. The 1024 peak leaves 576 bytes below
+20,000 before additional firmware and transport overhead. The standalone
+Nordic cycle counter wrapped once at 1024. The independent microsecond
+timer resolves the wrap. Both tested winners per degree had identical
+cycle counts, with one microsecond of timer variation. These are small
+samples. There was no test on Infineon silicon.
+
+#### Timing checks and residual exposure
+
+- An instrumented host test confirmed first wins in rounds 1, 2, 3 and
+  4 for 1024 seeds 2, 1, 46 and 26, and rounds 1 and 2 for 512 seeds
+  1 and 33. The whole QEMU keygen call had identical ordered instruction
+  and data-address fingerprints across these winning positions within
+  each degree. Counts were 3,677,985,685 instructions and 1,183,261,387
+  accesses at 1024, and 518,044,385 and 166,435,837 at 512.
+- Exhaustion is observable. The host tests checked that exhausted
+  arenas were zero. The QEMU seed 90 run emitted only the harness
+  failure record. There is no claim of equal success and failure times.
+  Parity refills remain possible. These results do not establish
+  constant-time execution or resistance to physical leakage.
+- Eleven bounded QEMU boots matched the baseline key, expansion and
+  signature bytes. Independent verification accepted both variants and
+  rejected wrong messages. Nordic keys matched QEMU and passed the
+  public-key digest and f·h = g checks at every NTT point. Both degree
+  images passed linked instruction checks with the existing exclusions.
+- Host results were 23 compact tests including both distributions, eight
+  default tests and 12 timing audit tests. Rebuilt ordinary and paired
+  guests passed the linked audits and reproduced seed 2 outputs at both
+  degrees.
+
+Reproduce from `fn-dsa-sign` with the ordinary timing run and trace plugin
+described below. Use the directory printed by the second command as
+`BOUNDED_DIR`.
+
+```sh
+cargo test --manifest-path ../fn-dsa-kgen/Cargo.toml --locked --release --lib --features experimental_compact bounded_distribution -- --ignored --nocapture
+python3 tools/qemu/paired.py "$PIPELINE_DIR" --bounded
+python3 tools/qemu/trace_paired.py "$BOUNDED_DIR" /tmp/fndsa-trace.dylib --objdump "$LLVM_OBJDUMP" --bounded
+```
+
+### Paired retry rounds and faster compact keygen (16 December 2026)
+
+The experimental compact generator now offers two schedules. The existing
+`generate` returns after the first successful round. It is faster but still
+reveals the number of rounds. The opt-in `generate_paired` always finishes
+both rounds of a pair before testing for success. It hides the winning
+round **within a pair** on the measured fixtures. An observer can still
+distinguish one pair from two or three. Neither path is constant-time
+keygen. Authenticator dispatch and the default generator are unchanged.
+
+Each round scans 76 candidates at 1024 or 38 at 512 and executes both
+NTRU solves. Pair padding keeps the first valid solution and its SHAKE
+cursor with masked selection. It reuses the signed F buffer and adds
+144 bytes to measured peak stack. There is no hard retry cap. The rare
+parity refill remains possible. The FFT uses the sign mask of each
+non-axis root component while retaining general multiplication for their
+sum. A Thumb-2 short product accumulates both shifted cross terms with
+carry. The three fixed-point roundings in complex multiplication remain
+unchanged.
+
+#### Distribution over 256 public seeds per degree
+
+| Degree | Prior one-round keys | New keys by winning round (1, 2, 3, 4, 5) | Keys by completed pair count (1, 2, 3) |
+|---|---:|---|---|
+| 1024 | 171 | 172, 61, 15, 5, 3 | 233, 20, 3 |
+| 512 | 234 | 239, 17, 0, 0, 0 | 256, 0, 0 |
+
+Both schedules returned identical encoded keys on all 512 inputs.
+The paired test also checked actual screens, lifts and quotients for every
+seed. At 1024, 23 of 256 keys (9.0%) needed a second pair or more.
+At 512, none did on this corpus. The 84-screen pilot also had 172
+one-round keys at 1024. We retained 76 to reduce the per-round cost.
+These counts describe deterministic fixtures, not a leakage or failure bound.
+
+#### Latency and RAM
+
+QEMU Cortex-M3 times are virtual milliseconds with SysTick off. The
+one-round sample uses the primary median. The two-round comparison uses
+1024 seed 1 and 512 seed 33. Peak RAM in bytes includes SysTick runs.
+Nordic results use standalone nRF52840 SRAM keygen at 64 MHz.
+
+| Degree | QEMU one round, prior → new | QEMU two rounds, prior → new | QEMU one padded pair | Peak RAM, ordinary / paired |
+|---|---:|---:|---:|---:|
+| 1024 | 8,314.862 → 7,929.367 | 16,586.155 → 15,815.165 | 15,815.228 | 19,072 / 19,216 |
+| 512 | 2,276.522 → 2,180.266 | 4,531.669 → 4,339.158 | 4,339.191 | 10,880 / 11,024 |
+
+| Degree and seed | Winning round | Nordic seconds, prior → new | Paired seconds | Paired cycles | Peak RAM, ordinary / paired |
+|---|---:|---:|---:|---:|---:|
+| 1024 seed 1 | 2 | 61.279649 → 60.036145 | 60.036345 | 3,842,326,024 | 19,040 / 19,184 |
+| 1024 seed 2 | 1 | 30.716019 → 30.094690 | 60.036344 | 3,842,326,024 | 19,040 / 19,184 |
+| 512 seed 1 | 1 | 8.382724 → 8.229940 | 16.384652 | 1,048,617,752 | 10,848 / 10,992 |
+| 512 seed 2 | 1 | 8.382725 → 8.229940 | 16.384653 | 1,048,617,752 | 10,848 / 10,992 |
+| 512 seed 33 | 2 | unmeasured | 16.384652 | 1,048,617,752 | 10,848 / 10,992 |
+
+Ordinary one-round latency fell 4.6% on QEMU and 2.0% on Nordic at
+1024, and 4.2% and 1.8% respectively at 512. Padding nearly doubles
+latency for first-round wins. It adds less than 1 ms on the measured
+second-round win at 1024. Stack peaks were 2,496 / 2,640 bytes on QEMU
+and 2,464 / 2,608 on Nordic. The largest measured total leaves 784
+bytes below 20,000. The separate expanded key slots are 16 and 8 KiB.
+This excludes transport and other firmware overhead. No Infineon device
+was measured. The Nordic tests resumed installed firmware after each run.
+
+#### Timing and correctness checks
+
+- Across first- and second-round winners, the complete padded keygen
+  call matched in ordered instruction and data-address fingerprints
+  on QEMU. At 1024, seeds 1 and 2 executed 1,976,903,452 instructions
+  with 634,379,324 accesses each. At 512, seeds 1 and 33 executed
+  542,398,907 instructions with 173,942,970 accesses each. The Nordic
+  checks used cycle counters. They are too small a sample for statistical
+  leakage conclusions or claims about physical side channels.
+- The ordinary path matched within each round count. Slot traces covered
+  760 screens and 20 solves at 1024, and 304 screens and 16 solves at
+  512. Extra seeds 50 and 33 respectively exercised one and zero
+  initial survivors. The linked audits passed for both schedules,
+  including the masked winner copy and existing public-code exclusions.
+- All 36 ordinary and eight paired pipeline boots passed the independent
+  signature verifier and wrong-message controls. The two extra ordinary
+  signatures passed as well. All 16 ordinary key pairs, expanded fixtures
+  and both vector files matched the previous build. Nordic keys matched
+  QEMU and passed independent public-key digest and f·h = g checks at
+  every NTT point. Signing retains four attempts at 1024 and three at
+  512, with unchanged QEMU medians of 14,180.35 and 4,502.61 virtual ms.
+- The isolated Thumb-2 multiplier matched 65,585 products. Host checks
+  passed eight default tests, 21 compact tests including the full paired
+  distribution, and 11 timing and trace regression tests.
+
+Run from `fn-dsa-sign` after the ordinary timing pipeline. Rebuild the
+trace plugin as described below. Set `PAIRED_DIR` to the directory
+printed by the paired runner.
+
+```sh
+cargo test --manifest-path ../fn-dsa-kgen/Cargo.toml --locked --release --lib --features experimental_compact candidate_distribution -- --ignored --nocapture
+python3 tools/qemu/paired.py "$PIPELINE_DIR"
+python3 tools/qemu/trace_paired.py "$PAIRED_DIR" /tmp/fndsa-trace.dylib --objdump "$LLVM_OBJDUMP"
+```
+
+### Retry rounds and keygen cost (previous build)
+
+**Key generation still leaks its round count.** More keys finished in
+one round on the public corpus, but a second round still nearly doubles
+latency. This is experimental code. Do not infer constant time, a leakage
+bound or a key-generation failure probability from these measurements.
+
+Each round scans 72 candidates at degree 1024 and 36 at degree 512,
+then executes two full NTRU slots even with zero or one survivor.
+Selection and the final solution check are unchanged. A retry resumes
+after the second survivor, or at batch end if fewer passed. The second
+SHAKE cursor now carries this position through replay, saving a third
+live cursor. The fixed-numerator reciprocal uses two 32-step halves and
+preserves FXR rounding. Montgomery reduction combines halfword carries
+and applies a register mask on Thumb-2. Parity still uses groups of 64
+proposals with a possible refill. There is no hard cap on keygen rounds.
+
+#### Round distribution
+
+The same 256 public seeds per degree were used for each width. Entries
+count completed keys. Reproduce the histogram from `fn-dsa-kgen` with
+`cargo test --release --features experimental_compact --lib candidate_distribution -- --ignored --nocapture`.
+
+| Degree | Screens per round | 1 round | 2 | 3 | 4 | 5 | Mean rounds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024 | 64 (prior) | 165 | 67 | 16 | 5 | 3 | 1.492 |
+| 1024 | 68 (pilot) | 167 | 65 | 16 | 5 | 3 | 1.484 |
+| 1024 | 72 | 171 | 62 | 15 | 5 | 3 | 1.465 |
+| 512 | 32 (prior) | 229 | 27 | 0 | 0 | 0 | 1.105 |
+| 512 | 34 (pilot) | 231 | 25 | 0 | 0 | 0 | 1.098 |
+| 512 | 36 | 234 | 22 | 0 | 0 | 0 | 1.086 |
+
+The wider schedule trades extra screening for fewer retries. At 1024
+the fraction needing another round fell from 35.5% to 33.2%. The 95th
+percentile stayed at three rounds. At 512 the fraction fell from 10.5%
+to 8.6%. These fixture results do not establish reduced information
+leakage. A fixed completion schedule would also need a policy for
+exhaustion and a latency budget for the extra solves.
+
+#### Measurements
+
+QEMU Cortex-M3 virtual milliseconds, SysTick off. The one-round column
+is the median of the eight primary seeds. Seeds 1 and 8 at 1024 took two
+rounds. At 512 all eight took one, so the two-round comparison uses seed
+33. Peak RAM in bytes includes SysTick runs. Stack fell from 2,704 to
+2,496 bytes at both degrees.
+
+| Degree | One round before → after | Two rounds before → after | Peak RAM before → after |
+|---|---:|---:|---:|
+| 1024 | 8,594.58 → 8,314.86 | 17,143.29 → 16,586.16 | 19,280 → 19,072 |
+| 512 | 2,365.41 → 2,276.52 | 4,708.39 → 4,531.67 | 11,088 → 10,880 |
+
+This leaves 928 bytes below 20,000 at 1024, excluding transport and
+additional firmware. Expanded keys occupy separate 16 and 8 KiB slots.
+Median expansion and signing were unchanged at 429.65 and 14,180.35
+virtual ms for 1024, and 209.73 and 4,502.61 for 512. Signing retains
+four and three attempts respectively. No Infineon silicon was measured.
+
+Standalone nRF52840 keygen at 64 MHz, running in SRAM. Each row is one
+measurement per build. Stack fell from 2,668 to 2,464 bytes. Installed
+firmware resumed after each run.
+
+| Degree | Seed | Rounds | Seconds before → after | Cycles after | Peak RAM before → after |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 1 | 2 | 61.838715 → 61.279649 | 3,921,897,568 | 19,244 → 19,040 |
+| 1024 | 2 | 1 | 30.998222 → 30.716019 | 1,965,825,202 | 19,244 → 19,040 |
+| 512 | 1 | 1 | 8.500846 → 8.382724 | 536,494,370 | 11,052 → 10,848 |
+| 512 | 2 | 1 | 8.500845 → 8.382725 | 536,494,370 | 11,052 → 10,848 |
+
+#### Validation and limits
+
+- The integrated timing check now groups primary keygen ticks by the
+  expected public round count. All samples in each group matched.
+  QEMU measured 207,871,553 and 414,653,886 ticks at 1024 for one and
+  two rounds, and 56,913,043 ticks at 512 for one round.
+- Trace replay covered 720 screens and 20 solves at 1024, plus 288
+  screens and 16 solves at 512. Instruction and data-address fingerprints
+  matched within each slot and degree, including selection and final
+  checks. Extra seeds 42 at 1024 and 33 at 512 exercised one and zero
+  initial survivors respectively. Both took two rounds. These traces
+  cover sampled regions and inputs. Nordic timing samples are too few
+  for a statistical leakage test.
+- All 36 pipeline boots matched the host. Both vector files and all 16
+  key pairs and expanded fixtures matched the prior build byte for byte.
+  Independent signature checks and wrong-message controls passed,
+  including the two extra signatures. All four Nordic pairs matched
+  QEMU. Independent checks covered the public-key digest and f·h = g
+  at every NTT point for Nordic and the primary QEMU pairs.
+- A separate Cortex-M3 test image compared 65,921 reciprocal inputs
+  against general FXR division. All matched. Both linked images passed
+  the instruction audit with the existing public-code exclusions.
+  The host passed 19 compact tests including the distribution run,
+  eight default tests and ten Python timing and trace tests.
+
+### Faster key generation with a checked solution (previous build)
+
+The compact generator keeps the same public round size of 64 screens
+at 1024 and 32 at 512. Both NTRU slots execute every round. The first
+slot's F coefficients occupy a zeroizing 1,024-byte stack buffer while
+the second solve runs. A masked copy selects the first valid solution
+and its SHAKE cursor. Before encoding, the generator redraws f and g,
+checks the signed range of F, transforms F and recovers G with a zero
+quotient. Recovery must pass its range checks. This replaces the final
+full NTRU replay with a shorter consistency check. It shares recovery
+code with the solver and does not provide independent fault protection.
+
+**The number of rounds remains observable.** A round includes two full
+solves even if both slots are empty. The generator repeats a round if
+both fail. Additional parity groups are also possible. The changes
+reduce the frequency of parity retries and avoid repeating a complete
+solve on the selected secret. They do not establish constant-time key
+generation or resistance to remote or physical leakage.
+
+#### Latency and RAM
+
+QEMU Cortex-M3 timings below are virtual milliseconds for the same eight
+mode-0 seeds per degree. Peak RAM includes stack and covers all measured
+modes including SysTick. The preceding build used a full final replay.
+
+| Degree | Median before → after | Reduction | Two rounds before → after | Peak keygen RAM before → after (bytes) |
+|---|---:|---:|---:|---:|
+| 1024 | 11,484.28 → 8,594.58 | 25.2% | 20,059.54 → 17,143.29 | 18,232 → 19,280 |
+| 512 | 3,187.64 → 2,365.41 | 25.8% | 5,529.41 → 4,708.39 | 10,040 → 11,088 |
+
+At 1024, seeds 1 and 8 took two rounds. All eight primary 512 seeds took
+one. The two-round 512 figure uses extra seed 33. Keygen is now the
+pipeline peak. Stack rose from 1,656 to 2,704 bytes. The 1024 build
+leaves 720 bytes below 20,000 bytes before any additional firmware or
+transport costs. Expanded key slots remain separate at 16 and 8 KiB.
+Signing still takes four and three attempts respectively. Its QEMU times
+remain 14,180.35 and 4,502.61 virtual ms. No SLC38 hardware was measured.
+
+Standalone nRF52840 keygen ran from SRAM at 64 MHz. Stack rose from
+1,620 to 2,668 bytes. The board resumed installed firmware after each
+run. The same two public seeds illustrate latency at specific round counts.
+
+| Degree | Seed 1 before → after (s) | Seed 2 before → after (s) | Peak RAM before → after (bytes) |
+|---|---:|---:|---:|
+| 1024 | 72.272 → 61.839 | 41.324 → 30.998 | 18,196 → 19,244 |
+| 512 | 11.419 → 8.501 | 11.419 → 8.501 | 10,004 → 11,052 |
+
+#### Parity, retries and validation
+
+Each parity group now processes two 32-proposal windows before checking
+for exhaustion. If the first succeeds, masks preserve its coefficient
+and cursor while the second window still executes. All 32,768 magnitude
+inputs give exactly 16,384 odd outputs for each table. Under independent
+uniform SHAKE words, the probability of exhausting one polynomial's
+initial group falls from 2⁻³² to 2⁻⁶⁴. This model does not bound complete
+key-generation failure or leakage.
+
+The standalone CI harness in `tools/check_keygen_parity.rs` substitutes
+a scripted stream and exercises the production sampler at first-success
+positions 1 through 129, both signs and both degrees. All 516 cases
+matched serial draws, consumed positions and expected window counts.
+Real SHAKE reads are covered separately. Negative tests rejected zeroed
+F and a corrupted high word. All 256 deterministic keys per degree
+matched the reference and the previous round histogram. At 1024, 165
+keys took one round, 67 took two, 16 took three, five took four and three
+took five. At 512, 229 took one round and 27 took two.
+
+Rebuild the trace plugin before using `--screens`. It checks screening,
+both solves, masked selection each round and the final consistency check.
+Across the primary seeds, all 640 screens and 20 solves at 1024 and
+256 screens and 16 solves at 512 matched within each operation and
+degree. The two solve slots had identical instruction fingerprints and
+access counts. Their public cursor locations differ, so address hashes
+are checked separately per slot. The selection and final check each
+had a single fingerprint per degree. Extra 1024/20 and 512/33 fixtures
+exercised one and zero initial survivors. The Thumb audit covers the
+new selection and sign conversion, including a regression check for
+predicated additions.
+
+All 36 integrated boots passed independent signature verification and
+negative controls. The two extra signatures also verified. All 16 primary
+pairs, expanded fixtures and both vector files matched the previous build
+byte for byte. Nordic pairs matched QEMU and passed independent checks
+of the public key digest and f·h = g at every NTT point.
+
+### Fixed screening and solve counts per key-generation round (previous build)
+
+**The number of rounds remains observable.** Each round now runs 64
+screens at degree 1024 or 32 at degree 512, then two NTRU solves. Each
+polynomial tests 32 parity proposals per window, up from 16. An exhausted
+window still retries. No retry cap or change to signing was introduced.
+
+The generator retains the first two eligible SHAKE positions in order.
+It advances past the second survivor, or through the entire batch when
+fewer than two survive. An unused solve draws both polynomials and masks
+them to the non-coprime pair f = g = 3. A separate validity bit prevents
+selection. Both slots complete lift, quotient and recovery. If neither
+succeeds the next round starts at the saved stream position.
+
+The first successful cursor is replayed once to regenerate F in place.
+A failed replay stops generation. This removes the 1,024-byte saved F
+buffer and reduces measured keygen stack by 840 bytes after accounting
+for the new state. Replay adds a solve and repeats work on the selected
+secret. Physical leakage and fault resistance of that repetition remain
+untested. Keep this in the experimental profile.
+
+#### Timing and memory
+
+The baseline is the fixed SHAKE build below. QEMU Cortex-M3 times use
+eight public mode-0 seeds per degree in virtual milliseconds. Peak RAM
+includes stack and takes the maximum over all modes, including SysTick.
+The two additional coverage fixtures are excluded from the medians.
+
+| Degree | Keygen median before → after | One round / two rounds including replay | Keygen peak RAM before → after (bytes) | Pipeline peak RAM (bytes) |
+|---|---:|---:|---:|---:|
+| 1024 | 7,026.51 → 11,484.28 | 11,484.28 / 20,059.54 | 19,072 → 18,232 | 18,616 |
+| 512 | 2,346.23 → 3,187.64 | 3,187.64 / 5,529.41 | 10,880 → 10,040 | 10,424 |
+
+At 1024, seeds 1 and 8 took two rounds. At 512, all eight took one
+round and the extra seed 33 supplied the two-round measurement. Keygen
+stack fell from 2,496 to 1,656 bytes. Signing now sets the pipeline peak.
+Signing times stayed at 14,180.35 and 4,502.61 virtual ms respectively,
+with four and three attempts and separate 16 KiB and 8 KiB expanded keys.
+The 1024 pipeline leaves 1,384 bytes below 20,000 bytes before additional
+platform overhead. No physical SLC38 measurements were taken.
+
+Standalone Nordic nRF52840 keygen ran from SRAM at 64 MHz. Stack fell
+from 2,460 to 1,620 bytes. The microsecond timer supplied elapsed time.
+The 32-bit cycle counter wrapped once on the longest run and agreed
+with the timer after wrap correction. The board resumed installed
+firmware after each benchmark.
+
+| Degree | Seed 1 before → after (s) | Seed 2 before → after (s) | Peak RAM before → after (bytes) |
+|---|---:|---:|---:|
+| 1024 | 39.842 → 72.272 | 27.028 → 41.324 | 19,036 → 18,196 |
+| 512 | 8.407 → 11.419 | 7.191 → 11.419 | 10,844 → 10,004 |
+
+#### Retry and trace checks
+
+Host counts over 256 deterministic keys per degree include the final
+replay. With r rounds the solver runs 2r + 1 times.
+
+| Degree | 1 round | 2 rounds | 3 rounds | 4 rounds | 5 rounds | Solves median / p95 / max |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024 | 165 | 67 | 16 | 5 | 3 | 3 / 7 / 11 |
+| 512 | 229 | 27 | 0 | 0 | 0 | 3 / 5 / 5 |
+
+The QEMU plugin's `--screens` option now checks screen counts, both
+solve slots and replay order. Rebuild the plugin before use. Across the
+eight main seeds per degree, 640 screens and 28 solves at 1024 and 256
+screens and 24 solves at 512 produced one instruction fingerprint per
+operation and degree. Address fingerprints matched within each slot.
+The second slot accesses a different public cursor location. Extra
+fixtures 1024/20 and 512/33 covered one and zero initial survivors and
+matched the corresponding fingerprints. This does not prove constant
+time across seeds, extra parity groups, or hardware.
+
+All 512 reference key pairs matched. Window tests covered 6,624
+combinations of prefix, offset and final position including 272 bytes
+of continuation. All 36 integrated boots passed independent signature
+verification with negative controls. The two additional fixture signatures
+also verified. All 16 standard key pairs, expanded fixtures and both
+vector files matched the baseline byte for byte. Nordic pairs matched
+QEMU and passed independent digest and f·h = g checks at every NTT point.
+
+### Fixed SHAKE reads during compact key generation (previous build)
+
+The grouped generator now reads a fixed window for each polynomial and
+uses seven masked shifts to align it. The SHAKE cursor no longer selects
+a fast path, a lane address or a variable copy length in this sampler.
+Each initial window performs 16 permutations at degree 1024 or eight at
+512. An additional group of 16 parity proposals costs one permutation.
+A mask commits the correct sponge state and word position. Speculative
+draws and replay use free space in the caller's arena, including the
+space above F and the quotient before recovery. No new key buffer is
+needed. The signing budgets remain four attempts at 1024 and three at
+512, with separate 16 KiB and 8 KiB expanded keys respectively.
+
+**Timing scope.** The earlier grouped build and this build ran the same
+eight public seeds per degree in QEMU Cortex-M3 mode 0. Each fingerprint
+covers one complete screen, including both Gaussian draws, invertibility,
+norm and orthogonalized norm checks. It combines the ordered guest
+instruction and data-address hashes with their counts.
+
+| Degree | Screens | Distinct fingerprints before → after | Guest instructions before | Guest instructions after |
+|---|---:|---:|---:|---:|
+| 1024 | 336 | 169 → 1 | 5,059,102–5,115,388 | 5,405,447 |
+| 512 | 224 | 125 → 1 | 2,381,487–2,409,653 | 2,560,030 |
+
+Whole key generation **remains variable-time**. Extra parity groups,
+screening groups and pairs of NTRU solves still change the work. The
+fixtures did not trigger extra parity groups in these traces. Separate
+host tests exercise that path. Equal fingerprints on a finite set do
+not establish constant-time hardware behavior or remote leakage bounds.
+No physical SLC38 measurements were taken.
+
+**QEMU Cortex-M3.** Times are virtual milliseconds. The median and range
+use mode 0. Peak RAM includes stack and takes the maximum across all
+measured modes including interrupts. Keygen stack fell from 3,040 to
+2,496 bytes for both degrees. The 1024 peak leaves 928 bytes below
+20,000 bytes before any additional platform overhead.
+
+| Degree | Median keygen before → after | New keygen range | Peak RAM before → after (bytes) | Expansion median | Signing median |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 6,931.69 → 7,026.51 | 6,507.56–14,732.88 | 19,616 → 19,072 | 429.65 | 14,180.35 |
+| 512 | 2,297.01 → 2,346.23 | 2,018.50–2,346.23 | 11,424 → 10,880 | 209.73 | 4,502.61 |
+
+**Nordic nRF52840.** Standalone key generation ran from SRAM at 64 MHz.
+The two public seeds illustrate individual costs. Stack fell from 3,004
+to 2,460 bytes. The board resumed its installed firmware after each run.
+
+| Degree | Seed 1 before → after (s) | Seed 2 before → after (s) | Peak RAM before → after (bytes) |
+|---|---:|---:|---:|
+| 1024 | 38.681 → 39.842 | 26.712 → 27.028 | 19,580 → 19,036 |
+| 512 | 8.248 → 8.407 | 7.120 → 7.191 | 11,388 → 10,844 |
+
+**Validation.** The serial SHAKE test checked the requested window and
+272 subsequent bytes for 3,312 combinations of prefix, cursor and tail.
+All 256 deterministic key pairs per degree matched the reference.
+All 36 integrated boots matched the host. All 16 pairs and expanded
+fixtures and both signature vector files matched the preceding build
+byte for byte. Independent signature verification and negative controls
+passed. The Nordic pairs matched QEMU, with independent digest and
+f·h = g checks at every NTT point. In both builds the instruction audit
+excludes public key encoding and integer formatting. The integrated
+image also excludes two public expansion index divisions.
+
+To repeat the screening comparison, build the plugin as described under
+scheduled signing and run the following against each pipeline directory.
+The check expects one fingerprint per degree on the pinned fixtures.
+Investigate extra parity groups separately if changing the seeds.
+
+```sh
+python3 tools/qemu/trace.py "$PIPELINE_DIR" /tmp/fndsa-trace.dylib --objdump "$LLVM_OBJDUMP" --screens
+```
+
+### Grouped parity draws and key-generation retries (previous build)
+
+The experimental compact generator now finishes **16 tail proposals per
+parity group, eight screens per screening group and two solves per NTRU
+group**. The first acceptable result wins. A wholly unsuccessful group
+retries without a cap. These widths are engineering choices for public
+fixtures. They are independent of the fixed signing budgets of three
+attempts at 512 and four at 1024. Expanded keys remain 8 and 16 KiB.
+
+**Whole key generation is still variable-time.** Group counts, SHAKE
+offsets, rate crossings and replay work can vary. In particular, two
+solves need not consume the same number of screening groups. These
+changes do not establish a bound on remote leakage. Keep this profile
+experimental. The measurements do not cover the physical SLC38 or
+additional firmware stack use.
+
+A masked SHAKE checkpoint retains the exact stream position for the
+first eligible polynomial pair. After each solve the generator saves
+the first successful F in a zeroized 1,024-byte buffer and retains a
+cursor to reconstruct f and g. This avoids storing a second full arena.
+SHAKE continuation tests include cases that accept only the 17th or
+22nd tail proposal. The host reference and compact encoded keys matched
+for all 256 deterministic fixtures per degree.
+
+| Degree | Screens median / p95 / max | Solves median / p95 / max |
+|---|---:|---:|
+| 1024 | 48 / 168 / 304 | 2 / 6 / 10 |
+| 512 | 24 / 56 / 88 | 2 / 2 / 4 |
+
+Counts include speculative work. Every lift ran quotient and recovery.
+The following comparison uses the immediately preceding compact build
+and eight public seeds per degree in Cortex-M3 QEMU mode 0. Times are
+virtual milliseconds. RAM includes the stack and reports the highest
+observed use across all modes, including SysTick.
+
+| Degree | Keygen median before → after | New range | Signing | Peak RAM / stack (bytes) |
+|---|---:|---:|---:|---:|
+| 1024 | 3,425.34 → 6,931.69 | 6,441.12–14,505.72 | 14,180.35 | 19,616 / 3,040 |
+| 512 | 1,049.78 → 2,297.01 | 1,989.60–2,297.62 | 4,502.61 | 11,424 / 3,040 |
+
+The extra work is concentrated in key generation. The 1024 peak leaves
+only 384 bytes below the 20,000-byte test ceiling. Expanded key storage
+is separate. The nRF52840 ran standalone key generation from SRAM at
+64 MHz on two public seeds per degree.
+
+| Degree | Seed 1 before → after (s) | Seed 2 before → after (s) | Peak RAM / stack (bytes) |
+|---|---:|---:|---:|
+| 1024 | 26.774 → 38.681 | 11.894 → 26.712 | 19,580 / 3,004 |
+| 512 | 7.636 → 8.248 | 3.283 → 7.120 | 11,388 / 3,004 |
+
+Instruction and data-address fingerprints matched within each degree for
+lift, quotient, recovery and masked F selection (18 calls each at 1024,
+16 each at 512) and signing (eight calls each per degree). Those windows
+exclude the variable SHAKE and screening work. The linked Thumb regression
+check pins control transfers for the sampler, screening group and F copy.
+The three predicated table tails in the sampler depend on public table
+length. Review the assembly again after toolchain changes.
+
+All 36 integrated QEMU boots matched host outputs. Both signature vector
+sets passed independent verification and negative controls. Generated key
+pairs, expanded fixtures and signatures matched the preceding build.
+Nordic key pairs matched QEMU. Independent checks covered the public key
+digest and f·h = g at every NTT point.
+
+### Compact key generation after rejection hardening (before grouping)
+
+**Key generation remains variable-time.** Parity redraws, SHAKE consumption,
+the number of screens and the number of NTRU attempts depend on the seed.
+No key-generation cap was introduced. Signing still runs three attempts at
+512 and four at 1024, with separate 8 KiB and 16 KiB expanded keys.
+
+Screening now evaluates both samples, the norm and the orthogonalized norm.
+Masked SHAKE state selection preserves the original stream position.
+Compact lifting accumulates failures through all depths and substitutes safe
+dummy inputs for failed candidates. Quotient and recovery run on every lift.
+The original failure flag vetoes acceptance. Shared scalar checks now scan
+all coefficients and CRT normalization uses an opaque mask. The pinned
+Thumb assembly check guards against the observed CRT sign branch and
+unexpected SHAKE selection branches. Recheck after compiler changes.
+
+| Degree | QEMU keygen median before → after (virtual ms) | After range (virtual ms) | Keygen RAM / stack (bytes) | Pipeline peak RAM (bytes) | Signing (virtual ms) |
+|---|---:|---:|---:|---:|---:|
+| 1024 | 3,258.95 → 3,425.34 | 2,946.33–10,199.24 | 17,976 / 1,400 | 18,616 | 14,180.35 |
+| 512 | 938.69 → 1,049.78 | 863.54–2,135.08 | 9,784 / 1,400 | 10,424 | 4,502.61 |
+
+Cortex-M3 medians use eight mode-0 public seeds per degree. RAM includes
+stack. Keygen stack grew by eight bytes. Signing times and pipeline peaks
+were unchanged. Virtual time does not predict physical SLC38 timing.
+
+| Degree | Nordic keygen seed 1 before → after (s) | Seed 2 before → after (s) | Peak keygen RAM (bytes) |
+|---|---:|---:|---:|
+| 1024 | 17.934 → 26.774 | 11.364 → 11.894 | 17,956 |
+| 512 | 4.962 → 7.636 | 3.161 → 3.283 | 9,764 |
+
+The nRF52840 ran standalone key generation from SRAM at 64 MHz. Each
+pair matched its QEMU baseline. Two seeds illustrate the cost when a
+rejected lift now pays for the rest of the attempt.
+
+Across 256 deterministic seeds per degree, screen and lift counts matched
+the earlier distribution summary below. Quotient counts now equal lift
+counts for every key. Separate cursor tests cover all four screening
+outcomes and compare the following 272 SHAKE bytes.
+
+For the eight mode-0 seeds per degree, QEMU instruction and data-address
+fingerprints matched within each degree for the post-draw screening region
+(203 observations at 1024, 93 at 512), each of lift, quotient and recovery
+(10 each per degree), and signing (8 per degree). These are sampled
+regression checks. They exclude the draw loops and do not establish
+constant-time execution or resistance to physical leakage.
+
+All 36 integrated boots matched host outputs and passed independent
+signature verification with negative controls. The 16 distinct fixture
+pairs matched the previous build byte for byte. A separate Python check
+verified the public key digest and f·h = g at every NTT point.
+
+### Scheduled signing fault handling and trace checks
+
+The experimental scheduled signer now uses a valid dummy inverse width
+when a leaf is outside the allowed interval. It consumes all 64 proposals
+and records a fault. It also records out-of-range scalar and i16 results.
+The timing-profile streamed update visits both spans after accumulator
+overflow, then masks the invalid target to zero before the remaining tree.
+These faults invalidate the entire result even if a different attempt
+succeeded. The output pass touches every signature byte on success and
+failure. Public length checks still precede the schedule.
+
+This is partial hardening. The implementation assumes trusted expanded
+keys. Invalid pivots, failed tree arithmetic and FFT storage errors can
+still return early. The final status is observable. Neither the instruction
+audit nor these public fixtures establish constant-time execution, power
+resistance or end-to-end transport timing.
+
+| Measurement | FN-DSA-512 | FN-DSA-1024 |
+|---|---:|---:|
+| Signing attempts | 3 | 4 |
+| QEMU integrated signing, virtual ms | 4,502.609 | 14,180.349 |
+| Peak integrated RAM including interrupts, bytes | 10,424 | 18,616 |
+| Peak signing stack including interrupts, bytes | 2,040 | 2,040 |
+| Nordic SRAM signing, cycles at 64 MHz | 1,236,323,205 | 3,785,582,379 |
+| Nordic SRAM signing, seconds | 19.318 | 59.150 |
+| Host width screen, 100,000 pairs, paired t | 1.611 | 1.504 |
+| Host fixed vs varying key, 128 pairs, paired t | 1.379 | 0.971 |
+
+The separate expanded key slots remain 8 and 16 KiB. Stack usage grew
+104 bytes. Nordic first and second acceptance matched exactly per degree.
+The independent verifier checked 36 integrated and 16 standalone QEMU
+runs and four physical Nordic signatures with negative controls. The
+integrated pairs, inputs and signature vectors matched commit 3785c06.
+
+Across eight no-interrupt QEMU seeds per degree, the ordered instruction
+and memory-address fingerprints matched from sign_guest through reporting.
+The plugin includes access direction and size, never loaded or stored
+values. Translation block boundaries alone varied between boots. The
+plugin combines hashes of instruction addresses across those boundaries.
+Fingerprints are regression checks subject to collisions. The static
+selection check pins the masked byte update and control transfers of the
+reviewed Thumb-2 build. Reinspect changes in generated code before
+updating that check.
+
+For a local QEMU with matching plugin headers on macOS, run from the
+signing crate after the integrated timing run.
+
+```sh
+clang -dynamiclib -undefined dynamic_lookup -I/opt/homebrew/include \
+  $(pkg-config --cflags glib-2.0) tools/qemu/trace.c -o /tmp/fndsa-trace.dylib
+python3 tools/qemu/trace.py "$PIPELINE_DIR" /tmp/fndsa-trace.dylib --objdump "$LLVM_OBJDUMP"
+cargo test --locked --release --lib --features experimental_timing paired_width_timing -- --ignored --nocapture --test-threads=1
+cargo test --locked --release --lib --features experimental_timing held_out_histograms -- --ignored --nocapture | python3 tools/check_histograms.py
+```
+
+At zero center and minimum inverse width the earlier paired seed gave
+Pearson p-values near 0.0029. Ten new seeds per degree gave 0.0370 and
+0.4901. The additional held-out run used 16 disjoint seeds per degree,
+100,000 samples each and the same 12 bins. The p-values were 0.09994
+and 0.25079. Retain all results. A later sample cannot rule out bias.
+
+#### Key generation before rejection hardening
+
+Run `cargo test --release --lib --features experimental_compact candidate_distribution -- --ignored --nocapture`
+in fn-dsa-kgen. Test-only counters over 256 deterministic seeds per degree
+gave these candidate counts per generated key.
+
+| Stage | 512 median / p95 / max | 1024 median / p95 / max |
+|---|---:|---:|
+| Screening | 9 / 39 / 53 | 27 / 127 / 246 |
+| NTRU lift | 1 / 2 / 4 | 2 / 5 / 9 |
+| Quotient | 1 / 1 / 2 | 1 / 1 / 2 |
+
+Key generation remains variable-time. These data do not justify a fixed
+candidate cap or a change to parity rejection. The measurements do not
+bound the tail probability or the cost of individual NTRU attempts.
 
 ### Montgomery reduction and streamed updates
 

@@ -142,7 +142,7 @@ impl FXR {
             let xh = (self.0 >> 32) as i32;
             let yl = other.0 as u32;
             let yh = (other.0 >> 32) as i32;
-            let z0 = super::mp31::mul32(xl, yl) >> 32;
+            let z0 = super::mp31::short_product(xl, yl) >> 32;
             let z1 = super::mp31::mul_limb(xl, i64::from(yh));
             let z2 = super::mp31::mul_limb(yl, i64::from(xh));
             let z3 = (xh.wrapping_mul(yh) as u32 as u64) << 32;
@@ -154,7 +154,22 @@ impl FXR {
     #[inline(always)]
     pub(crate) fn set_sqr(&mut self) {
         let x = *self;
-        self.0 = (x * x).0;
+        if cfg!(all(feature = "experimental_compact", any(target_arch = "arm", test))) {
+            // x = h*2^32 + l with signed h. Keep the high half of
+            // l^2, double the mixed term and add h^2 in the high word.
+            // Split the doubled cross product before adding the carry.
+            let l = x.0 as u32;
+            let h = (x.0 >> 32) as i32;
+            let (a, b) = (l & 65535, l >> 16);
+            let ab = a * b;
+            let carry = (((ab & 32767) << 1) + ((a * a) >> 16)) >> 16;
+            let top = b * b + (ab >> 15) + carry;
+            let mixed = super::mp31::mul_limb(l, i64::from(h));
+            self.0 = u64::from(top).wrapping_add(mixed << 1)
+                .wrapping_add((h.wrapping_mul(h) as u64) << 32);
+        } else {
+            self.0 = (x * x).0;
+        }
     }
 
     #[inline(always)]
@@ -1868,5 +1883,21 @@ mod tests {
             sh.update(&z.im.0.to_le_bytes());
         }
         assert!(sh.finalize()[..] == hex::decode("e0746da83816f05bd5a3bbe0867bba11ee2bab9cd781780ce4d205d6c51b03d9").unwrap());
+    }
+}
+
+#[cfg(all(test, feature = "experimental_compact"))]
+#[test]
+fn compact_square_matches_wide() {
+    let mut state = 0x9271_1089_4afc_db13u64;
+    let edges = [0, 1, 65535, 65536, 0x7fff_ffff, 0xffff_ffff,
+                 1 << 32, (1 << 63) - 1, 1 << 63, u64::MAX];
+    for i in 0..65536 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let x = core::hint::black_box(edges.get(i).copied().unwrap_or(state));
+        let v = x as i64 as i128;
+        assert_eq!(FXR(x).sqr().0, ((v * v) >> 32) as u64);
     }
 }
