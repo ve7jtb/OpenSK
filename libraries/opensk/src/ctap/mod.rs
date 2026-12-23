@@ -199,10 +199,53 @@ pub const ML_DSA_87_ES384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCr
 };
 
 #[cfg(feature = "rs256")]
+pub const PS256_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Ps256,
+};
+
+#[cfg(feature = "rs256")]
+pub const PS384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Ps384,
+};
+
+#[cfg(feature = "rs256")]
+pub const PS512_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Ps512,
+};
+
+#[cfg(feature = "rs256")]
 pub const RS256_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
     cred_type: PublicKeyCredentialType::PublicKey,
     alg: SignatureAlgorithm::Rs256,
 };
+
+#[cfg(feature = "rs256")]
+pub const RS384_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Rs384,
+};
+
+#[cfg(feature = "rs256")]
+pub const RS512_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Rs512,
+};
+
+#[cfg(feature = "rs256")]
+pub const RS1_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
+    cred_type: PublicKeyCredentialType::PublicKey,
+    alg: SignatureAlgorithm::Rs1,
+};
+
+/// Credential algorithms compiled into OpenSK that are disabled by default when no explicit
+/// override has been persisted (legacy SHA-1 `RS1` is off by default and toggleable for testing).
+pub const DEFAULT_DISABLED_CRED_ALGS: &[i64] = &[
+    #[cfg(feature = "rs256")]
+    data_formats::RS1_ALGORITHM,
+];
 
 #[cfg(feature = "fndsa")]
 pub const FN_DSA_512_CRED_PARAM: PublicKeyCredentialParameter = PublicKeyCredentialParameter {
@@ -247,7 +290,19 @@ pub const SUPPORTED_CRED_PARAMS: &[PublicKeyCredentialParameter] = &[
     #[cfg(feature = "fndsa")]
     FN_DSA_1024_CRED_PARAM,
     #[cfg(feature = "rs256")]
+    PS256_CRED_PARAM,
+    #[cfg(feature = "rs256")]
+    PS384_CRED_PARAM,
+    #[cfg(feature = "rs256")]
+    PS512_CRED_PARAM,
+    #[cfg(feature = "rs256")]
     RS256_CRED_PARAM,
+    #[cfg(feature = "rs256")]
+    RS384_CRED_PARAM,
+    #[cfg(feature = "rs256")]
+    RS512_CRED_PARAM,
+    #[cfg(feature = "rs256")]
+    RS1_CRED_PARAM,
 ];
 
 /// Returns the currently enabled CTAP2 credential algorithms in preference order,
@@ -2452,7 +2507,13 @@ mod test {
             0x07 => env.customization().max_credential_count_in_list().map(|c| c as u64),
             0x08 => MAX_CREDENTIAL_ID_SIZE as u64,
             0x09 => cbor_array!["usb"],
-            0x0A => cbor_array_vec!(SUPPORTED_CRED_PARAMS.to_vec()),
+            0x0A => cbor_array_vec!(
+                SUPPORTED_CRED_PARAMS
+                    .iter()
+                    .filter(|p| !DEFAULT_DISABLED_CRED_ALGS.contains(&(p.alg as i64)))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            ),
             0x0B => env.customization().max_large_blob_array_size() as u64,
             0x0C => false,
             0x0D => storage::min_pin_length(&mut env).unwrap() as u64,
@@ -7366,6 +7427,21 @@ mod test {
         let mut env = TestEnv::default();
         let mut ctap_state = CtapState::new(&mut env);
 
+        // 0. By default, legacy RS1 (-65535) is disabled in getInfo until explicitly enabled.
+        #[cfg(feature = "rs256")]
+        {
+            let ResponseData::AuthenticatorGetInfo(default_info) =
+                ctap_state.process_get_info(&mut env).unwrap()
+            else {
+                panic!("Expected AuthenticatorGetInfo");
+            };
+            let default_algs = default_info.algorithms.unwrap();
+            assert!(!default_algs.contains(&RS1_CRED_PARAM));
+            assert!(default_algs.contains(&PS256_CRED_PARAM));
+            assert!(default_algs.contains(&RS384_CRED_PARAM));
+            assert!(default_algs.contains(&RS512_CRED_PARAM));
+        }
+
         // 1. Disable ES256 (-7) and verify it disappears from getInfo.algorithms
         //    and MakeCredential for ES256 returns CTAP2_ERR_UNSUPPORTED_ALGORITHM.
         env.persist()
@@ -7426,7 +7502,10 @@ mod test {
         else {
             panic!("Expected AuthenticatorGetInfo");
         };
-        assert!(info2.algorithms.unwrap().contains(&ES256_CRED_PARAM));
+        let algs2 = info2.algorithms.unwrap();
+        assert!(algs2.contains(&ES256_CRED_PARAM));
+        #[cfg(feature = "rs256")]
+        assert!(algs2.contains(&RS1_CRED_PARAM));
         assert!(
             ctap_state
                 .process_make_credential(&mut env, make_es256, DUMMY_CHANNEL)

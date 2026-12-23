@@ -72,6 +72,12 @@ pub const ES256K_ALGORITHM: i64 = -47;
 pub const ML_DSA_44_ALGORITHM: i64 = -48;
 #[cfg(any(test, feature = "mldsa"))]
 pub const ML_DSA_65_ALGORITHM: i64 = -49;
+#[cfg(any(test, feature = "rs256"))]
+pub const PS256_ALGORITHM: i64 = -37;
+#[cfg(any(test, feature = "rs256"))]
+pub const PS384_ALGORITHM: i64 = -38;
+#[cfg(any(test, feature = "rs256"))]
+pub const PS512_ALGORITHM: i64 = -39;
 #[cfg(any(test, feature = "mldsa"))]
 pub const ML_DSA_87_ALGORITHM: i64 = -50;
 #[cfg(any(test, feature = "ed448"))]
@@ -87,6 +93,12 @@ pub const FN_DSA_512_ALGORITHM: i64 = -59;
 pub const FN_DSA_1024_ALGORITHM: i64 = -60;
 #[cfg(any(test, feature = "rs256"))]
 pub const RS256_ALGORITHM: i64 = -257;
+#[cfg(any(test, feature = "rs256"))]
+pub const RS384_ALGORITHM: i64 = -258;
+#[cfg(any(test, feature = "rs256"))]
+pub const RS512_ALGORITHM: i64 = -259;
+#[cfg(any(test, feature = "rs256"))]
+pub const RS1_ALGORITHM: i64 = -65535;
 #[cfg(any(test, feature = "brainpool"))]
 pub const ESB384_ALGORITHM: i64 = -267;
 #[cfg(any(test, feature = "brainpool"))]
@@ -699,7 +711,19 @@ pub enum SignatureAlgorithm {
     #[cfg(feature = "fndsa")]
     FnDsa1024 = FN_DSA_1024_ALGORITHM as isize,
     #[cfg(feature = "rs256")]
+    Ps256 = PS256_ALGORITHM as isize,
+    #[cfg(feature = "rs256")]
+    Ps384 = PS384_ALGORITHM as isize,
+    #[cfg(feature = "rs256")]
+    Ps512 = PS512_ALGORITHM as isize,
+    #[cfg(feature = "rs256")]
     Rs256 = RS256_ALGORITHM as isize,
+    #[cfg(feature = "rs256")]
+    Rs384 = RS384_ALGORITHM as isize,
+    #[cfg(feature = "rs256")]
+    Rs512 = RS512_ALGORITHM as isize,
+    #[cfg(feature = "rs256")]
+    Rs1 = RS1_ALGORITHM as isize,
     // This is the default for all numbers not covered above.
     // Unknown types should be ignored, instead of returning errors.
     Unknown = 0,
@@ -761,7 +785,19 @@ impl From<i64> for SignatureAlgorithm {
             #[cfg(feature = "fndsa")]
             FN_DSA_1024_ALGORITHM => SignatureAlgorithm::FnDsa1024,
             #[cfg(feature = "rs256")]
+            PS256_ALGORITHM => SignatureAlgorithm::Ps256,
+            #[cfg(feature = "rs256")]
+            PS384_ALGORITHM => SignatureAlgorithm::Ps384,
+            #[cfg(feature = "rs256")]
+            PS512_ALGORITHM => SignatureAlgorithm::Ps512,
+            #[cfg(feature = "rs256")]
             RS256_ALGORITHM => SignatureAlgorithm::Rs256,
+            #[cfg(feature = "rs256")]
+            RS384_ALGORITHM => SignatureAlgorithm::Rs384,
+            #[cfg(feature = "rs256")]
+            RS512_ALGORITHM => SignatureAlgorithm::Rs512,
+            #[cfg(feature = "rs256")]
+            RS1_ALGORITHM => SignatureAlgorithm::Rs1,
             _ => SignatureAlgorithm::Unknown,
         }
     }
@@ -1210,7 +1246,7 @@ impl CoseKey {
     }
 
     #[cfg(feature = "rs256")]
-    pub fn from_rs256_public_key(n_bytes: Vec<u8>, e_bytes: Vec<u8>) -> Self {
+    pub fn from_rsa_public_key(algorithm: i64, n_bytes: Vec<u8>, e_bytes: Vec<u8>) -> Self {
         CoseKey {
             x_bytes: Vec::new(),
             y_bytes: None,
@@ -1218,10 +1254,15 @@ impl CoseKey {
             akp_pub: None,
             rsa_n: Some(n_bytes),
             rsa_e: Some(e_bytes),
-            algorithm: RS256_ALGORITHM,
+            algorithm,
             key_type: CoseKey::RSA_KEY_TYPE,
             curve: 0,
         }
+    }
+
+    #[cfg(feature = "rs256")]
+    pub fn from_rs256_public_key(n_bytes: Vec<u8>, e_bytes: Vec<u8>) -> Self {
+        Self::from_rsa_public_key(RS256_ALGORITHM, n_bytes, e_bytes)
     }
 
     /// Returns the x and y coordinates, if the key is an ECDH public key.
@@ -1389,10 +1430,16 @@ impl TryFrom<cbor::Value> for CoseKey {
         #[cfg(feature = "rs256")]
         if matches!(
             algorithm.as_ref().cloned().map(extract_integer),
-            Some(Ok(RS256_ALGORITHM))
+            Some(Ok(PS256_ALGORITHM
+                | PS384_ALGORITHM
+                | PS512_ALGORITHM
+                | RS256_ALGORITHM
+                | RS384_ALGORITHM
+                | RS512_ALGORITHM
+                | RS1_ALGORITHM))
         ) {
             use crate::api::crypto::rs256::{RS256_MODULUS_SIZE, RS256_PUBLIC_EXPONENT};
-            let _algorithm = extract_integer(ok_or_missing(algorithm)?)?;
+            let algorithm = extract_integer(ok_or_missing(algorithm)?)?;
             let key_type = extract_integer(ok_or_missing(key_type)?)?;
             if key_type != CoseKey::RSA_KEY_TYPE {
                 return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
@@ -1405,7 +1452,7 @@ impl TryFrom<cbor::Value> for CoseKey {
             if n_bytes.len() != RS256_MODULUS_SIZE || e_bytes.len() != RS256_PUBLIC_EXPONENT.len() {
                 return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
             }
-            return Ok(CoseKey::from_rs256_public_key(n_bytes, e_bytes));
+            return Ok(CoseKey::from_rsa_public_key(algorithm, n_bytes, e_bytes));
         }
 
         let x_bytes = extract_byte_string(ok_or_missing(x_bytes)?)?;

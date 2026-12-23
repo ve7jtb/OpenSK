@@ -32,7 +32,7 @@ use crate::api::crypto::fndsa::{FnDsaSecretKey, FnDsaVariant};
 #[cfg(feature = "mldsa")]
 use crate::api::crypto::mldsa::{MlDsaSecretKey, MlDsaVariant};
 #[cfg(feature = "rs256")]
-use crate::api::crypto::rs256::Rs256SecretKey;
+use crate::api::crypto::rs256::{Rs256SecretKey, RsaVariant};
 use crate::ctap::data_formats::{CoseKey, SignatureAlgorithm, extract_array, extract_byte_string};
 use crate::ctap::status_code::{Ctap2StatusCode, CtapResult};
 #[cfg(feature = "ed25519")]
@@ -68,7 +68,7 @@ pub enum PrivateKey<E: Env> {
     #[cfg(feature = "pq_composite")]
     Composite(CompositeSecretKey),
     #[cfg(feature = "rs256")]
-    Rs256(Rs256SecretKey),
+    Rsa(RsaVariant, Rs256SecretKey),
 }
 
 // We shouldn't compare private keys in prod without constant-time operations.
@@ -100,7 +100,7 @@ impl<E: Env> PartialEq for PrivateKey<E> {
             #[cfg(feature = "pq_composite")]
             (PrivateKey::Composite(key1), PrivateKey::Composite(key2)) => key1 == key2,
             #[cfg(feature = "rs256")]
-            (PrivateKey::Rs256(key1), PrivateKey::Rs256(key2)) => key1 == key2,
+            (PrivateKey::Rsa(v1, key1), PrivateKey::Rsa(v2, key2)) => v1 == v2 && key1 == key2,
             #[cfg(any(
                 feature = "es384",
                 feature = "es512",
@@ -172,7 +172,19 @@ impl<E: Env> PrivateKey<E> {
                 CompositeVariant::MlDsa87Es384,
             )),
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs256 => Self::Rs256(Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Ps256 => Self::Rsa(RsaVariant::Ps256, Rs256SecretKey::random(env.rng())),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Ps384 => Self::Rsa(RsaVariant::Ps384, Rs256SecretKey::random(env.rng())),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Ps512 => Self::Rsa(RsaVariant::Ps512, Rs256SecretKey::random(env.rng())),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs256 => Self::Rsa(RsaVariant::Rs256, Rs256SecretKey::random(env.rng())),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs384 => Self::Rsa(RsaVariant::Rs384, Rs256SecretKey::random(env.rng())),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs512 => Self::Rsa(RsaVariant::Rs512, Rs256SecretKey::random(env.rng())),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs1 => Self::Rsa(RsaVariant::Rs1, Rs256SecretKey::random(env.rng())),
             SignatureAlgorithm::Unknown => {
                 return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
             }
@@ -233,9 +245,9 @@ impl<E: Env> PrivateKey<E> {
                 key.public_key_bytes(),
             ),
             #[cfg(feature = "rs256")]
-            PrivateKey::Rs256(key) => {
+            PrivateKey::Rsa(_, key) => {
                 let (n, e) = key.public_key();
-                CoseKey::from_rs256_public_key(n.to_vec(), e.to_vec())
+                CoseKey::from_rsa_public_key(self.signature_algorithm() as i64, n.to_vec(), e.to_vec())
             }
         })
     }
@@ -268,7 +280,7 @@ impl<E: Env> PrivateKey<E> {
             #[cfg(feature = "pq_composite")]
             PrivateKey::Composite(key) => key.sign(message),
             #[cfg(feature = "rs256")]
-            PrivateKey::Rs256(key) => key.sign(message),
+            PrivateKey::Rsa(variant, key) => key.sign_variant(*variant, rng, message),
         })
     }
 
@@ -307,7 +319,15 @@ impl<E: Env> PrivateKey<E> {
                 CompositeVariant::MlDsa87Es384 => SignatureAlgorithm::MlDsa87Es384,
             },
             #[cfg(feature = "rs256")]
-            PrivateKey::Rs256(_) => SignatureAlgorithm::Rs256,
+            PrivateKey::Rsa(variant, _) => match variant {
+                RsaVariant::Ps256 => SignatureAlgorithm::Ps256,
+                RsaVariant::Ps384 => SignatureAlgorithm::Ps384,
+                RsaVariant::Ps512 => SignatureAlgorithm::Ps512,
+                RsaVariant::Rs256 => SignatureAlgorithm::Rs256,
+                RsaVariant::Rs384 => SignatureAlgorithm::Rs384,
+                RsaVariant::Rs512 => SignatureAlgorithm::Rs512,
+                RsaVariant::Rs1 => SignatureAlgorithm::Rs1,
+            },
         }
     }
 
@@ -336,7 +356,7 @@ impl<E: Env> PrivateKey<E> {
             #[cfg(feature = "pq_composite")]
             PrivateKey::Composite(key) => key.export(),
             #[cfg(feature = "rs256")]
-            PrivateKey::Rs256(key) => key.export(),
+            PrivateKey::Rsa(_, key) => key.export(),
         }
     }
 
@@ -429,8 +449,32 @@ impl<E: Env> PrivateKey<E> {
                     .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR)
             }
             #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Ps256 => Rs256SecretKey::import(&wrapped_bytes)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Ps256, k))
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Ps384 => Rs256SecretKey::import(&wrapped_bytes)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Ps384, k))
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Ps512 => Rs256SecretKey::import(&wrapped_bytes)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Ps512, k))
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs256 => Rs256SecretKey::import(&wrapped_bytes)
-                .map(PrivateKey::Rs256)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Rs256, k))
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs384 => Rs256SecretKey::import(&wrapped_bytes)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Rs384, k))
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs512 => Rs256SecretKey::import(&wrapped_bytes)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Rs512, k))
+                .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
+            #[cfg(feature = "rs256")]
+            SignatureAlgorithm::Rs1 => Rs256SecretKey::import(&wrapped_bytes)
+                .map(|k| PrivateKey::Rsa(RsaVariant::Rs1, k))
                 .ok_or(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
             _ => Err(Ctap2StatusCode::CTAP2_ERR_INVALID_CBOR),
         }
@@ -577,8 +621,18 @@ mod test {
     #[test]
     #[cfg(feature = "rs256")]
     fn test_rs256_private_key_from_to_cbor() {
-        test_private_key_from_to_cbor(SignatureAlgorithm::Rs256);
-        test_private_key_signature_algorithm(SignatureAlgorithm::Rs256);
+        for alg in [
+            SignatureAlgorithm::Ps256,
+            SignatureAlgorithm::Ps384,
+            SignatureAlgorithm::Ps512,
+            SignatureAlgorithm::Rs256,
+            SignatureAlgorithm::Rs384,
+            SignatureAlgorithm::Rs512,
+            SignatureAlgorithm::Rs1,
+        ] {
+            test_private_key_from_to_cbor(alg);
+            test_private_key_signature_algorithm(alg);
+        }
     }
 
     fn test_private_key_from_bad_cbor(signature_algorithm: SignatureAlgorithm) {

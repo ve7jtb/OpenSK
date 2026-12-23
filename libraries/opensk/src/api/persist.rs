@@ -565,10 +565,11 @@ pub trait Persist {
 
     /// Returns the list of dynamically disabled CTAP2 credential COSE algorithm IDs.
     ///
-    /// Empty (default) means all compiled credential algorithms are enabled.
+    /// When no override has been persisted, returns `DEFAULT_DISABLED_CRED_ALGS` (so legacy
+    /// `RS1` `-65535` is disabled by default until explicitly enabled).
     fn disabled_credential_algorithms(&self) -> CtapResult<Vec<i64>> {
         let Some(bytes) = self.find(keys::DISABLED_CREDENTIAL_ALGORITHMS)? else {
-            return Ok(Vec::new());
+            return Ok(crate::ctap::DEFAULT_DISABLED_CRED_ALGS.to_vec());
         };
         Ok(bytes
             .chunks_exact(8)
@@ -577,10 +578,10 @@ pub trait Persist {
     }
 
     /// Persists the list of dynamically disabled CTAP2 credential COSE algorithm IDs.
+    ///
+    /// Note: persists an explicit empty slice when `algs.is_empty()` so enabling all algorithms
+    /// (including `DEFAULT_DISABLED_CRED_ALGS` such as `RS1`) is distinguished from the unset default.
     fn set_disabled_credential_algorithms(&mut self, algs: &[i64]) -> CtapResult<()> {
-        if algs.is_empty() {
-            return self.remove(keys::DISABLED_CREDENTIAL_ALGORITHMS);
-        }
         let mut buf = Vec::with_capacity(algs.len() * 8);
         for &alg in algs {
             buf.extend_from_slice(&alg.to_le_bytes());

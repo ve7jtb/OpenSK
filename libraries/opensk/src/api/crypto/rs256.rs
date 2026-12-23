@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! RSA-2048 PKCS#1 v1.5 with SHA-256 (`RS256`, COSE `alg: -257`).
+//! RSA-2048 signing supporting RSASSA-PKCS1-v1_5 (`RS256` `-257`, `RS384` `-258`, `RS512` `-259`,
+//! `RS1` `-65535`) and RSASSA-PSS (`PS256` `-37`, `PS384` `-38`, `PS512` `-39`).
 
 use crate::api::rng::Rng;
 use alloc::vec::Vec;
 use core::convert::TryInto;
 use crypto_bigint::modular::{FixedMontyForm as MontyForm, FixedMontyParams as MontyParams};
 use crypto_bigint::{Limb, Odd, Uint};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 pub const RS256_MODULUS_SIZE: usize = 256;
 pub const RS256_PRIME_SIZE: usize = 128;
@@ -32,11 +33,166 @@ pub const LIMBS_2048: usize = 2048 / (Limb::BITS as usize);
 pub type U1024 = Uint<LIMBS_1024>;
 pub type U2048 = Uint<LIMBS_2048>;
 
-/// ASN.1 DigestInfo prefix for SHA-256 (RFC 8017 PKCS#1 v2.2 Section 9.2).
+/// Supported RSA-2048 signature algorithm variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RsaVariant {
+    Rs256,
+    Rs384,
+    Rs512,
+    Rs1,
+    Ps256,
+    Ps384,
+    Ps512,
+}
+
+/// ASN.1 DigestInfo prefixes (RFC 8017 PKCS#1 v2.2 Section 9.2 Notes 1).
+const DIGEST_INFO_PREFIX_SHA1: [u8; 15] = [
+    0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+];
 const DIGEST_INFO_PREFIX_SHA256: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
 ];
+const DIGEST_INFO_PREFIX_SHA384: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+const DIGEST_INFO_PREFIX_SHA512: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
+];
+
+/// Minimal `no_std` FIPS 180-4 SHA-1 implementation for legacy `RS1` (`-65535`) interop testing.
+fn sha1_digest(message: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (message.len() as u64).wrapping_mul(8);
+
+    let process_block = |block: &[u8; 64], state: &mut [u32; 5]| {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    };
+
+    let mut chunks = message.chunks_exact(64);
+    for chunk in &mut chunks {
+        let block: &[u8; 64] = chunk.try_into().unwrap();
+        process_block(block, &mut h);
+    }
+    let rem = chunks.remainder();
+    let mut pad = [0u8; 64];
+    pad[..rem.len()].copy_from_slice(rem);
+    pad[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        process_block(&pad, &mut h);
+        pad = [0u8; 64];
+    }
+    pad[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    process_block(&pad, &mut h);
+
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Computes `MGF1(mgf_seed, out.len())` (RFC 8017 §B.2.1) with the selected SHA-2 hash.
+fn mgf1_xor<D: Digest>(mgf_seed: &[u8], dest: &mut [u8]) {
+    let mut counter: u32 = 0;
+    let mut offset = 0;
+    while offset < dest.len() {
+        let mut hasher = D::new();
+        hasher.update(mgf_seed);
+        hasher.update(counter.to_be_bytes());
+        let block = hasher.finalize();
+        let take = (dest.len() - offset).min(block.len());
+        for i in 0..take {
+            dest[offset + i] ^= block[i];
+        }
+        offset += take;
+        counter += 1;
+    }
+}
+
+/// Builds a 256-byte EMSA-PKCS1-v1_5 encoded message (RFC 8017 §9.2).
+fn encode_pkcs1v15(prefix: &[u8], hash: &[u8]) -> [u8; RS256_MODULUS_SIZE] {
+    let mut em = [0u8; RS256_MODULUS_SIZE];
+    let t_len = prefix.len() + hash.len();
+    let ps_len = RS256_MODULUS_SIZE - t_len - 3;
+    em[0] = 0x00;
+    em[1] = 0x01;
+    em[2..2 + ps_len].fill(0xff);
+    em[2 + ps_len] = 0x00;
+    em[3 + ps_len..3 + ps_len + prefix.len()].copy_from_slice(prefix);
+    em[3 + ps_len + prefix.len()..].copy_from_slice(hash);
+    em
+}
+
+/// Builds a 256-byte EMSA-PSS encoded message (RFC 8017 §9.1.1) with `emBits = 2047` and `sLen = hLen`.
+fn encode_pss<D: Digest>(rng: &mut impl Rng, message: &[u8]) -> [u8; RS256_MODULUS_SIZE] {
+    let m_hash = D::digest(message);
+    let h_len = m_hash.len();
+    let mut salt = alloc::vec![0u8; h_len];
+    rng.fill_bytes(&mut salt);
+
+    let mut h_hasher = D::new();
+    h_hasher.update([0u8; 8]);
+    h_hasher.update(&m_hash);
+    h_hasher.update(&salt);
+    let h = h_hasher.finalize();
+
+    let db_len = RS256_MODULUS_SIZE - h_len - 1;
+    let ps_len = db_len - h_len - 1;
+
+    let mut em = [0u8; RS256_MODULUS_SIZE];
+    // DB = PS (zeros) || 0x01 || salt
+    em[ps_len] = 0x01;
+    em[ps_len + 1..db_len].copy_from_slice(&salt);
+
+    // maskedDB = DB XOR MGF1(H, dbLen)
+    mgf1_xor::<D>(&h, &mut em[..db_len]);
+    // Clear leftmost (8 * emLen - emBits) = 1 bit for 2048-bit modulus (emBits = 2047)
+    em[0] &= 0x7f;
+
+    // EM = maskedDB || H || 0xbc
+    em[db_len..db_len + h_len].copy_from_slice(&h);
+    em[RS256_MODULUS_SIZE - 1] = 0xbc;
+    em
+}
 
 /// Table of 256 small odd primes used for incremental candidate sieving.
 #[allow(dead_code)]
@@ -265,7 +421,9 @@ pub struct Rs256SecretKey {
     n_bytes: [u8; RS256_MODULUS_SIZE],
 }
 
-/// Precomputed pool of verified seeds with certified FIPS 186-5 prime deltas (Pillar 2).
+/// Precomputed pool of verified seeds with certified FIPS 186-5 prime deltas (used on constrained
+/// `no_std` embedded targets where on-demand 1024-bit prime generation would exceed CTAP timeouts).
+#[cfg(any(test, not(feature = "std")))]
 const PRECOMPUTED_SEEDS: [([u8; RS256_SEED_SIZE], u16, u16); 8] = [
     (
         [
@@ -342,28 +500,57 @@ const PRECOMPUTED_SEEDS: [([u8; RS256_SEED_SIZE], u16, u16); 8] = [
 ];
 
 impl Rs256SecretKey {
-    /// Generates a new random RSA-2048 key pair in < 5 ms using the precomputed pool (Pillar 2).
+    /// Generates a new random RSA-2048 key pair.
+    ///
+    /// On `std` hosts (Pi/VM), generates an independent 32-byte random seed and finds fresh
+    /// 1024-bit primes via `find_prime()`. On constrained `no_std` targets, uses the fast
+    /// precomputed seed pool so keygen completes in < 5 ms.
     #[inline(never)]
     pub fn random(rng: &mut impl Rng) -> Self {
-        let mut idx_byte = [0u8; 1];
-        rng.fill_bytes(&mut idx_byte);
-        let idx = (idx_byte[0] as usize) % PRECOMPUTED_SEEDS.len();
-        let (seed, delta_p, delta_q) = PRECOMPUTED_SEEDS[idx];
+        #[cfg(feature = "std")]
+        {
+            loop {
+                let mut seed = [0u8; RS256_SEED_SIZE];
+                rng.fill_bytes(&mut seed);
+                let (p, delta_p) = find_prime(&seed, b"rs256_p");
+                let (q, delta_q) = find_prime(&seed, b"rs256_q");
+                if p == q {
+                    continue;
+                }
+                let n: U2048 = p.concatenating_mul(&q);
+                let mut n_bytes = [0u8; RS256_MODULUS_SIZE];
+                n_bytes.copy_from_slice(n.to_be_bytes().as_ref());
+                return Self {
+                    seed,
+                    delta_p,
+                    delta_q,
+                    n_bytes,
+                };
+            }
+        }
 
-        let p0 = derive_candidate_base(&seed, b"rs256_p");
-        let q0 = derive_candidate_base(&seed, b"rs256_q");
-        let p = p0.wrapping_add(&U1024::from((delta_p as u64) * 2));
-        let q = q0.wrapping_add(&U1024::from((delta_q as u64) * 2));
+        #[cfg(not(feature = "std"))]
+        {
+            let mut idx_byte = [0u8; 1];
+            rng.fill_bytes(&mut idx_byte);
+            let idx = (idx_byte[0] as usize) % PRECOMPUTED_SEEDS.len();
+            let (seed, delta_p, delta_q) = PRECOMPUTED_SEEDS[idx];
 
-        let n: U2048 = p.concatenating_mul(&q);
-        let mut n_bytes = [0u8; RS256_MODULUS_SIZE];
-        n_bytes.copy_from_slice(n.to_be_bytes().as_ref());
+            let p0 = derive_candidate_base(&seed, b"rs256_p");
+            let q0 = derive_candidate_base(&seed, b"rs256_q");
+            let p = p0.wrapping_add(&U1024::from((delta_p as u64) * 2));
+            let q = q0.wrapping_add(&U1024::from((delta_q as u64) * 2));
 
-        Self {
-            seed,
-            delta_p,
-            delta_q,
-            n_bytes,
+            let n: U2048 = p.concatenating_mul(&q);
+            let mut n_bytes = [0u8; RS256_MODULUS_SIZE];
+            n_bytes.copy_from_slice(n.to_be_bytes().as_ref());
+
+            Self {
+                seed,
+                delta_p,
+                delta_q,
+                n_bytes,
+            }
         }
     }
 
@@ -381,9 +568,9 @@ impl Rs256SecretKey {
         (p, q)
     }
 
-    /// Signs the message with RSASSA-PKCS1-v1_5 SHA-256 using CRT decomposition.
+    /// Performs the raw RSA-2048 CRT private-key operation `s = em^d mod n`.
     #[inline(never)]
-    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+    fn sign_em(&self, em: &[u8; RS256_MODULUS_SIZE]) -> Vec<u8> {
         let (p, q) = self.reconstruct_primes();
         let dp = mod_inv_e(&p);
         let dq = mod_inv_e(&q);
@@ -396,19 +583,7 @@ impl Rs256SecretKey {
             .pow(&p.wrapping_sub(&U1024::from(2u32)))
             .retrieve();
 
-        // 1. Compute SHA-256 digest of message.
-        let hash = Sha256::digest(message);
-
-        // 2. Build 256-byte PKCS#1 v1.5 Encoded Message:
-        // 0x00 || 0x01 || PS (0xFF...) || 0x00 || DigestInfo (19 B) || Hash (32 B)
-        let mut em = [0u8; RS256_MODULUS_SIZE];
-        em[1] = 0x01;
-        em[2..204].fill(0xff);
-        em[204] = 0x00;
-        em[205..224].copy_from_slice(&DIGEST_INFO_PREFIX_SHA256);
-        em[224..256].copy_from_slice(&hash);
-
-        // 3. CRT Modular Reduction m_p = em mod p and m_q = em mod q.
+        // CRT Modular Reduction m_p = em mod p and m_q = em mod q.
         let m_hi = U1024::from_be_slice(&em[..128]);
         let m_lo = U1024::from_be_slice(&em[128..]);
 
@@ -432,11 +607,11 @@ impl Rs256SecretKey {
             + MontyForm::new(&m_lo_q, &q_params);
         let m_q = res_m_q.retrieve();
 
-        // 4. CRT Modular Exponentiations: s_p = m_p^dp mod p, s_q = m_q^dq mod q.
+        // CRT Modular Exponentiations: s_p = m_p^dp mod p, s_q = m_q^dq mod q.
         let sp = MontyForm::new(&m_p, &p_params).pow(&dp).retrieve();
         let sq = MontyForm::new(&m_q, &q_params).pow(&dq).retrieve();
 
-        // 5. Garner's formula: h = (s_p - s_q) * q_inv mod p.
+        // Garner's formula: h = (s_p - s_q) * q_inv mod p.
         let diff = if sp >= sq {
             sp.wrapping_sub(&sq)
         } else {
@@ -444,12 +619,53 @@ impl Rs256SecretKey {
         };
         let h = (MontyForm::new(&diff, &p_params) * MontyForm::new(&q_inv, &p_params)).retrieve();
 
-        // 6. Combine: s = s_q + h * q.
+        // Combine: s = s_q + h * q.
         let hq: U2048 = h.concatenating_mul(&q);
         let sq_2048: U2048 = sq.resize();
         let s = hq.wrapping_add(&sq_2048);
 
         s.to_be_bytes().as_ref().to_vec()
+    }
+
+    /// Signs the message with RSASSA-PKCS1-v1_5 SHA-256 (`RS256`).
+    #[inline(never)]
+    pub fn sign(&self, message: &[u8]) -> Vec<u8> {
+        let hash = Sha256::digest(message);
+        let em = encode_pkcs1v15(&DIGEST_INFO_PREFIX_SHA256, &hash);
+        self.sign_em(&em)
+    }
+
+    /// Signs the message with the requested RSA-2048 algorithm variant (`RS256`, `RS384`, `RS512`,
+    /// `RS1`, `PS256`, `PS384`, or `PS512`).
+    #[inline(never)]
+    pub fn sign_variant(
+        &self,
+        variant: RsaVariant,
+        rng: &mut impl Rng,
+        message: &[u8],
+    ) -> Vec<u8> {
+        let em = match variant {
+            RsaVariant::Rs256 => {
+                let hash = Sha256::digest(message);
+                encode_pkcs1v15(&DIGEST_INFO_PREFIX_SHA256, &hash)
+            }
+            RsaVariant::Rs384 => {
+                let hash = Sha384::digest(message);
+                encode_pkcs1v15(&DIGEST_INFO_PREFIX_SHA384, &hash)
+            }
+            RsaVariant::Rs512 => {
+                let hash = Sha512::digest(message);
+                encode_pkcs1v15(&DIGEST_INFO_PREFIX_SHA512, &hash)
+            }
+            RsaVariant::Rs1 => {
+                let hash = sha1_digest(message);
+                encode_pkcs1v15(&DIGEST_INFO_PREFIX_SHA1, &hash)
+            }
+            RsaVariant::Ps256 => encode_pss::<Sha256>(rng, message),
+            RsaVariant::Ps384 => encode_pss::<Sha384>(rng, message),
+            RsaVariant::Ps512 => encode_pss::<Sha512>(rng, message),
+        };
+        self.sign_em(&em)
     }
 
     /// Exports the 36-byte deterministic key representation:
@@ -532,6 +748,89 @@ mod tests {
         assert_eq!(&recovered_em.as_ref()[205..224], &DIGEST_INFO_PREFIX_SHA256);
         let expected_hash = Sha256::digest(message);
         assert_eq!(&recovered_em.as_ref()[224..256], expected_hash.as_slice());
+    }
+
+    #[test]
+    fn test_sha1_nist_vectors() {
+        assert_eq!(
+            sha1_digest(b""),
+            [
+                0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60,
+                0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
+            ]
+        );
+        assert_eq!(
+            sha1_digest(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_all_rsa_variants_pkcs1v15_and_pss_verify() {
+        let mut env = TestEnv::default();
+        let sk = Rs256SecretKey::random(env.rng());
+        let (n_bytes, _) = sk.public_key();
+        let n = U2048::from_be_slice(&n_bytes);
+        let n_params = MontyParams::new(Odd::new(n).unwrap());
+        let msg = b"FIDO2 / CTAP2 All RSA Variants Test Message";
+
+        let recover = |sig: &[u8]| -> [u8; RS256_MODULUS_SIZE] {
+            let s = U2048::from_be_slice(sig);
+            let em = MontyForm::new(&s, &n_params)
+                .pow(&U2048::from(65537u32))
+                .retrieve()
+                .to_be_bytes();
+            let mut out = [0u8; RS256_MODULUS_SIZE];
+            out.copy_from_slice(em.as_ref());
+            out
+        };
+
+        // PKCS#1 v1.5 variants: RS256, RS384, RS512, RS1
+        let pkcs1_cases: &[(RsaVariant, &[u8], Vec<u8>)] = &[
+            (RsaVariant::Rs256, &DIGEST_INFO_PREFIX_SHA256, Sha256::digest(msg).to_vec()),
+            (RsaVariant::Rs384, &DIGEST_INFO_PREFIX_SHA384, Sha384::digest(msg).to_vec()),
+            (RsaVariant::Rs512, &DIGEST_INFO_PREFIX_SHA512, Sha512::digest(msg).to_vec()),
+            (RsaVariant::Rs1, &DIGEST_INFO_PREFIX_SHA1, sha1_digest(msg).to_vec()),
+        ];
+        for (variant, prefix, hash) in pkcs1_cases {
+            let sig = sk.sign_variant(*variant, env.rng(), msg);
+            assert_eq!(sig.len(), RS256_MODULUS_SIZE);
+            let em = recover(&sig);
+            let expected = encode_pkcs1v15(prefix, hash);
+            assert_eq!(em, expected, "PKCS#1 v1.5 verify failed for {variant:?}");
+        }
+
+        // RSASSA-PSS variants: PS256, PS384, PS512 (RFC 8017 §9.1.2 EMSA-PSS-VERIFY)
+        fn verify_pss<D: Digest>(em: &[u8; RS256_MODULUS_SIZE], msg: &[u8]) {
+            let m_hash = D::digest(msg);
+            let h_len = m_hash.len();
+            assert_eq!(em[RS256_MODULUS_SIZE - 1], 0xbc);
+            assert_eq!(em[0] & 0x80, 0x00, "top bit must be zero for 2047-bit emBits");
+            let db_len = RS256_MODULUS_SIZE - h_len - 1;
+            let h = &em[db_len..db_len + h_len];
+            let mut db = em[..db_len].to_vec();
+            mgf1_xor::<D>(h, &mut db);
+            db[0] &= 0x7f;
+            let ps_len = db_len - h_len - 1;
+            assert!(db[..ps_len].iter().all(|&b| b == 0));
+            assert_eq!(db[ps_len], 0x01);
+            let salt = &db[ps_len + 1..];
+            let mut h2 = D::new();
+            h2.update([0u8; 8]);
+            h2.update(&m_hash);
+            h2.update(salt);
+            assert_eq!(h2.finalize().as_slice(), h);
+        }
+
+        let sig_ps256 = sk.sign_variant(RsaVariant::Ps256, env.rng(), msg);
+        verify_pss::<Sha256>(&recover(&sig_ps256), msg);
+        let sig_ps384 = sk.sign_variant(RsaVariant::Ps384, env.rng(), msg);
+        verify_pss::<Sha384>(&recover(&sig_ps384), msg);
+        let sig_ps512 = sk.sign_variant(RsaVariant::Ps512, env.rng(), msg);
+        verify_pss::<Sha512>(&recover(&sig_ps512), msg);
     }
 
     #[test]
