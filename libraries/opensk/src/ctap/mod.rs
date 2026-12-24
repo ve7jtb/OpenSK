@@ -1325,10 +1325,14 @@ impl<E: Env> CtapState<E> {
         use preview_sign::SelectedAttestationFormat;
 
         let configured = if (ep_att || algorithm.is_mldsa())
-            && attestation_formats_preference.as_deref().is_none_or(|p| p.is_empty())
+            && attestation_formats_preference
+                .as_deref()
+                .is_none_or(|p| p.is_empty())
         {
             env.attestation_default(ep_att).map(|format| match format {
-                SelectedAttestationFormat::Mtc if mtc_att.is_none() => SelectedAttestationFormat::Packed,
+                SelectedAttestationFormat::Mtc if mtc_att.is_none() => {
+                    SelectedAttestationFormat::Packed
+                }
                 other => other,
             })
         } else {
@@ -1681,8 +1685,8 @@ impl<E: Env> CtapState<E> {
             pub_key,
             mtc_cert,
         };
-        let ep_att = (ep_att && selected_format != SelectedAttestationFormat::NoneFormat)
-            .then_some(true);
+        let ep_att =
+            (ep_att && selected_format != SelectedAttestationFormat::NoneFormat).then_some(true);
         Ok(ResponseData::AuthenticatorMakeCredential(
             AuthenticatorMakeCredentialResponse {
                 fmt,
@@ -6504,7 +6508,9 @@ mod test {
             .unwrap();
         // Enterprise-only MTC must not leak into the disabled profile.
         let batch = env.persist().get_attestation(AttestationId::Batch).unwrap();
-        env.persist().set_attestation(AttestationId::Batch, None).unwrap();
+        env.persist()
+            .set_attestation(AttestationId::Batch, None)
+            .unwrap();
         let probe = CtapState::<TestEnv>::new(&mut env);
         let formats = |env: &mut TestEnv| match probe.process_get_info(env).unwrap() {
             ResponseData::AuthenticatorGetInfo(info) => info.attestation_formats.unwrap(),
@@ -6513,7 +6519,9 @@ mod test {
         assert_eq!(formats(&mut env), vec!["packed"]);
         storage::enable_enterprise_attestation(&mut env).unwrap();
         assert_eq!(formats(&mut env), vec!["mtc", "packed"]);
-        env.persist().set_attestation(AttestationId::Batch, batch.as_ref()).unwrap();
+        env.persist()
+            .set_attestation(AttestationId::Batch, batch.as_ref())
+            .unwrap();
 
         let mut ctap_state = CtapState::<TestEnv>::new(&mut env);
 

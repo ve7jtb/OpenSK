@@ -638,12 +638,7 @@ impl Rs256SecretKey {
     /// Signs the message with the requested RSA-2048 algorithm variant (`RS256`, `RS384`, `RS512`,
     /// `RS1`, `PS256`, `PS384`, or `PS512`).
     #[inline(never)]
-    pub fn sign_variant(
-        &self,
-        variant: RsaVariant,
-        rng: &mut impl Rng,
-        message: &[u8],
-    ) -> Vec<u8> {
+    pub fn sign_variant(&self, variant: RsaVariant, rng: &mut impl Rng, message: &[u8]) -> Vec<u8> {
         let em = match variant {
             RsaVariant::Rs256 => {
                 let hash = Sha256::digest(message);
@@ -790,10 +785,26 @@ mod tests {
 
         // PKCS#1 v1.5 variants: RS256, RS384, RS512, RS1
         let pkcs1_cases: &[(RsaVariant, &[u8], Vec<u8>)] = &[
-            (RsaVariant::Rs256, &DIGEST_INFO_PREFIX_SHA256, Sha256::digest(msg).to_vec()),
-            (RsaVariant::Rs384, &DIGEST_INFO_PREFIX_SHA384, Sha384::digest(msg).to_vec()),
-            (RsaVariant::Rs512, &DIGEST_INFO_PREFIX_SHA512, Sha512::digest(msg).to_vec()),
-            (RsaVariant::Rs1, &DIGEST_INFO_PREFIX_SHA1, sha1_digest(msg).to_vec()),
+            (
+                RsaVariant::Rs256,
+                &DIGEST_INFO_PREFIX_SHA256,
+                Sha256::digest(msg).to_vec(),
+            ),
+            (
+                RsaVariant::Rs384,
+                &DIGEST_INFO_PREFIX_SHA384,
+                Sha384::digest(msg).to_vec(),
+            ),
+            (
+                RsaVariant::Rs512,
+                &DIGEST_INFO_PREFIX_SHA512,
+                Sha512::digest(msg).to_vec(),
+            ),
+            (
+                RsaVariant::Rs1,
+                &DIGEST_INFO_PREFIX_SHA1,
+                sha1_digest(msg).to_vec(),
+            ),
         ];
         for (variant, prefix, hash) in pkcs1_cases {
             let sig = sk.sign_variant(*variant, env.rng(), msg);
@@ -808,7 +819,11 @@ mod tests {
             let m_hash = D::digest(msg);
             let h_len = m_hash.len();
             assert_eq!(em[RS256_MODULUS_SIZE - 1], 0xbc);
-            assert_eq!(em[0] & 0x80, 0x00, "top bit must be zero for 2047-bit emBits");
+            assert_eq!(
+                em[0] & 0x80,
+                0x00,
+                "top bit must be zero for 2047-bit emBits"
+            );
             let db_len = RS256_MODULUS_SIZE - h_len - 1;
             let h = &em[db_len..db_len + h_len];
             let mut db = em[..db_len].to_vec();

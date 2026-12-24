@@ -310,7 +310,11 @@ impl Env for TestEnv {
         &self,
         enterprise: bool,
     ) -> Option<crate::ctap::preview_sign::SelectedAttestationFormat> {
-        if enterprise { self.enterprise_default } else { self.pq_default }
+        if enterprise {
+            self.enterprise_default
+        } else {
+            self.pq_default
+        }
     }
 
     type Rng = TestRng;

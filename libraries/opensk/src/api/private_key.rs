@@ -172,19 +172,33 @@ impl<E: Env> PrivateKey<E> {
                 CompositeVariant::MlDsa87Es384,
             )),
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Ps256 => Self::Rsa(RsaVariant::Ps256, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Ps256 => {
+                Self::Rsa(RsaVariant::Ps256, Rs256SecretKey::random(env.rng()))
+            }
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Ps384 => Self::Rsa(RsaVariant::Ps384, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Ps384 => {
+                Self::Rsa(RsaVariant::Ps384, Rs256SecretKey::random(env.rng()))
+            }
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Ps512 => Self::Rsa(RsaVariant::Ps512, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Ps512 => {
+                Self::Rsa(RsaVariant::Ps512, Rs256SecretKey::random(env.rng()))
+            }
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs256 => Self::Rsa(RsaVariant::Rs256, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Rs256 => {
+                Self::Rsa(RsaVariant::Rs256, Rs256SecretKey::random(env.rng()))
+            }
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs384 => Self::Rsa(RsaVariant::Rs384, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Rs384 => {
+                Self::Rsa(RsaVariant::Rs384, Rs256SecretKey::random(env.rng()))
+            }
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs512 => Self::Rsa(RsaVariant::Rs512, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Rs512 => {
+                Self::Rsa(RsaVariant::Rs512, Rs256SecretKey::random(env.rng()))
+            }
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs1 => Self::Rsa(RsaVariant::Rs1, Rs256SecretKey::random(env.rng())),
+            SignatureAlgorithm::Rs1 => {
+                Self::Rsa(RsaVariant::Rs1, Rs256SecretKey::random(env.rng()))
+            }
             SignatureAlgorithm::Unknown => {
                 return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);
             }
@@ -247,7 +261,11 @@ impl<E: Env> PrivateKey<E> {
             #[cfg(feature = "rs256")]
             PrivateKey::Rsa(_, key) => {
                 let (n, e) = key.public_key();
-                CoseKey::from_rsa_public_key(self.signature_algorithm() as i64, n.to_vec(), e.to_vec())
+                CoseKey::from_rsa_public_key(
+                    self.signature_algorithm() as i64,
+                    n.to_vec(),
+                    e.to_vec(),
+                )
             }
         })
     }
