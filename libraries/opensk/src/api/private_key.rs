@@ -173,59 +173,29 @@ impl<E: Env> PrivateKey<E> {
                 CompositeVariant::MlDsa87Es384,
             )),
             #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Ps256 => {
+            SignatureAlgorithm::Ps256
+            | SignatureAlgorithm::Ps384
+            | SignatureAlgorithm::Ps512
+            | SignatureAlgorithm::Rs256
+            | SignatureAlgorithm::Rs384
+            | SignatureAlgorithm::Rs512
+            | SignatureAlgorithm::Rs1 => {
+                let variant = match alg {
+                    SignatureAlgorithm::Ps256 => RsaVariant::Ps256,
+                    SignatureAlgorithm::Ps384 => RsaVariant::Ps384,
+                    SignatureAlgorithm::Ps512 => RsaVariant::Ps512,
+                    SignatureAlgorithm::Rs256 => RsaVariant::Rs256,
+                    SignatureAlgorithm::Rs384 => RsaVariant::Rs384,
+                    SignatureAlgorithm::Rs512 => RsaVariant::Rs512,
+                    SignatureAlgorithm::Rs1 => RsaVariant::Rs1,
+                    _ => unreachable!(),
+                };
                 let exp = env.persist().rsa_public_exponent()?;
+                let mode = env.persist().rsa_modulus_mode()?;
+                let bits = variant.modulus_bits(mode);
                 Self::Rsa(
-                    RsaVariant::Ps256,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
-                )
-            }
-            #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Ps384 => {
-                let exp = env.persist().rsa_public_exponent()?;
-                Self::Rsa(
-                    RsaVariant::Ps384,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
-                )
-            }
-            #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Ps512 => {
-                let exp = env.persist().rsa_public_exponent()?;
-                Self::Rsa(
-                    RsaVariant::Ps512,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
-                )
-            }
-            #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs256 => {
-                let exp = env.persist().rsa_public_exponent()?;
-                Self::Rsa(
-                    RsaVariant::Rs256,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
-                )
-            }
-            #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs384 => {
-                let exp = env.persist().rsa_public_exponent()?;
-                Self::Rsa(
-                    RsaVariant::Rs384,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
-                )
-            }
-            #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs512 => {
-                let exp = env.persist().rsa_public_exponent()?;
-                Self::Rsa(
-                    RsaVariant::Rs512,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
-                )
-            }
-            #[cfg(feature = "rs256")]
-            SignatureAlgorithm::Rs1 => {
-                let exp = env.persist().rsa_public_exponent()?;
-                Self::Rsa(
-                    RsaVariant::Rs1,
-                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                    variant,
+                    Rs256SecretKey::random_with_params(env.rng(), bits, exp),
                 )
             }
             SignatureAlgorithm::Unknown => {

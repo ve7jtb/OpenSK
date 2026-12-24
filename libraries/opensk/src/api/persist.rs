@@ -619,10 +619,10 @@ pub trait Persist {
         let Some(bytes) = self.find(keys::RSA_PUBLIC_EXPONENT)? else {
             return Ok(65537);
         };
-        if bytes.len() != 4 {
+        if bytes.len() != 4 && bytes.len() != 6 {
             return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
         }
-        let exp = u32::from_be_bytes(bytes.as_slice().try_into().unwrap());
+        let exp = u32::from_be_bytes(bytes[..4].try_into().unwrap());
         if matches!(exp, 65537 | 65539) {
             Ok(exp)
         } else {
@@ -630,12 +630,57 @@ pub trait Persist {
         }
     }
 
-    /// Persists the configured RSA public exponent (`65537` or `65539`).
+    /// Returns the configured RSA modulus sizing mode:
+    /// - `0`: Paired (default — 2048 for SHA-1/SHA-256, 3072 for SHA-384, 4096 for SHA-512)
+    /// - `2048` / `3072` / `4096`: Fixed modulus size for all RSA algorithms
+    fn rsa_modulus_mode(&self) -> CtapResult<u16> {
+        let Some(bytes) = self.find(keys::RSA_PUBLIC_EXPONENT)? else {
+            return Ok(0);
+        };
+        if bytes.len() == 4 {
+            return Ok(0);
+        }
+        if bytes.len() != 6 {
+            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
+        }
+        let mode = u16::from_be_bytes(bytes[4..6].try_into().unwrap());
+        if matches!(mode, 0 | 2048 | 3072 | 4096) {
+            Ok(mode)
+        } else {
+            Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
+        }
+    }
+
+    /// Persists the configured RSA public exponent (`65537` or `65539`), preserving the modulus mode.
     fn set_rsa_public_exponent(&mut self, exp: u32) -> CtapResult<()> {
-        match exp {
-            65537 => self.remove(keys::RSA_PUBLIC_EXPONENT),
-            65539 => self.insert(keys::RSA_PUBLIC_EXPONENT, &exp.to_be_bytes()),
-            _ => Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER),
+        if !matches!(exp, 65537 | 65539) {
+            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+        }
+        let mode = self.rsa_modulus_mode().unwrap_or(0);
+        if exp == 65537 && mode == 0 {
+            self.remove(keys::RSA_PUBLIC_EXPONENT)
+        } else {
+            let mut buf = [0u8; 6];
+            buf[..4].copy_from_slice(&exp.to_be_bytes());
+            buf[4..6].copy_from_slice(&mode.to_be_bytes());
+            self.insert(keys::RSA_PUBLIC_EXPONENT, &buf)
+        }
+    }
+
+    /// Persists the configured RSA modulus mode (`0` = paired, `2048`, `3072`, or `4096`),
+    /// preserving the public exponent.
+    fn set_rsa_modulus_mode(&mut self, mode: u16) -> CtapResult<()> {
+        if !matches!(mode, 0 | 2048 | 3072 | 4096) {
+            return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+        }
+        let exp = self.rsa_public_exponent().unwrap_or(65537);
+        if exp == 65537 && mode == 0 {
+            self.remove(keys::RSA_PUBLIC_EXPONENT)
+        } else {
+            let mut buf = [0u8; 6];
+            buf[..4].copy_from_slice(&exp.to_be_bytes());
+            buf[4..6].copy_from_slice(&mode.to_be_bytes());
+            self.insert(keys::RSA_PUBLIC_EXPONENT, &buf)
         }
     }
 

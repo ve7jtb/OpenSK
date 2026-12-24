@@ -67,6 +67,7 @@ pub struct VendorConfigureParameters {
     pub disabled_credential_algorithms: Option<Vec<i64>>,
     pub disabled_preview_sign_algorithms: Option<Vec<i64>>,
     pub rsa_public_exponent: Option<u32>,
+    pub rsa_modulus_mode: Option<u16>,
 }
 
 impl TryFrom<Value> for VendorConfigureParameters {
@@ -82,6 +83,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
                 0x05 => disabled_credential_algorithms,
                 0x06 => disabled_preview_sign_algorithms,
                 0x07 => rsa_public_exponent,
+                0x08 => rsa_modulus_mode,
             } = extract_map(cbor_value)?;
         }
         let aaguid = aaguid.map(extract_byte_string).transpose()?;
@@ -139,6 +141,18 @@ impl TryFrom<Value> for VendorConfigureParameters {
             }
             None => None,
         };
+        let rsa_modulus_mode = match rsa_modulus_mode {
+            Some(val) => {
+                let m = extract_unsigned(val)?;
+                let m_u16 =
+                    u16::try_from(m).map_err(|_| Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER)?;
+                if !matches!(m_u16, 0 | 2048 | 3072 | 4096) {
+                    return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
+                }
+                Some(m_u16)
+            }
+            None => None,
+        };
         Ok(VendorConfigureParameters {
             aaguid,
             attestation_material,
@@ -147,6 +161,7 @@ impl TryFrom<Value> for VendorConfigureParameters {
             disabled_credential_algorithms,
             disabled_preview_sign_algorithms,
             rsa_public_exponent,
+            rsa_modulus_mode,
         })
     }
 }
@@ -239,6 +254,10 @@ fn process_vendor_configure(
         env.persist().set_rsa_public_exponent(rsa_exp)?;
     }
 
+    if let Some(rsa_mod) = params.rsa_modulus_mode {
+        env.persist().set_rsa_modulus_mode(rsa_mod)?;
+    }
+
     Ok(response)
 }
 
@@ -283,6 +302,7 @@ mod test {
                 disabled_credential_algorithms: None,
                 disabled_preview_sign_algorithms: None,
                 rsa_public_exponent: None,
+                rsa_modulus_mode: None,
             })
         );
     }

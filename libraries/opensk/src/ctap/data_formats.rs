@@ -1438,7 +1438,7 @@ impl TryFrom<cbor::Value> for CoseKey {
                 | RS512_ALGORITHM
                 | RS1_ALGORITHM))
         ) {
-            use crate::api::crypto::rs256::{RS256_MODULUS_SIZE, RS256_PUBLIC_EXPONENT};
+            use crate::api::crypto::rs256::RS256_PUBLIC_EXPONENT;
             let algorithm = extract_integer(ok_or_missing(algorithm)?)?;
             let key_type = extract_integer(ok_or_missing(key_type)?)?;
             if key_type != CoseKey::RSA_KEY_TYPE {
@@ -1449,7 +1449,9 @@ impl TryFrom<cbor::Value> for CoseKey {
             }
             let n_bytes = extract_byte_string(ok_or_missing(curve)?)?;
             let e_bytes = extract_byte_string(ok_or_missing(x_bytes)?)?;
-            if n_bytes.len() != RS256_MODULUS_SIZE || e_bytes.len() != RS256_PUBLIC_EXPONENT.len() {
+            if !matches!(n_bytes.len(), 256 | 384 | 512)
+                || e_bytes.len() != RS256_PUBLIC_EXPONENT.len()
+            {
                 return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
             }
             return Ok(CoseKey::from_rsa_public_key(algorithm, n_bytes, e_bytes));
