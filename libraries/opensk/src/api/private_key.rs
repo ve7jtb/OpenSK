@@ -33,6 +33,7 @@ use crate::api::crypto::fndsa::{FnDsaSecretKey, FnDsaVariant};
 use crate::api::crypto::mldsa::{MlDsaSecretKey, MlDsaVariant};
 #[cfg(feature = "rs256")]
 use crate::api::crypto::rs256::{Rs256SecretKey, RsaVariant};
+use crate::api::persist::Persist;
 use crate::ctap::data_formats::{CoseKey, SignatureAlgorithm, extract_array, extract_byte_string};
 use crate::ctap::status_code::{Ctap2StatusCode, CtapResult};
 #[cfg(feature = "ed25519")]
@@ -173,31 +174,59 @@ impl<E: Env> PrivateKey<E> {
             )),
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Ps256 => {
-                Self::Rsa(RsaVariant::Ps256, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Ps256,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Ps384 => {
-                Self::Rsa(RsaVariant::Ps384, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Ps384,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Ps512 => {
-                Self::Rsa(RsaVariant::Ps512, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Ps512,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs256 => {
-                Self::Rsa(RsaVariant::Rs256, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Rs256,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs384 => {
-                Self::Rsa(RsaVariant::Rs384, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Rs384,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs512 => {
-                Self::Rsa(RsaVariant::Rs512, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Rs512,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             #[cfg(feature = "rs256")]
             SignatureAlgorithm::Rs1 => {
-                Self::Rsa(RsaVariant::Rs1, Rs256SecretKey::random(env.rng()))
+                let exp = env.persist().rsa_public_exponent()?;
+                Self::Rsa(
+                    RsaVariant::Rs1,
+                    Rs256SecretKey::random_with_exponent(env.rng(), exp),
+                )
             }
             SignatureAlgorithm::Unknown => {
                 return Err(Ctap2StatusCode::CTAP2_ERR_UNSUPPORTED_ALGORITHM);

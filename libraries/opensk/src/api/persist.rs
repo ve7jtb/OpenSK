@@ -614,6 +614,31 @@ pub trait Persist {
         self.insert(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, &buf)
     }
 
+    /// Returns the configured RSA public exponent (`65537` default, or `65539`).
+    fn rsa_public_exponent(&self) -> CtapResult<u32> {
+        let Some(bytes) = self.find(keys::RSA_PUBLIC_EXPONENT)? else {
+            return Ok(65537);
+        };
+        if bytes.len() != 4 {
+            return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
+        }
+        let exp = u32::from_be_bytes(bytes.as_slice().try_into().unwrap());
+        if matches!(exp, 65537 | 65539) {
+            Ok(exp)
+        } else {
+            Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
+        }
+    }
+
+    /// Persists the configured RSA public exponent (`65537` or `65539`).
+    fn set_rsa_public_exponent(&mut self, exp: u32) -> CtapResult<()> {
+        match exp {
+            65537 => self.remove(keys::RSA_PUBLIC_EXPONENT),
+            65539 => self.insert(keys::RSA_PUBLIC_EXPONENT, &exp.to_be_bytes()),
+            _ => Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER),
+        }
+    }
+
     fn read_attestation_certificate_for_id(
         &self,
         id: AttestationId,
