@@ -14,8 +14,8 @@
 
 //! RSA-2048 / RSA-3072 / RSA-4096 signing supporting RSASSA-PKCS1-v1_5 (`RS256` `-257`,
 //! `RS384` `-258`, `RS512` `-259`, `RS1` `-65535`) and RSASSA-PSS (`PS256` `-37`, `PS384` `-38`,
-//! `PS512` `-39`) with configurable public exponent (`65537` or `65539`) and modulus size
-//! (`paired` default, `2048`, `3072`, or `4096`).
+//! `PS512` `-39`) with configurable public exponent (`65537`, `65539`, or invalid negative-test
+//! exponents `3`, `17`, `65540`) and modulus size (`paired` default, `2048`, `3072`, or `4096`).
 
 use crate::api::rng::Rng;
 use alloc::vec;
@@ -31,9 +31,43 @@ pub const RS256_SEED_SIZE: usize = 32;
 pub const RS256_EXPORT_SIZE: usize = 36; // seed(32) + delta_p(2) + delta_q(2) (implies 2048-bit, e=65537)
 pub const RS256_EXPORT_SIZE_WITH_EXP: usize = 40; // seed(32) + delta_p(2) + delta_q(2) + e(4) (implies 2048-bit)
 pub const RS256_EXPORT_SIZE_WITH_PARAMS: usize = 42; // seed(32) + delta_p(2) + delta_q(2) + e(4) + modulus_bits(2)
+pub const RS256_PUBLIC_EXPONENT_3: u32 = 3;
+pub const RS256_PUBLIC_EXPONENT_17: u32 = 17;
 pub const RS256_PUBLIC_EXPONENT_65537: u32 = 65537;
 pub const RS256_PUBLIC_EXPONENT_65539: u32 = 65539;
+pub const RS256_PUBLIC_EXPONENT_65540: u32 = 65540;
 pub const RS256_PUBLIC_EXPONENT: [u8; 3] = [0x01, 0x00, 0x01]; // 65537
+
+/// Returns whether `e` is a supported configurable RSA public exponent (including negative-test
+/// exponents `3`, `17`, and `65540`).
+pub const fn is_supported_rsa_public_exponent(e: u32) -> bool {
+    matches!(
+        e,
+        RS256_PUBLIC_EXPONENT_3
+            | RS256_PUBLIC_EXPONENT_17
+            | RS256_PUBLIC_EXPONENT_65537
+            | RS256_PUBLIC_EXPONENT_65539
+            | RS256_PUBLIC_EXPONENT_65540
+    )
+}
+
+/// Returns the odd exponent used for internal RSA prime generation / CRT inversion.
+/// For even negative-test exponents (e.g. `65540`), no modular inverse exists modulo `(p-1)(q-1)`,
+/// so internal arithmetic uses `65537` while the advertised COSE public key still carries `e`.
+const fn arithmetic_exponent(e: u32) -> u32 {
+    if e % 2 == 0 {
+        RS256_PUBLIC_EXPONENT_65537
+    } else {
+        e
+    }
+}
+
+/// Encodes an RSA public exponent as minimal big-endian unsigned bytes (no leading zeros, RFC 8230).
+pub fn encode_public_exponent(e: u32) -> Vec<u8> {
+    let be = e.to_be_bytes();
+    let first = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+    be[first..].to_vec()
+}
 
 pub const RSA_MODULUS_MODE_PAIRED: u16 = 0;
 pub const RSA_MODULUS_BITS_2048: u16 = 2048;
@@ -466,6 +500,26 @@ macro_rules! impl_rsa_arith {
                 n.to_be_bytes().as_ref().to_vec()
             }
 
+            #[allow(dead_code)]
+            pub fn select_precomputed(
+                pool: &[([u8; RS256_SEED_SIZE], u16, u16)],
+                start: usize,
+                arith_e: u32,
+            ) -> ([u8; RS256_SEED_SIZE], u16, u16, Vec<u8>) {
+                for offset in 0..pool.len() {
+                    let (s, dp, dq) = pool[(start + offset) % pool.len()];
+                    let (p, q) = reconstruct_primes(&s, dp, dq);
+                    if div_rem_u32(&p.wrapping_sub(&<$UPrime>::ONE), arith_e).1 != 0
+                        && div_rem_u32(&q.wrapping_sub(&<$UPrime>::ONE), arith_e).1 != 0
+                    {
+                        let n: $UMod = p.concatenating_mul(&q);
+                        return (s, dp, dq, n.to_be_bytes().as_ref().to_vec());
+                    }
+                }
+                let (s, dp, dq) = pool[start % pool.len()];
+                (s, dp, dq, reconstruct_modulus(&s, dp, dq))
+            }
+
             #[inline(never)]
             pub fn sign_em(
                 seed: &[u8; RS256_SEED_SIZE],
@@ -475,8 +529,14 @@ macro_rules! impl_rsa_arith {
                 em: &[u8],
             ) -> Vec<u8> {
                 let (p, q) = reconstruct_primes(seed, delta_p, delta_q);
-                let dp = mod_inv_e(&p, e);
-                let dq = mod_inv_e(&q, e);
+                let mut arith_e = arithmetic_exponent(e);
+                if div_rem_u32(&p.wrapping_sub(&<$UPrime>::ONE), arith_e).1 == 0
+                    || div_rem_u32(&q.wrapping_sub(&<$UPrime>::ONE), arith_e).1 == 0
+                {
+                    arith_e = RS256_PUBLIC_EXPONENT_65537;
+                }
+                let dp = mod_inv_e(&p, arith_e);
+                let dq = mod_inv_e(&q, arith_e);
 
                 let p_params = MontyParams::new(Odd::new(p).unwrap());
                 let q_params = MontyParams::new(Odd::new(q).unwrap());
@@ -715,7 +775,7 @@ impl Rs256SecretKey {
     }
 
     /// Generates a new random RSA key pair with the specified `modulus_bits` (`2048`, `3072`, or
-    /// `4096`) and `public_exponent` (`65537` or `65539`).
+    /// `4096`) and `public_exponent` (`65537`, `65539`, or negative-test `3`, `17`, `65540`).
     #[inline(never)]
     pub fn random_with_params(rng: &mut impl Rng, modulus_bits: u16, public_exponent: u32) -> Self {
         let modulus_bits = match modulus_bits {
@@ -723,11 +783,12 @@ impl Rs256SecretKey {
             RSA_MODULUS_BITS_4096 => RSA_MODULUS_BITS_4096,
             _ => RSA_MODULUS_BITS_2048,
         };
-        let public_exponent = if public_exponent == RS256_PUBLIC_EXPONENT_65539 {
-            RS256_PUBLIC_EXPONENT_65539
+        let public_exponent = if is_supported_rsa_public_exponent(public_exponent) {
+            public_exponent
         } else {
             RS256_PUBLIC_EXPONENT_65537
         };
+        let arith_e = arithmetic_exponent(public_exponent);
 
         #[cfg(feature = "std")]
         {
@@ -737,8 +798,8 @@ impl Rs256SecretKey {
                 let found = match modulus_bits {
                     RSA_MODULUS_BITS_3072 => {
                         match (
-                            rsa3072::find_prime(&seed, b"rs256_p", public_exponent),
-                            rsa3072::find_prime(&seed, b"rs256_q", public_exponent),
+                            rsa3072::find_prime(&seed, b"rs256_p", arith_e),
+                            rsa3072::find_prime(&seed, b"rs256_q", arith_e),
                         ) {
                             (Some((p, dp)), Some((q, dq))) if p != q => Some((
                                 dp,
@@ -750,8 +811,8 @@ impl Rs256SecretKey {
                     }
                     RSA_MODULUS_BITS_4096 => {
                         match (
-                            rsa4096::find_prime(&seed, b"rs256_p", public_exponent),
-                            rsa4096::find_prime(&seed, b"rs256_q", public_exponent),
+                            rsa4096::find_prime(&seed, b"rs256_p", arith_e),
+                            rsa4096::find_prime(&seed, b"rs256_q", arith_e),
                         ) {
                             (Some((p, dp)), Some((q, dq))) if p != q => Some((
                                 dp,
@@ -763,8 +824,8 @@ impl Rs256SecretKey {
                     }
                     _ => {
                         match (
-                            rsa2048::find_prime(&seed, b"rs256_p", public_exponent),
-                            rsa2048::find_prime(&seed, b"rs256_q", public_exponent),
+                            rsa2048::find_prime(&seed, b"rs256_p", arith_e),
+                            rsa2048::find_prime(&seed, b"rs256_q", arith_e),
                         ) {
                             (Some((p, dp)), Some((q, dq))) if p != q => Some((
                                 dp,
@@ -792,22 +853,15 @@ impl Rs256SecretKey {
         {
             let mut idx_byte = [0u8; 1];
             rng.fill_bytes(&mut idx_byte);
+            let start = idx_byte[0] as usize;
             let (seed, delta_p, delta_q, n_bytes) = match modulus_bits {
                 RSA_MODULUS_BITS_3072 => {
-                    let (s, dp, dq) = PRECOMPUTED_SEEDS_3072
-                        [(idx_byte[0] as usize) % PRECOMPUTED_SEEDS_3072.len()];
-                    (s, dp, dq, rsa3072::reconstruct_modulus(&s, dp, dq))
+                    rsa3072::select_precomputed(&PRECOMPUTED_SEEDS_3072, start, arith_e)
                 }
                 RSA_MODULUS_BITS_4096 => {
-                    let (s, dp, dq) = PRECOMPUTED_SEEDS_4096
-                        [(idx_byte[0] as usize) % PRECOMPUTED_SEEDS_4096.len()];
-                    (s, dp, dq, rsa4096::reconstruct_modulus(&s, dp, dq))
+                    rsa4096::select_precomputed(&PRECOMPUTED_SEEDS_4096, start, arith_e)
                 }
-                _ => {
-                    let (s, dp, dq) = PRECOMPUTED_SEEDS_2048
-                        [(idx_byte[0] as usize) % PRECOMPUTED_SEEDS_2048.len()];
-                    (s, dp, dq, rsa2048::reconstruct_modulus(&s, dp, dq))
-                }
+                _ => rsa2048::select_precomputed(&PRECOMPUTED_SEEDS_2048, start, arith_e),
             };
             Self {
                 seed,
@@ -820,17 +874,16 @@ impl Rs256SecretKey {
         }
     }
 
-    /// Returns the modulus `n` (`256`, `384`, or `512` bytes) and 3-byte big-endian public
-    /// exponent `e` (`[1, 0, 1]` for `65537` or `[1, 0, 3]` for `65539`).
-    pub fn public_key(&self) -> (Vec<u8>, [u8; 3]) {
-        let e = self.public_exponent;
+    /// Returns the modulus `n` (`256`, `384`, or `512` bytes) and minimal big-endian public
+    /// exponent `e` (e.g. `[3]`, `[17]`, `[1, 0, 1]`, `[1, 0, 3]`, or `[1, 0, 4]`).
+    pub fn public_key(&self) -> (Vec<u8>, Vec<u8>) {
         (
             self.n_bytes.clone(),
-            [(e >> 16) as u8, (e >> 8) as u8, e as u8],
+            encode_public_exponent(self.public_exponent),
         )
     }
 
-    /// Returns the numeric public exponent (`65537` or `65539`).
+    /// Returns the numeric public exponent (`65537`, `65539`, or negative-test `3`, `17`, `65540`).
     pub fn public_exponent(&self) -> u32 {
         self.public_exponent
     }
@@ -934,7 +987,7 @@ impl Rs256SecretKey {
             RS256_EXPORT_SIZE => (RS256_PUBLIC_EXPONENT_65537, RSA_MODULUS_BITS_2048),
             RS256_EXPORT_SIZE_WITH_EXP => {
                 let e = u32::from_be_bytes(bytes[36..40].try_into().ok()?);
-                if matches!(e, RS256_PUBLIC_EXPONENT_65537 | RS256_PUBLIC_EXPONENT_65539) {
+                if is_supported_rsa_public_exponent(e) {
                     (e, RSA_MODULUS_BITS_2048)
                 } else {
                     return None;
@@ -943,7 +996,7 @@ impl Rs256SecretKey {
             RS256_EXPORT_SIZE_WITH_PARAMS => {
                 let e = u32::from_be_bytes(bytes[36..40].try_into().ok()?);
                 let bits = u16::from_be_bytes(bytes[40..42].try_into().ok()?);
-                if matches!(e, RS256_PUBLIC_EXPONENT_65537 | RS256_PUBLIC_EXPONENT_65539)
+                if is_supported_rsa_public_exponent(e)
                     && matches!(
                         bits,
                         RSA_MODULUS_BITS_2048 | RSA_MODULUS_BITS_3072 | RSA_MODULUS_BITS_4096
@@ -999,7 +1052,7 @@ mod tests {
         assert_eq!(sig.len(), RS256_MODULUS_SIZE);
 
         let (n_bytes, e_bytes) = sk.public_key();
-        assert_eq!(e_bytes, RS256_PUBLIC_EXPONENT);
+        assert_eq!(e_bytes.as_slice(), &RS256_PUBLIC_EXPONENT);
 
         let n = U2048::from_be_slice(&n_bytes);
         let s = U2048::from_be_slice(&sig);
@@ -1215,7 +1268,7 @@ mod tests {
         let mut env = TestEnv::default();
         let sk = Rs256SecretKey::random_with_exponent(env.rng(), RS256_PUBLIC_EXPONENT_65539);
         let (n_bytes, e_bytes) = sk.public_key();
-        assert_eq!(e_bytes, [0x01, 0x00, 0x03]);
+        assert_eq!(e_bytes.as_slice(), &[0x01, 0x00, 0x03]);
         assert_eq!(sk.public_exponent(), 65539);
 
         let exported = sk.export();
@@ -1246,6 +1299,55 @@ mod tests {
                 assert_eq!(em.as_ref()[0] & 0x80, 0x00);
             }
         }
+    }
+
+    #[test]
+    fn test_negative_test_rsa_exponents_3_17_and_65540() {
+        let mut env = TestEnv::default();
+        let msg = b"Negative test RSA exponent message";
+
+        // Odd negative-test exponents 3 and 17 produce mathematically valid RSA signatures
+        // and minimal 1-byte COSE public exponent encodings.
+        for (exp, expected_bytes) in [
+            (RS256_PUBLIC_EXPONENT_3, &[0x03u8][..]),
+            (RS256_PUBLIC_EXPONENT_17, &[0x11u8][..]),
+        ] {
+            let sk = Rs256SecretKey::random_with_exponent(env.rng(), exp);
+            let (n_bytes, e_bytes) = sk.public_key();
+            assert_eq!(e_bytes.as_slice(), expected_bytes);
+            assert_eq!(sk.public_exponent(), exp);
+
+            let exported = sk.export();
+            assert_eq!(exported.len(), RS256_EXPORT_SIZE_WITH_EXP);
+            let sk2 = Rs256SecretKey::import(&exported).unwrap();
+            assert_eq!(sk, sk2);
+
+            let sig = sk2.sign_variant(RsaVariant::Rs256, env.rng(), msg);
+            let n = U2048::from_be_slice(&n_bytes);
+            let n_params = MontyParams::new(Odd::new(n).unwrap());
+            let s = U2048::from_be_slice(&sig);
+            let em = MontyForm::new(&s, &n_params)
+                .pow(&U2048::from(exp))
+                .retrieve()
+                .to_be_bytes();
+            let expected = encode_pkcs1v15(
+                RS256_MODULUS_SIZE,
+                &DIGEST_INFO_PREFIX_SHA256,
+                &Sha256::digest(msg),
+            );
+            assert_eq!(em.as_ref(), expected.as_slice());
+        }
+
+        // Even negative-test exponent 65540 advertises [0x01, 0x00, 0x04] in COSE key and
+        // completes keygen/export/import/signing cleanly without hanging or panicking.
+        let sk_even = Rs256SecretKey::random_with_exponent(env.rng(), RS256_PUBLIC_EXPONENT_65540);
+        let (_, e_even) = sk_even.public_key();
+        assert_eq!(e_even.as_slice(), &[0x01, 0x00, 0x04]);
+        assert_eq!(sk_even.public_exponent(), 65540);
+        let sk_even2 = Rs256SecretKey::import(&sk_even.export()).unwrap();
+        assert_eq!(sk_even, sk_even2);
+        let sig_even = sk_even2.sign_variant(RsaVariant::Rs256, env.rng(), msg);
+        assert_eq!(sig_even.len(), RS256_MODULUS_SIZE);
     }
 
     #[test]

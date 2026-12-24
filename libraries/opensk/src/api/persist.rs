@@ -614,7 +614,8 @@ pub trait Persist {
         self.insert(keys::DISABLED_PREVIEW_SIGN_ALGORITHMS, &buf)
     }
 
-    /// Returns the configured RSA public exponent (`65537` default, or `65539`).
+    /// Returns the configured RSA public exponent (`65537` default, `65539`, or negative-test
+    /// `3`, `17`, `65540`).
     fn rsa_public_exponent(&self) -> CtapResult<u32> {
         let Some(bytes) = self.find(keys::RSA_PUBLIC_EXPONENT)? else {
             return Ok(65537);
@@ -623,7 +624,7 @@ pub trait Persist {
             return Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR);
         }
         let exp = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        if matches!(exp, 65537 | 65539) {
+        if matches!(exp, 3 | 17 | 65537 | 65539 | 65540) {
             Ok(exp)
         } else {
             Err(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)
@@ -651,9 +652,10 @@ pub trait Persist {
         }
     }
 
-    /// Persists the configured RSA public exponent (`65537` or `65539`), preserving the modulus mode.
+    /// Persists the configured RSA public exponent (`65537`, `65539`, or negative-test `3`, `17`,
+    /// `65540`), preserving the modulus mode.
     fn set_rsa_public_exponent(&mut self, exp: u32) -> CtapResult<()> {
-        if !matches!(exp, 65537 | 65539) {
+        if !matches!(exp, 3 | 17 | 65537 | 65539 | 65540) {
             return Err(Ctap2StatusCode::CTAP1_ERR_INVALID_PARAMETER);
         }
         let mode = self.rsa_modulus_mode().unwrap_or(0);
