@@ -91,14 +91,14 @@ make_partition! {
     /// Additional shards for enterprise attestation certificates larger than 1023 bytes.
     ENTERPRISE_ATTESTATION_CERTIFICATE_EXTRA_SHARDS = 24..34;
 
+    /// Configured RSA public exponent (`65537` default, or `65539` for server testing), stored as 4-byte big-endian `u32`.
+    RSA_PUBLIC_EXPONENT = 34;
+
     /// Disabled CTAP2 credential COSE algorithm identifiers (`getInfo.algorithms`).
     DISABLED_CREDENTIAL_ALGORITHMS = 35;
 
     /// Disabled `previewSign` / `previewSign7` signing COSE algorithm identifiers.
     DISABLED_PREVIEW_SIGN_ALGORITHMS = 36;
-
-    /// Configured RSA public exponent (`65537` default, or `65539` for server testing), stored as 4-byte big-endian `u32`.
-    RSA_PUBLIC_EXPONENT = 37;
 
     // This is the persistent key limit:
     // - When adding a (persistent) key above this message, make sure its value is smaller than
