@@ -1324,17 +1324,31 @@ impl<E: Env> CtapState<E> {
 
         use preview_sign::SelectedAttestationFormat;
 
-        let configured = if (ep_att || algorithm.is_mldsa())
-            && attestation_formats_preference
-                .as_deref()
-                .is_none_or(|p| p.is_empty())
+        let batch_default = (!ep_att).then(|| env.attestation_default(false)).flatten();
+        let configured = if attestation_formats_preference
+            .as_deref()
+            .is_none_or(|p| p.is_empty())
         {
-            env.attestation_default(ep_att).map(|format| match format {
-                SelectedAttestationFormat::Mtc if mtc_att.is_none() => {
-                    SelectedAttestationFormat::Packed
-                }
-                other => other,
-            })
+            if ep_att {
+                env.attestation_default(true).map(|format| match format {
+                    SelectedAttestationFormat::Mtc if mtc_att.is_none() => {
+                        SelectedAttestationFormat::Packed
+                    }
+                    SelectedAttestationFormat::PackedSelf => SelectedAttestationFormat::Packed,
+                    other => other,
+                })
+            } else if batch_default == Some(SelectedAttestationFormat::PackedSelf) {
+                Some(SelectedAttestationFormat::PackedSelf)
+            } else if algorithm.is_mldsa() {
+                batch_default.map(|format| match format {
+                    SelectedAttestationFormat::Mtc if mtc_att.is_none() => {
+                        SelectedAttestationFormat::Packed
+                    }
+                    other => other,
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1365,7 +1379,13 @@ impl<E: Env> CtapState<E> {
                     {
                         Some(SelectedAttestationFormat::Mtc)
                     }
-                    "packed" => Some(SelectedAttestationFormat::Packed),
+                    "packed" => Some(
+                        if !ep_att && batch_default == Some(SelectedAttestationFormat::PackedSelf) {
+                            SelectedAttestationFormat::PackedSelf
+                        } else {
+                            SelectedAttestationFormat::Packed
+                        },
+                    ),
                     "none" if !ep_att => Some(SelectedAttestationFormat::NoneFormat),
                     _ => None,
                 })
@@ -1418,6 +1438,11 @@ impl<E: Env> CtapState<E> {
             if use_classical_packed || use_tier1_packed {
                 selected_format = SelectedAttestationFormat::Packed;
             }
+        }
+
+        // WebAuthn §8.2: Packed self-attestation MUST set authenticatorData.aaguid to 16 zero bytes.
+        if selected_format == SelectedAttestationFormat::PackedSelf && auth_data.len() >= 53 {
+            auth_data[37..53].fill(0);
         }
 
         // WebAuthn Level 4 §10.2.1 Attestation Format Gate:
@@ -1601,6 +1626,14 @@ impl<E: Env> CtapState<E> {
                     Some(wire_mtc_cert),
                 )
             }
+            SelectedAttestationFormat::PackedSelf => (
+                String::from("packed"),
+                algorithm as i64,
+                private_key.sign_and_encode(env.rng(), &signature_data)?,
+                None,
+                None,
+                None,
+            ),
             SelectedAttestationFormat::Packed => match (attestation, mtc_att) {
                 (
                     Some(Attestation {
@@ -7585,5 +7618,140 @@ mod test {
             non_arkg_signed,
             vec![(cbor_int!(3), cbor_int!(arkg::COSE_ALG_ESP256))]
         );
+    }
+
+    #[test]
+    fn test_explicit_packed_self_attestation_across_all_algorithms() {
+        use preview_sign::SelectedAttestationFormat;
+
+        let mut env = TestEnv::default();
+        // Provision a non-zero AAGUID and batch attestation cert to prove explicit PackedSelf
+        // overrides x5c batch attestation and zeroes authData.aaguid per WebAuthn §8.2.
+        let non_zero_aaguid = [
+            0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        ];
+        env.persist()
+            .insert(crate::api::persist::keys::AAGUID, &non_zero_aaguid)
+            .unwrap();
+        let batch_key = PrivateKey::<TestEnv>::new_ecdsa(&mut env);
+        let batch_att = Attestation {
+            wrapped_private_key: batch_key.export(),
+            certificate: vec![0x30, 0x82, 0x00, 0x10, 0xAA, 0xBB],
+        };
+        env.persist()
+            .set_attestation(AttestationId::Batch, Some(&batch_att))
+            .unwrap();
+        // Enable all compiled credential algorithms (including RS1) for full matrix coverage.
+        env.persist()
+            .set_disabled_credential_algorithms(&[])
+            .unwrap();
+        env.pq_default = Some(SelectedAttestationFormat::PackedSelf);
+
+        let mut ctap_state = CtapState::new(&mut env);
+        let cdh = vec![0x42; 32];
+
+        for param in SUPPORTED_CRED_PARAMS {
+            let make_params = AuthenticatorMakeCredentialParameters {
+                client_data_hash: cdh.clone(),
+                rp: PublicKeyCredentialRpEntity {
+                    rp_id: String::from("self-att.example"),
+                    rp_name: None,
+                    rp_icon: None,
+                },
+                user: PublicKeyCredentialUserEntity {
+                    user_id: vec![0x01, 0x02, 0x03, 0x04],
+                    user_name: Some(String::from("alice")),
+                    user_display_name: None,
+                    user_icon: None,
+                },
+                pub_key_cred_params: vec![param.clone()],
+                exclude_list: None,
+                extensions: Default::default(),
+                options: MakeCredentialOptions {
+                    rk: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+                enterprise_attestation: None,
+                attestation_formats_preference: None,
+            };
+            let ResponseData::AuthenticatorMakeCredential(resp) = ctap_state
+                .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+                .unwrap_or_else(|e| panic!("MakeCredential failed for {:?}: {e:?}", param.alg))
+            else {
+                panic!("Expected AuthenticatorMakeCredential");
+            };
+            assert_eq!(resp.fmt, "packed", "alg={:?}", param.alg);
+            assert_eq!(resp.att_stmt.alg, param.alg as i64, "alg={:?}", param.alg);
+            assert!(
+                resp.att_stmt.x5c.is_none(),
+                "x5c must be absent for self-att {:?}",
+                param.alg
+            );
+            assert!(
+                resp.att_stmt.mtc_cert.is_none(),
+                "mtcCert must be absent {:?}",
+                param.alg
+            );
+            assert!(resp.att_stmt.ecdaa_key_id.is_none());
+            assert!(
+                !resp.att_stmt.sig.is_empty(),
+                "empty sig for {:?}",
+                param.alg
+            );
+            assert_eq!(
+                &resp.auth_data[37..53],
+                &[0u8; 16],
+                "WebAuthn §8.2 requires zero AAGUID for packed self-attestation ({:?})",
+                param.alg
+            );
+        }
+
+        // Explicit client preference ["packed"] still yields self-attestation when configured,
+        // while ["none"] still yields fmt="none".
+        for (pref, expect_fmt, expect_zero_aaguid) in [
+            (vec![String::from("packed")], "packed", true),
+            (vec![String::from("none")], "none", false),
+        ] {
+            let make_params = AuthenticatorMakeCredentialParameters {
+                client_data_hash: cdh.clone(),
+                rp: PublicKeyCredentialRpEntity {
+                    rp_id: String::from("self-att.example"),
+                    rp_name: None,
+                    rp_icon: None,
+                },
+                user: PublicKeyCredentialUserEntity {
+                    user_id: vec![0x05, 0x06],
+                    user_name: None,
+                    user_display_name: None,
+                    user_icon: None,
+                },
+                pub_key_cred_params: vec![ES256_CRED_PARAM],
+                exclude_list: None,
+                extensions: Default::default(),
+                options: MakeCredentialOptions {
+                    rk: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+                enterprise_attestation: None,
+                attestation_formats_preference: Some(pref),
+            };
+            let ResponseData::AuthenticatorMakeCredential(resp) = ctap_state
+                .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("Expected AuthenticatorMakeCredential");
+            };
+            assert_eq!(resp.fmt, expect_fmt);
+            assert!(resp.att_stmt.x5c.is_none());
+            if expect_zero_aaguid {
+                assert_eq!(&resp.auth_data[37..53], &[0u8; 16]);
+            } else {
+                assert_eq!(&resp.auth_data[37..53], &non_zero_aaguid);
+            }
+        }
     }
 }

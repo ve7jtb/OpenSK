@@ -145,6 +145,7 @@ fn is_valid_sign_flags(flags: u64) -> bool {
 pub enum SelectedAttestationFormat {
     Mtc,
     Packed,
+    PackedSelf,
     NoneFormat,
 }
 
@@ -793,6 +794,33 @@ fn build_signing_key_att_obj<E: Env>(
                 },
             )
         }
+        SelectedAttestationFormat::PackedSelf => match self_attestation_key {
+            Some(self_att) => {
+                let (cose_key_alg, sig) = self_att.sign(&sig_data);
+                (
+                    String::from("packed"),
+                    PackedAttestationStatement {
+                        alg: cose_key_alg,
+                        sig,
+                        x5c: None,
+                        ecdaa_key_id: None,
+                        pub_key: None,
+                        mtc_cert: None,
+                    },
+                )
+            }
+            None => (
+                String::from("none"),
+                PackedAttestationStatement {
+                    alg: 0,
+                    sig: Vec::new(),
+                    x5c: None,
+                    ecdaa_key_id: None,
+                    pub_key: None,
+                    mtc_cert: None,
+                },
+            ),
+        },
         SelectedAttestationFormat::Packed => match (attestation, mtc_att, self_attestation_key) {
             (
                 Some(Attestation {
