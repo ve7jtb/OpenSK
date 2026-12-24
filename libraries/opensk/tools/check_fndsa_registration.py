@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Compare raw public keys from registrations with the eight published test keys."""
+
 import re
 import sys
 from pathlib import Path
 
 
 def main(paths):
-    fixture = Path(__file__).resolve().parents[1] / "src/api/crypto/fndsa_precomputed.rs"
+    fixture = (
+        Path(__file__).resolve().parents[1] / "src/api/crypto/fndsa_precomputed.rs"
+    )
     keys = set()
     for block in re.findall(r"\[([\s\d,]+)\]", fixture.read_text()):
         values = re.findall(r"\b\d+\b", block)
@@ -21,7 +24,9 @@ def main(paths):
         if (len(key), key[:1]) not in ((897, b"\x09"), (1793, b"\x0a")):
             sys.exit(f"{path} is not a raw FN-DSA public key")
         if key in keys:
-            print(f"{path} matches a public test key. Re-register and revoke the old credential.")
+            print(
+                f"{path} matches a public test key. Re-register and revoke the old credential."
+            )
             found = True
         else:
             print(f"{path} does not match the published pool.")
