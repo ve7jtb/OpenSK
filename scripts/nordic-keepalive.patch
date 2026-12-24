@@ -61,7 +61,7 @@ index 443d7a82..0db7371d 100644
 +    pub struct Keepalive {
 +        timer: Timer<TIMER0>,
 +        report: [u8; 64],
-+        remaining: u8,
++        remaining: u16,
 +    }
 +
 +    impl Keepalive {
@@ -77,8 +77,8 @@ index 443d7a82..0db7371d 100644
 +            // Only repeat a complete CTAPHID_KEEPALIVE, never response data.
 +            if matches!(packet[4..8], [0xbb, 0, 1, 1 | 2]) {
 +                self.report[..8].copy_from_slice(&packet[..8]);
-+                // Stop after 3 seconds without a fresh applet heartbeat.
-+                self.remaining = 75;
++                // Stop after 20 seconds without a fresh applet heartbeat (covers 3072/4096-bit RSA on M4).
++                self.remaining = 500;
 +                self.timer.start(Self::INTERVAL_US);
 +            } else if packet[..4] == self.report[..4] {
 +                self.stop();
