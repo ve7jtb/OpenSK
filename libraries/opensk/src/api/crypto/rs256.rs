@@ -571,13 +571,9 @@ macro_rules! impl_rsa_arith {
                 let sp = MontyForm::new(&m_p, &p_params).pow(&dp).retrieve();
                 let sq = MontyForm::new(&m_q, &q_params).pow(&dq).retrieve();
 
-                let diff = if sp >= sq {
-                    sp.wrapping_sub(&sq)
-                } else {
-                    p.wrapping_sub(&sq.wrapping_sub(&sp))
-                };
-                let h = (MontyForm::new(&diff, &p_params) * MontyForm::new(&q_inv, &p_params))
-                    .retrieve();
+                // Recombine in the same residue domain, regardless of prime ordering.
+                let diff = MontyForm::new(&sp, &p_params) - MontyForm::new(&sq, &p_params);
+                let h = (diff * MontyForm::new(&q_inv, &p_params)).retrieve();
 
                 let hq: $UMod = h.concatenating_mul(&q);
                 let sq_full: $UMod = sq.resize();
