@@ -263,14 +263,7 @@ impl Ctap1Command {
             return Err(Ctap1StatusCode::SW_INTERNAL_EXCEPTION);
         }
 
-        let Attestation {
-            wrapped_private_key,
-            certificate,
-        } = env
-            .persist()
-            .get_attestation(AttestationId::Batch)
-            .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?
-            .ok_or(Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
+        let (attestation_key, certificate) = Self::select_u2f_attestation(env)?;
 
         let mut response = Vec::with_capacity(105 + key_handle.len() + certificate.len());
         response.push(Ctap1Command::LEGACY_BYTE);
@@ -288,8 +281,6 @@ impl Ctap1Command {
         signature_data.extend(key_handle);
         signature_data.extend_from_slice(&user_pk);
 
-        let attestation_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
-            .ok_or(Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
         let signature = attestation_key
             .sign_and_encode(env.rng(), &signature_data)
             .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?;
@@ -300,6 +291,46 @@ impl Ctap1Command {
             signature,
         ));
         Ok(response)
+    }
+
+    /// Selects a valid U2F (CTAP1) attestation key + raw X.509 DER certificate.
+    ///
+    /// FIDO U2F v1.2 §4.3 / WebAuthn `fido-u2f` §8.6 strictly requires a raw X.509 DER
+    /// certificate and an ECDSA P-256 (`ES256`) signature. U2F must never emit an MTC
+    /// CBOR container or sign with a non-P256 key. If `AttestationId::Batch` holds an MTC
+    /// container or a non-P256 key, fall back to `env.u2f_attestation()`.
+    fn select_u2f_attestation<E: Env>(
+        env: &mut E,
+    ) -> Result<(PrivateKey<E>, Vec<u8>), Ctap1StatusCode> {
+        let validate = |att: Attestation| -> Option<(PrivateKey<E>, Vec<u8>)> {
+            // Never emit an MTC CBOR container (or any CBOR map) as a U2F X.509 certificate.
+            if att.certificate.first().is_none_or(|b| (b & 0xE0) == 0xA0)
+                || super::mtc::ProvisionedMtcAttestation::from_bytes(&att.certificate).is_some()
+            {
+                return None;
+            }
+            match PrivateKey::<E>::from_attestation_bytes(&att.wrapped_private_key) {
+                Some(key @ PrivateKey::Ecdsa(_)) => Some((key, att.certificate)),
+                _ => None,
+            }
+        };
+
+        if let Some(batch) = env
+            .persist()
+            .get_attestation(AttestationId::Batch)
+            .map_err(|_| Ctap1StatusCode::SW_INTERNAL_EXCEPTION)?
+            && let Some(valid) = validate(batch)
+        {
+            return Ok(valid);
+        }
+
+        if let Some(fallback) = env.u2f_attestation()
+            && let Some(valid) = validate(fallback)
+        {
+            return Ok(valid);
+        }
+
+        Err(Ctap1StatusCode::SW_INTERNAL_EXCEPTION)
     }
 
     // U2F raw message format specification (version 20170411) section 5.4
@@ -483,6 +514,116 @@ mod test {
         assert_eq!(
             &response[CERT_START..][..attestation.certificate.len()],
             &attestation.certificate
+        );
+    }
+
+    #[test]
+    fn test_process_register_never_uses_mtc_and_falls_back_to_u2f_attestation() {
+        use crate::ctap::mtc::{
+            MtcAttestationFormat, MtcCertDescriptor, ProvisionedMtcAttestation,
+        };
+
+        let mut env = TestEnv::default();
+        env.user_presence()
+            .set(|| panic!("Unexpected user presence check in CTAP1"));
+        let mut ctap_state = CtapState::new(&mut env);
+
+        // Provision a real MTC container in AttestationId::Batch (even with a 32-byte key).
+        let mtc_cbor = ProvisionedMtcAttestation {
+            format: MtcAttestationFormat::Mtc,
+            cert: MtcCertDescriptor {
+                ca_id: vec![0x01, 0x02, 0x03],
+                serial: 1,
+                not_before: 0,
+                not_after: 253_402_300_799,
+                firmware_version: None,
+                mtc_proof: vec![],
+            },
+            x5c: None,
+            classical_key: None,
+            classical_x5c: None,
+            key_ref: false,
+        }
+        .to_bytes()
+        .unwrap();
+        let mtc_att = Attestation {
+            wrapped_private_key: vec![0x41; 32],
+            certificate: mtc_cbor,
+        };
+        env.persist()
+            .set_attestation(AttestationId::Batch, Some(&mtc_att))
+            .unwrap();
+
+        let application = [0x0A; 32];
+        let message = create_register_message(&application);
+
+        // Without a dedicated U2F fallback, MTC must be rejected rather than emitted.
+        ctap_state.u2f_up_state.consume_up(&mut env);
+        ctap_state.u2f_up_state.grant_up(&mut env);
+        let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state);
+        assert_eq!(response, Err(Ctap1StatusCode::SW_INTERNAL_EXCEPTION));
+
+        // With a dedicated P-256 U2F fallback, U2F_REGISTER uses the fallback cert + key.
+        let fallback_cert = vec![0x30, 0x82, 0x01, 0x00, 0xAA, 0xBB];
+        env.u2f_attestation = Some(Attestation {
+            wrapped_private_key: vec![0x42; 32],
+            certificate: fallback_cert.clone(),
+        });
+        ctap_state.u2f_up_state.consume_up(&mut env);
+        ctap_state.u2f_up_state.grant_up(&mut env);
+        let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
+        const CERT_START: usize = 67 + CBOR_CREDENTIAL_ID_SIZE;
+        assert_eq!(
+            &response[CERT_START..CERT_START + fallback_cert.len()],
+            &fallback_cert
+        );
+        // Signature immediately follows certificate and must be a DER SEQUENCE (0x30) ECDSA sig.
+        let sig = &response[CERT_START + fallback_cert.len()..];
+        assert_eq!(sig[0], 0x30);
+        assert!(sig.len() >= 68 && sig.len() <= 73);
+    }
+
+    #[cfg(feature = "es384")]
+    #[test]
+    fn test_process_register_rejects_non_p256_batch_key() {
+        let mut env = TestEnv::default();
+        env.user_presence()
+            .set(|| panic!("Unexpected user presence check in CTAP1"));
+        let mut ctap_state = CtapState::new(&mut env);
+
+        // Provision a P-384 (48-byte) batch key with a raw DER-like cert.
+        let p384_att = Attestation {
+            wrapped_private_key: vec![0x22; 48],
+            certificate: vec![0x30, 0x82, 0x00, 0x10],
+        };
+        env.persist()
+            .set_attestation(AttestationId::Batch, Some(&p384_att))
+            .unwrap();
+
+        let application = [0x0B; 32];
+        let message = create_register_message(&application);
+
+        // Must not sign U2F with P-384 when no P-256 fallback is present.
+        ctap_state.u2f_up_state.consume_up(&mut env);
+        ctap_state.u2f_up_state.grant_up(&mut env);
+        assert_eq!(
+            Ctap1Command::process_command(&mut env, &message, &mut ctap_state),
+            Err(Ctap1StatusCode::SW_INTERNAL_EXCEPTION)
+        );
+
+        // With a P-256 fallback, succeeds with the fallback certificate.
+        let fallback_cert = vec![0x30, 0x82, 0x00, 0x20, 0xCC];
+        env.u2f_attestation = Some(Attestation {
+            wrapped_private_key: vec![0x43; 32],
+            certificate: fallback_cert.clone(),
+        });
+        ctap_state.u2f_up_state.consume_up(&mut env);
+        ctap_state.u2f_up_state.grant_up(&mut env);
+        let response = Ctap1Command::process_command(&mut env, &message, &mut ctap_state).unwrap();
+        const CERT_START: usize = 67 + CBOR_CREDENTIAL_ID_SIZE;
+        assert_eq!(
+            &response[CERT_START..CERT_START + fallback_cert.len()],
+            &fallback_cert
         );
     }
 

@@ -39,6 +39,7 @@ pub mod customization;
 pub struct TestEnv {
     pub enterprise_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
     pub pq_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
+    pub u2f_attestation: Option<crate::api::persist::Attestation>,
     rng: TestRng,
     user_presence: TestUserPresence,
     store: Store<BufferStorage>,
@@ -179,6 +180,7 @@ impl Default for TestEnv {
         TestEnv {
             enterprise_default: None,
             pq_default: None,
+            u2f_attestation: None,
             rng,
             user_presence,
             store,
@@ -315,6 +317,10 @@ impl Env for TestEnv {
         } else {
             self.pq_default
         }
+    }
+
+    fn u2f_attestation(&self) -> Option<crate::api::persist::Attestation> {
+        self.u2f_attestation.clone()
     }
 
     type Rng = TestRng;

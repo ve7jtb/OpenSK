@@ -70,6 +70,13 @@ pub trait Env {
         None
     }
 
+    /// Optional dedicated U2F (CTAP1) P-256 X.509 DER attestation fallback.
+    /// Used when `AttestationId::Batch` holds an MTC container or a non-P256 key,
+    /// since FIDO U2F v1.2 requires a raw X.509 DER certificate and an ECDSA P-256 signature.
+    fn u2f_attestation(&self) -> Option<crate::api::persist::Attestation> {
+        None
+    }
+
     type Rng: Rng;
     type UserPresence: UserPresence;
     type Persist: Persist;
