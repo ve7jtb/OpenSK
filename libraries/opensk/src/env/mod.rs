@@ -130,6 +130,13 @@ pub trait Env {
         flags
     }
 
+    /// Optional test-device hook to encode EC2 (ECDSA) `MakeCredential` public keys using
+    /// RFC 9053 §7.1.1 point compression (`-3: bool`). Returning `true` intentionally violates
+    /// WebAuthn §6.5.1.1 / CTAP2 for Relying Party negative testing.
+    fn compress_ec_credential_public_key(&self, _algorithm: i64, _rp_id_hash: &[u8]) -> bool {
+        false
+    }
+
     /// I/O connection for sending HID packets.
     fn hid_connection(&mut self) -> &mut Self::HidConnection;
 

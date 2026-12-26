@@ -1315,6 +1315,34 @@ impl CoseKey {
         Self::from_rsa_public_key(RS256_ALGORITHM, n_bytes, e_bytes)
     }
 
+    /// Returns `true` if this key is an uncompressed EC2 key (all ECDSA curves).
+    pub fn is_ec2(&self) -> bool {
+        self.key_type == CoseKey::EC2_KEY_TYPE
+            && self.y_bytes.as_ref().is_some_and(|y| !y.is_empty())
+    }
+
+    /// Encodes an EC2 key using RFC 9053 §7.1.1 point compression (`-3` = boolean sign bit:
+    /// `false` if `y` is even, `true` if `y` is odd).
+    ///
+    /// **WebAuthn / CTAP2 violation**: intended strictly for negative testing of Relying Party
+    /// COSE_Key decoders. Non-EC2 keys fall back to standard encoding.
+    pub fn into_compressed_ec2_cbor(self) -> cbor::Value {
+        if self.key_type == CoseKey::EC2_KEY_TYPE
+            && let Some(ref y) = self.y_bytes
+            && let Some(&last_y) = y.last()
+        {
+            let y_is_odd = (last_y & 1) != 0;
+            return cbor_map_options! {
+                1 => self.key_type,
+                3 => self.algorithm,
+                -1 => self.curve,
+                -2 => self.x_bytes,
+                -3 => y_is_odd,
+            };
+        }
+        cbor::Value::from(self)
+    }
+
     /// Returns the x and y coordinates, if the key is an ECDH public key.
     pub fn try_into_ecdh_public_key<E: Env>(self) -> Result<EcdhPk<E>, Ctap2StatusCode> {
         let CoseKey {

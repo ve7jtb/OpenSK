@@ -40,6 +40,7 @@ pub struct TestEnv {
     pub enterprise_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
     pub pq_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
     pub u2f_attestation: Option<crate::api::persist::Attestation>,
+    pub compress_ec_public_key: bool,
     rng: TestRng,
     user_presence: TestUserPresence,
     store: Store<BufferStorage>,
@@ -181,6 +182,7 @@ impl Default for TestEnv {
             enterprise_default: None,
             pq_default: None,
             u2f_attestation: None,
+            compress_ec_public_key: false,
             rng,
             user_presence,
             store,
@@ -321,6 +323,10 @@ impl Env for TestEnv {
 
     fn u2f_attestation(&self) -> Option<crate::api::persist::Attestation> {
         self.u2f_attestation.clone()
+    }
+
+    fn compress_ec_credential_public_key(&self, _algorithm: i64, _rp_id_hash: &[u8]) -> bool {
+        self.compress_ec_public_key
     }
 
     type Rng = TestRng;

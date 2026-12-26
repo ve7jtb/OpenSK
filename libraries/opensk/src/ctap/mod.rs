@@ -1322,7 +1322,14 @@ impl<E: Env> CtapState<E> {
         auth_data.extend(&credential_id);
         let public_cose_key = private_key.get_pub_key()?;
         let tpm_pub_area = tpm::encode_pub_area(&public_cose_key);
-        cbor_write(cbor::Value::from(public_cose_key), &mut auth_data)?;
+        let cose_key_cbor = if public_cose_key.is_ec2()
+            && env.compress_ec_credential_public_key(algorithm as i64, &rp_id_hash)
+        {
+            public_cose_key.into_compressed_ec2_cbor()
+        } else {
+            cbor::Value::from(public_cose_key)
+        };
+        cbor_write(cose_key_cbor, &mut auth_data)?;
 
         use preview_sign::SelectedAttestationFormat;
 
@@ -7823,6 +7830,201 @@ mod test {
             } else {
                 assert_eq!(&resp.auth_data[37..53], &non_zero_aaguid);
             }
+        }
+    }
+
+    #[test]
+    fn test_make_credential_compressed_ec2_public_key_negative_test() {
+        use data_formats::{
+            PublicKeyCredentialParameter, extract_bool, extract_byte_string, extract_map,
+        };
+
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::new(&mut env);
+        let cdh = vec![0x42; 32];
+
+        let mut ec_cases: Vec<(PublicKeyCredentialParameter, usize)> = vec![(
+            PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es256,
+            },
+            32,
+        )];
+        #[cfg(feature = "es384")]
+        ec_cases.push((
+            PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es384,
+            },
+            48,
+        ));
+        #[cfg(feature = "es512")]
+        ec_cases.push((
+            PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es512,
+            },
+            66,
+        ));
+        #[cfg(feature = "es256k")]
+        ec_cases.push((
+            PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es256k,
+            },
+            32,
+        ));
+        #[cfg(feature = "brainpool")]
+        {
+            ec_cases.push((
+                PublicKeyCredentialParameter {
+                    cred_type: PublicKeyCredentialType::PublicKey,
+                    alg: SignatureAlgorithm::Esb384,
+                },
+                48,
+            ));
+            ec_cases.push((
+                PublicKeyCredentialParameter {
+                    cred_type: PublicKeyCredentialType::PublicKey,
+                    alg: SignatureAlgorithm::Esb512,
+                },
+                64,
+            ));
+        }
+
+        let decode_cose_key = |auth_data: &[u8]| -> Vec<(cbor::Value, cbor::Value)> {
+            let cred_id_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
+            let key_start = 55 + cred_id_len;
+            extract_map(cbor_read(&auth_data[key_start..]).unwrap()).unwrap()
+        };
+
+        for (param, coord_len) in ec_cases {
+            // Compressed EC2 negative-test mode: `-3` must be a boolean sign bit.
+            env.compress_ec_public_key = true;
+            let make_params = AuthenticatorMakeCredentialParameters {
+                client_data_hash: cdh.clone(),
+                rp: PublicKeyCredentialRpEntity {
+                    rp_id: String::from("compressed.example"),
+                    rp_name: None,
+                    rp_icon: None,
+                },
+                user: PublicKeyCredentialUserEntity {
+                    user_id: vec![0x01, 0x02],
+                    user_name: None,
+                    user_display_name: None,
+                    user_icon: None,
+                },
+                pub_key_cred_params: vec![param.clone()],
+                exclude_list: None,
+                extensions: Default::default(),
+                options: MakeCredentialOptions {
+                    rk: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+                enterprise_attestation: None,
+                attestation_formats_preference: None,
+            };
+            let ResponseData::AuthenticatorMakeCredential(resp) = ctap_state
+                .process_make_credential(&mut env, make_params.clone(), DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("Expected AuthenticatorMakeCredential");
+            };
+            let map = decode_cose_key(&resp.auth_data);
+            let kty = map
+                .iter()
+                .find(|(k, _)| *k == cbor::cbor_int!(1))
+                .unwrap()
+                .1
+                .clone();
+            assert_eq!(kty, cbor::cbor_int!(2));
+            let x_val = map
+                .iter()
+                .find(|(k, _)| *k == cbor::cbor_int!(-2))
+                .unwrap()
+                .1
+                .clone();
+            assert_eq!(extract_byte_string(x_val).unwrap().len(), coord_len);
+            let y_val = map
+                .iter()
+                .find(|(k, _)| *k == cbor::cbor_int!(-3))
+                .unwrap()
+                .1
+                .clone();
+            assert!(
+                extract_bool(y_val.clone()).is_ok(),
+                "Expected boolean -3 for compressed {:?}, got {:?}",
+                param.alg,
+                y_val
+            );
+
+            // Standard mode: `-3` must be an uncompressed coordinate byte string.
+            env.compress_ec_public_key = false;
+            let ResponseData::AuthenticatorMakeCredential(resp_uncompressed) = ctap_state
+                .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("Expected AuthenticatorMakeCredential");
+            };
+            let map_std = decode_cose_key(&resp_uncompressed.auth_data);
+            let y_std = map_std
+                .iter()
+                .find(|(k, _)| *k == cbor::cbor_int!(-3))
+                .unwrap()
+                .1
+                .clone();
+            assert_eq!(extract_byte_string(y_std).unwrap().len(), coord_len);
+        }
+
+        // Non-EC2 credential (Ed25519) must remain standard OKP even when compression flag is true.
+        #[cfg(feature = "ed25519")]
+        {
+            env.compress_ec_public_key = true;
+            let make_params = AuthenticatorMakeCredentialParameters {
+                client_data_hash: cdh,
+                rp: PublicKeyCredentialRpEntity {
+                    rp_id: String::from("compressed.example"),
+                    rp_name: None,
+                    rp_icon: None,
+                },
+                user: PublicKeyCredentialUserEntity {
+                    user_id: vec![0x03, 0x04],
+                    user_name: None,
+                    user_display_name: None,
+                    user_icon: None,
+                },
+                pub_key_cred_params: vec![PublicKeyCredentialParameter {
+                    cred_type: PublicKeyCredentialType::PublicKey,
+                    alg: SignatureAlgorithm::Eddsa,
+                }],
+                exclude_list: None,
+                extensions: Default::default(),
+                options: MakeCredentialOptions {
+                    rk: false,
+                    uv: false,
+                },
+                pin_uv_auth_param: None,
+                pin_uv_auth_protocol: None,
+                enterprise_attestation: None,
+                attestation_formats_preference: None,
+            };
+            let ResponseData::AuthenticatorMakeCredential(resp) = ctap_state
+                .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+                .unwrap()
+            else {
+                panic!("Expected AuthenticatorMakeCredential");
+            };
+            let map = decode_cose_key(&resp.auth_data);
+            let kty = map
+                .iter()
+                .find(|(k, _)| *k == cbor::cbor_int!(1))
+                .unwrap()
+                .1
+                .clone();
+            assert_eq!(kty, cbor::cbor_int!(1));
+            assert!(map.iter().all(|(k, _)| *k != cbor::cbor_int!(-3)));
         }
     }
 }
