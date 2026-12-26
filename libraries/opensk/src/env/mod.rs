@@ -65,6 +65,11 @@ pub trait Env {
         None
     }
 
+    /// Optional TPM 2.0 AIK attestation material `(aik_wrapped_key, x5c_chain)` for `fmt = "tpm"`.
+    fn tpm_attestation(&self) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+        None
+    }
+
     type Rng: Rng;
     type UserPresence: UserPresence;
     type Persist: Persist;

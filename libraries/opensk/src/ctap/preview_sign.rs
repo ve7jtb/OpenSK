@@ -146,6 +146,7 @@ pub enum SelectedAttestationFormat {
     Mtc,
     Packed,
     PackedSelf,
+    Tpm,
     NoneFormat,
 }
 
@@ -769,6 +770,7 @@ fn build_signing_key_att_obj<E: Env>(
                 ecdaa_key_id: None,
                 pub_key: None,
                 mtc_cert: None,
+                tpm: None,
             },
         ),
         SelectedAttestationFormat::Mtc => {
@@ -791,6 +793,7 @@ fn build_signing_key_att_obj<E: Env>(
                     ecdaa_key_id: None,
                     pub_key: None,
                     mtc_cert: Some(wire_mtc_cert),
+                    tpm: None,
                 },
             )
         }
@@ -806,6 +809,7 @@ fn build_signing_key_att_obj<E: Env>(
                         ecdaa_key_id: None,
                         pub_key: None,
                         mtc_cert: None,
+                        tpm: None,
                     },
                 )
             }
@@ -818,105 +822,113 @@ fn build_signing_key_att_obj<E: Env>(
                     ecdaa_key_id: None,
                     pub_key: None,
                     mtc_cert: None,
+                    tpm: None,
                 },
             ),
         },
-        SelectedAttestationFormat::Packed => match (attestation, mtc_att, self_attestation_key) {
-            (
-                Some(Attestation {
-                    wrapped_private_key,
-                    certificate,
-                }),
-                None,
-                _,
-            ) => {
-                let att_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+        SelectedAttestationFormat::Packed | SelectedAttestationFormat::Tpm => {
+            match (attestation, mtc_att, self_attestation_key) {
                 (
-                    String::from("packed"),
-                    PackedAttestationStatement {
-                        alg: att_key.signature_algorithm() as i64,
-                        sig: att_key.sign_and_encode(env.rng(), &sig_data)?,
-                        x5c: Some(vec![certificate]),
-                        ecdaa_key_id: None,
-                        pub_key: None,
-                        mtc_cert: None,
-                    },
-                )
-            }
-            (
-                Some(_),
-                Some(mtc::ProvisionedMtcAttestation {
-                    classical_key: Some(c_key),
-                    classical_x5c: Some(c_x5c),
-                    ..
-                }),
-                _,
-            ) if !ep_att => {
-                let c_att_key = PrivateKey::<E>::from_attestation_bytes(&c_key)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                    Some(Attestation {
+                        wrapped_private_key,
+                        certificate,
+                    }),
+                    None,
+                    _,
+                ) => {
+                    let att_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
+                        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                    (
+                        String::from("packed"),
+                        PackedAttestationStatement {
+                            alg: att_key.signature_algorithm() as i64,
+                            sig: att_key.sign_and_encode(env.rng(), &sig_data)?,
+                            x5c: Some(vec![certificate]),
+                            ecdaa_key_id: None,
+                            pub_key: None,
+                            mtc_cert: None,
+                            tpm: None,
+                        },
+                    )
+                }
                 (
-                    String::from("packed"),
-                    PackedAttestationStatement {
-                        alg: c_att_key.signature_algorithm() as i64,
-                        sig: c_att_key.sign_and_encode(env.rng(), &sig_data)?,
-                        x5c: Some(vec![c_x5c]),
-                        ecdaa_key_id: None,
-                        pub_key: None,
-                        mtc_cert: None,
-                    },
-                )
-            }
-            (
-                Some(Attestation {
-                    wrapped_private_key,
-                    ..
-                }),
-                Some(mtc::ProvisionedMtcAttestation {
-                    x5c: Some(x5c_der), ..
-                }),
-                _,
-            ) => {
-                let att_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
-                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                    Some(_),
+                    Some(mtc::ProvisionedMtcAttestation {
+                        classical_key: Some(c_key),
+                        classical_x5c: Some(c_x5c),
+                        ..
+                    }),
+                    _,
+                ) if !ep_att => {
+                    let c_att_key = PrivateKey::<E>::from_attestation_bytes(&c_key)
+                        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                    (
+                        String::from("packed"),
+                        PackedAttestationStatement {
+                            alg: c_att_key.signature_algorithm() as i64,
+                            sig: c_att_key.sign_and_encode(env.rng(), &sig_data)?,
+                            x5c: Some(vec![c_x5c]),
+                            ecdaa_key_id: None,
+                            pub_key: None,
+                            mtc_cert: None,
+                            tpm: None,
+                        },
+                    )
+                }
                 (
-                    String::from("packed"),
+                    Some(Attestation {
+                        wrapped_private_key,
+                        ..
+                    }),
+                    Some(mtc::ProvisionedMtcAttestation {
+                        x5c: Some(x5c_der), ..
+                    }),
+                    _,
+                ) => {
+                    let att_key = PrivateKey::<E>::from_attestation_bytes(&wrapped_private_key)
+                        .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                    (
+                        String::from("packed"),
+                        PackedAttestationStatement {
+                            alg: att_key.signature_algorithm() as i64,
+                            sig: att_key.sign_and_encode(env.rng(), &sig_data)?,
+                            x5c: Some(vec![x5c_der]),
+                            ecdaa_key_id: None,
+                            pub_key: None,
+                            mtc_cert: None,
+                            tpm: None,
+                        },
+                    )
+                }
+                (_, _, Some(self_att)) => {
+                    let (cose_key_alg, sig) = self_att.sign(&sig_data);
+                    (
+                        String::from("packed"),
+                        PackedAttestationStatement {
+                            alg: cose_key_alg,
+                            sig,
+                            x5c: None,
+                            ecdaa_key_id: None,
+                            pub_key: None,
+                            mtc_cert: None,
+                            tpm: None,
+                        },
+                    )
+                }
+                (_, _, None) => (
+                    String::from("none"),
                     PackedAttestationStatement {
-                        alg: att_key.signature_algorithm() as i64,
-                        sig: att_key.sign_and_encode(env.rng(), &sig_data)?,
-                        x5c: Some(vec![x5c_der]),
-                        ecdaa_key_id: None,
-                        pub_key: None,
-                        mtc_cert: None,
-                    },
-                )
-            }
-            (_, _, Some(self_att)) => {
-                let (cose_key_alg, sig) = self_att.sign(&sig_data);
-                (
-                    String::from("packed"),
-                    PackedAttestationStatement {
-                        alg: cose_key_alg,
-                        sig,
+                        alg: 0,
+                        sig: Vec::new(),
                         x5c: None,
                         ecdaa_key_id: None,
                         pub_key: None,
                         mtc_cert: None,
+                        tpm: None,
                     },
-                )
+                ),
             }
-            (_, _, None) => (
-                String::from("none"),
-                PackedAttestationStatement {
-                    alg: 0,
-                    sig: Vec::new(),
-                    x5c: None,
-                    ecdaa_key_id: None,
-                    pub_key: None,
-                    mtc_cert: None,
-                },
-            ),
-        },
+        }
     };
 
     att_stmt.sig = env.response_signature(att_stmt.alg, None, att_stmt.sig);

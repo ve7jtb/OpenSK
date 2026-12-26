@@ -634,6 +634,7 @@ pub struct PackedAttestationStatement {
     pub ecdaa_key_id: Option<Vec<u8>>,
     pub pub_key: Option<Vec<u8>>,
     pub mtc_cert: Option<super::mtc::MtcCertDescriptor>,
+    pub tpm: Option<super::tpm::TpmAttestationFields>,
 }
 
 impl core::fmt::Debug for PackedAttestationStatement {
@@ -657,6 +658,9 @@ impl core::fmt::Debug for PackedAttestationStatement {
         if let Some(mtc) = &self.mtc_cert {
             d.field("mtc_cert", mtc);
         }
+        if let Some(tpm) = &self.tpm {
+            d.field("tpm_ver", &tpm.ver);
+        }
         d.finish()
     }
 }
@@ -666,13 +670,20 @@ impl From<PackedAttestationStatement> for cbor::Value {
         if att_stmt.sig.is_empty() {
             return cbor_map_options! {};
         }
+        let (ver, cert_info, pub_area) = match att_stmt.tpm {
+            Some(t) => (Some(t.ver), Some(t.cert_info), Some(t.pub_area)),
+            None => (None, None, None),
+        };
         cbor_map_options! {
+            "ver" => ver,
             "alg" => att_stmt.alg,
             "sig" => att_stmt.sig,
             "x5c" => att_stmt.x5c.map(|x| cbor_array_vec!(x)),
             "pubKey" => att_stmt.pub_key,
             "mtcCert" => att_stmt.mtc_cert,
             "ecdaaKeyId" => att_stmt.ecdaa_key_id,
+            "certInfo" => cert_info,
+            "pubArea" => pub_area,
         }
     }
 }
@@ -989,6 +1000,18 @@ impl From<PublicKeyCredentialSource> for cbor::Value {
     }
 }
 
+pub enum TpmPublicParams<'a> {
+    Ecc {
+        curve_id: u16,
+        x: &'a [u8],
+        y: &'a [u8],
+    },
+    Rsa {
+        n: &'a [u8],
+        e: &'a [u8],
+    },
+}
+
 // The COSE key is used for ECDH, ECDSA (P-256/P-384), Ed25519, Ed448, ML-DSA, and RS256 public keys.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "fuzz", derive(Arbitrary))]
@@ -1042,6 +1065,33 @@ impl CoseKey {
     const P_384_CURVE: i64 = 2;
     #[cfg(any(test, feature = "es512"))]
     const P_521_CURVE: i64 = 3;
+
+    pub fn tpm_public_params(&self) -> Option<TpmPublicParams<'_>> {
+        if self.key_type == Self::EC2_KEY_TYPE {
+            let y = self.y_bytes.as_deref()?;
+            let curve_id = match self.curve {
+                Self::P_256_CURVE => super::tpm::TPM_ECC_NIST_P256,
+                #[cfg(any(test, feature = "es384"))]
+                Self::P_384_CURVE => super::tpm::TPM_ECC_NIST_P384,
+                #[cfg(any(test, feature = "es512"))]
+                Self::P_521_CURVE => super::tpm::TPM_ECC_NIST_P521,
+                _ => return None,
+            };
+            return Some(TpmPublicParams::Ecc {
+                curve_id,
+                x: &self.x_bytes,
+                y,
+            });
+        }
+        #[cfg(feature = "rs256")]
+        if self.key_type == Self::RSA_KEY_TYPE {
+            return Some(TpmPublicParams::Rsa {
+                n: self.rsa_n.as_deref()?,
+                e: self.rsa_e.as_deref()?,
+            });
+        }
+        None
+    }
     #[cfg(any(test, feature = "es256k"))]
     const SECP256K1_CURVE: i64 = 8;
     #[cfg(any(test, feature = "brainpool"))]
@@ -2673,6 +2723,7 @@ mod test {
             ecdaa_key_id: Some(vec![0xEC, 0xDA, 0x1D]),
             pub_key: None,
             mtc_cert: None,
+            tpm: None,
         };
         let created_cbor: cbor::Value = packed_attestation_statement.into();
         assert_eq!(created_cbor, cbor_packed_attestation_statement);

@@ -36,6 +36,7 @@ pub mod secret;
 pub mod status_code;
 mod storage;
 mod token_state;
+pub mod tpm;
 #[cfg(feature = "ctap1")]
 mod u2f_up;
 #[cfg(feature = "vendor_hid")]
@@ -1320,10 +1321,15 @@ impl<E: Env> CtapState<E> {
         auth_data.extend(vec![0x00, credential_id.len() as u8]);
         auth_data.extend(&credential_id);
         let public_cose_key = private_key.get_pub_key()?;
+        let tpm_pub_area = tpm::encode_pub_area(&public_cose_key);
         cbor_write(cbor::Value::from(public_cose_key), &mut auth_data)?;
 
         use preview_sign::SelectedAttestationFormat;
 
+        let tpm_att = env.tpm_attestation();
+        let can_use_tpm = tpm_att.is_some()
+            && tpm_pub_area.is_some()
+            && tpm::supports_credential_algorithm(algorithm);
         let batch_default = (!ep_att).then(|| env.attestation_default(false)).flatten();
         let configured = if attestation_formats_preference
             .as_deref()
@@ -1334,11 +1340,19 @@ impl<E: Env> CtapState<E> {
                     SelectedAttestationFormat::Mtc if mtc_att.is_none() => {
                         SelectedAttestationFormat::Packed
                     }
-                    SelectedAttestationFormat::PackedSelf => SelectedAttestationFormat::Packed,
+                    SelectedAttestationFormat::PackedSelf | SelectedAttestationFormat::Tpm => {
+                        SelectedAttestationFormat::Packed
+                    }
                     other => other,
                 })
             } else if batch_default == Some(SelectedAttestationFormat::PackedSelf) {
                 Some(SelectedAttestationFormat::PackedSelf)
+            } else if batch_default == Some(SelectedAttestationFormat::Tpm) {
+                Some(if can_use_tpm {
+                    SelectedAttestationFormat::Tpm
+                } else {
+                    SelectedAttestationFormat::Packed
+                })
             } else if algorithm.is_mldsa() {
                 batch_default.map(|format| match format {
                     SelectedAttestationFormat::Mtc if mtc_att.is_none() => {
@@ -1386,6 +1400,7 @@ impl<E: Env> CtapState<E> {
                             SelectedAttestationFormat::Packed
                         },
                     ),
+                    tpm::TPM_FORMAT_STR if can_use_tpm => Some(SelectedAttestationFormat::Tpm),
                     "none" if !ep_att => Some(SelectedAttestationFormat::NoneFormat),
                     _ => None,
                 })
@@ -1613,9 +1628,38 @@ impl<E: Env> CtapState<E> {
         } else {
             (attestation, mtc_att)
         };
-        let (fmt, alg, signature, x5c, pub_key, mtc_cert) = match selected_format {
+        let (fmt, alg, signature, x5c, pub_key, mtc_cert, tpm_fields) = match selected_format {
             SelectedAttestationFormat::NoneFormat => {
-                (String::from("none"), 0, Vec::new(), None, None, None)
+                (String::from("none"), 0, Vec::new(), None, None, None, None)
+            }
+            SelectedAttestationFormat::Tpm => {
+                let (aik_key_bytes, aik_x5c) =
+                    tpm_att.ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let pub_area =
+                    tpm_pub_area.ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let aik_key = PrivateKey::<E>::from_attestation_bytes(&aik_key_bytes)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let aik_alg = aik_key.signature_algorithm() as i64;
+                let cert_info = tpm::encode_cert_info::<E>(
+                    aik_alg,
+                    &signature_data,
+                    &pub_area,
+                    env.firmware_version().unwrap_or(0),
+                );
+                let sig = aik_key.sign_and_encode(env.rng(), &cert_info)?;
+                (
+                    String::from(tpm::TPM_FORMAT_STR),
+                    aik_alg,
+                    sig,
+                    Some(aik_x5c),
+                    None,
+                    None,
+                    Some(tpm::TpmAttestationFields {
+                        ver: String::from(tpm::TPM_VERSION_2_0),
+                        cert_info,
+                        pub_area,
+                    }),
+                )
             }
             SelectedAttestationFormat::Mtc => {
                 let Attestation {
@@ -1637,12 +1681,14 @@ impl<E: Env> CtapState<E> {
                     None,
                     None,
                     Some(wire_mtc_cert),
+                    None,
                 )
             }
             SelectedAttestationFormat::PackedSelf => (
                 String::from("packed"),
                 algorithm as i64,
                 private_key.sign_and_encode(env.rng(), &signature_data)?,
+                None,
                 None,
                 None,
                 None,
@@ -1667,6 +1713,7 @@ impl<E: Env> CtapState<E> {
                         Some(vec![certificate]),
                         None,
                         None,
+                        None,
                     )
                 }
                 (
@@ -1686,6 +1733,7 @@ impl<E: Env> CtapState<E> {
                         c_alg,
                         c_sig,
                         Some(vec![c_x5c]),
+                        None,
                         None,
                         None,
                     )
@@ -1711,12 +1759,14 @@ impl<E: Env> CtapState<E> {
                         Some(vec![x5c_der]),
                         None,
                         None,
+                        None,
                     )
                 }
                 _ => (
                     String::from("packed"),
                     algorithm as i64,
                     private_key.sign_and_encode(env.rng(), &signature_data)?,
+                    None,
                     None,
                     None,
                     None,
@@ -1730,6 +1780,7 @@ impl<E: Env> CtapState<E> {
             ecdaa_key_id: None,
             pub_key,
             mtc_cert,
+            tpm: tpm_fields,
         };
         let ep_att =
             (ep_att && selected_format != SelectedAttestationFormat::NoneFormat).then_some(true);
@@ -2185,11 +2236,14 @@ impl<E: Env> CtapState<E> {
                 .get_attestation(AttestationId::Enterprise)?
                 .and_then(|att| mtc::ProvisionedMtcAttestation::from_bytes(&att.certificate))
                 .is_some());
-        let attestation_formats = if supports_mtc {
+        let mut attestation_formats = if supports_mtc {
             vec![String::from(mtc::MTC_FORMAT_STR), String::from("packed")]
         } else {
             vec![String::from("packed")]
         };
+        if env.tpm_attestation().is_some() {
+            attestation_formats.push(String::from(tpm::TPM_FORMAT_STR));
+        }
 
         let ppuat = storage::persistent_pin_uv_auth_token(env)?;
         let enc_id_plain = storage::enc_identifier(env)?;
@@ -6164,6 +6218,7 @@ mod test {
                                 ecdaa_key_id: r.att_stmt.ecdaa_key_id.clone(),
                                 pub_key: r.att_stmt.pub_key.clone(),
                                 mtc_cert: r.att_stmt.mtc_cert.clone(),
+                                tpm: r.att_stmt.tpm.clone(),
                             },
                             ep_att: r.ep_att,
                             large_blob_key: r.large_blob_key.clone(),

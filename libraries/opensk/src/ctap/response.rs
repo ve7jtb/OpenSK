@@ -441,6 +441,7 @@ mod test {
             ecdaa_key_id: Some(vec![0xEC, 0xDA, 0x1D]),
             pub_key: None,
             mtc_cert: None,
+            tpm: None,
         };
         let cbor_packed_attestation_statement = cbor_map! {
             "alg" => 1,
