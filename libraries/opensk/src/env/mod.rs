@@ -50,6 +50,12 @@ pub type Hkdf<E> = <<E as Env>::Crypto as Crypto>::Hkdf256;
 
 /// Describes what CTAP needs to function.
 pub trait Env {
+    /// Optional packed-only batch material for non-enterprise PQ credentials.
+    /// None preserves the provisioned key and normal format selection.
+    fn pq_packed_batch(&self) -> Option<crate::api::persist::Attestation> {
+        None
+    }
+
     /// Policy for an enterprise or ordinary PQ credential without client preferences.
     /// Returning None retains automatic format selection.
     fn attestation_default(
@@ -98,6 +104,18 @@ pub trait Env {
         signature: Vec<u8>,
     ) -> Vec<u8> {
         signature
+    }
+
+    /// Optional test-device hook to adjust the `authData` flags byte (`auth_data[32]`)
+    /// immediately before signing `authData || clientDataHash` (e.g. clearing `UP_FLAG`
+    /// for server negative testing while keeping the signature cryptographically valid).
+    fn response_auth_data_flags(
+        &self,
+        _is_assertion: bool,
+        _rp_id_hash: Option<&[u8]>,
+        flags: u8,
+    ) -> u8 {
+        flags
     }
 
     /// I/O connection for sending HID packets.

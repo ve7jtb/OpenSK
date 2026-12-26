@@ -1597,9 +1597,22 @@ impl<E: Env> CtapState<E> {
             cbor_write(extensions_output, &mut auth_data)?;
         }
 
+        if auth_data.len() > 32 {
+            auth_data[32] = env.response_auth_data_flags(false, auth_data.get(..32), auth_data[32]);
+        }
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
 
+        // Resolve only after format selection. Never replace MTC or enterprise material.
+        let (attestation, mtc_att) = if !ep_att
+            && selected_format == SelectedAttestationFormat::Packed
+            && algorithm.is_mldsa()
+            && let Some(batch) = env.pq_packed_batch()
+        {
+            (Some(batch), None)
+        } else {
+            (attestation, mtc_att)
+        };
         let (fmt, alg, signature, x5c, pub_key, mtc_cert) = match selected_format {
             SelectedAttestationFormat::NoneFormat => {
                 (String::from("none"), 0, Vec::new(), None, None, None)
@@ -1856,6 +1869,9 @@ impl<E: Env> CtapState<E> {
             _ => None,
         };
 
+        if auth_data.len() > 32 {
+            auth_data[32] = env.response_auth_data_flags(true, auth_data.get(..32), auth_data[32]);
+        }
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
         let signature = private_key.sign_and_encode(env.rng(), &signature_data)?;
