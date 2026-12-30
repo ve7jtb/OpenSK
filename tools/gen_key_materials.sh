@@ -206,6 +206,9 @@ generate_new_batch () {
   # 0=BTC, 1=BLE, 2=USB, 3=NFC
   # Default to USB only
   export OPENSK_TRANSPORT="${OPENSK_TRANSPORT:-2}"  # comma separated values. 1=BLE, 2=USB, 3=NFC
+  local default_fw_version
+  default_fw_version=$(sed -nE 's/.*OPENSK_FIRMWARE_VERSION[^=]*=[[:space:]]*([0-9]+).*/\1/p' src/env.rs 2>/dev/null | head -n 1)
+  export OPENSK_FW_VERSION="${OPENSK_FW_VERSION:-${default_fw_version:-260}}"
 
   ask_for_password="$1"  
   openssl_keypwd="-nodes"

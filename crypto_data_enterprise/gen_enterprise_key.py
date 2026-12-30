@@ -21,6 +21,7 @@ import datetime
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import uuid
@@ -815,6 +816,9 @@ def main():
         )
         with open(b_cert_der_path, "wb") as bdf:
             bdf.write(b_cert_der)
+        b_mldsa87ca_path = os.path.join(b_dir, "fidont_mldsa87ca_cert.pem")
+        if os.path.exists(b_mldsa87ca_path):
+            shutil.copyfile(b_cert, b_mldsa87ca_path)
 
     # 2d. Generate (or reuse) alternate non-PQ ES384 Enterprise Root CA and sign the ES256 batch key (crypto_data/fidont_cert.pem)
     es384_root_key_path = os.path.join(ent_dir, "enterprise_root_ca_es384.key")
@@ -1106,6 +1110,9 @@ def main():
     )
     with open(os.path.join(ent_dir, "fidont_cert.der"), "wb") as df:
         df.write(cert_der)
+    ent_mldsa87ca_path = os.path.join(ent_dir, "fidont_mldsa87ca_cert.pem")
+    if os.path.exists(ent_mldsa87ca_path):
+        shutil.copyfile(cert_path, ent_mldsa87ca_path)
     cose_alg, canonical_cose_pk = extract_cose_public_key_from_der(cert_der)
     pub_key_hash = hashlib.sha256(canonical_cose_pk).digest()
     not_before, _cert_not_after = parse_cert_timestamps(cert_path)
