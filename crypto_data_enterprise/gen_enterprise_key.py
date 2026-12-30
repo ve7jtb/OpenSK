@@ -33,8 +33,19 @@ MLDSA_SPECS = {
 }
 
 FIDO_AAGUID_OID = "1.3.6.1.4.1.45724.1.1.4"
-FIDO_FWVERSION_OID = "1.3.6.1.4.1.45724.1.1.3"
+FIDO_FWVERSION_OID = "1.3.6.1.4.1.45724.1.1.5"
 FIDO_SERIAL_OID = "1.3.6.1.4.1.45724.1.1.2"
+
+
+def der_encode_nonneg_int(val: int) -> bytes:
+    if val < 0:
+        raise ValueError("Firmware version must be non-negative")
+    if val == 0:
+        return b"\x02\x01\x00"
+    raw = val.to_bytes((val.bit_length() + 7) // 8, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return bytes([0x02, len(raw)]) + raw
 
 
 def read_opensk_firmware_version(repo_root: str) -> int:
@@ -423,7 +434,7 @@ def encode_mtc_proof_tls(
 
 
 def write_fidont_ext_cnf(
-    cnf_path: str, aaguid_hex: str, serial_str: str, fw_version: int = 256
+    cnf_path: str, aaguid_hex: str, serial_str: str, fw_version: int = 260
 ) -> None:
     content = f"""# Default FIDO Enterprise Serial Number (settable via gen_enterprise_key.py --serial)
 FIDO_SERIAL_NUMBER = {serial_str}
@@ -448,9 +459,9 @@ keyUsage         = critical, digitalSignature
 # OID: {FIDO_AAGUID_OID} (id-fido-gen-ce-aaguid)
 {FIDO_AAGUID_OID} = ASN1:FORMAT:HEX,OCT:{aaguid_hex.upper()}
 
-# FIDO Authenticator Firmware Version Extension (non-critical OCTET STRING)
-# OID: {FIDO_FWVERSION_OID} (id-fido-gen-ce-fwversion)
-{FIDO_FWVERSION_OID} = ASN1:FORMAT:HEX,OCT:{fw_version:08X}
+# FIDO Authenticator Firmware Version Extension (non-critical INTEGER)
+# OID: {FIDO_FWVERSION_OID} (id-fido-gen-ce-fw-version)
+{FIDO_FWVERSION_OID} = ASN1:INTEGER:{fw_version}
 
 # FIDO Enterprise Attestation Serial Number Extension (non-critical OCTET STRING)
 # OID: {FIDO_SERIAL_OID} (id-fido-gen-ce-sernum)
@@ -476,7 +487,7 @@ subjectKeyIdentifier = hash
         f.write(content)
 
 
-def write_batch_ext_cnf(cnf_path: str, aaguid_hex: str, fw_version: int = 256) -> None:
+def write_batch_ext_cnf(cnf_path: str, aaguid_hex: str, fw_version: int = 260) -> None:
     content = f"""[ req ]
 distinguished_name = req_distinguished_name
 x509_extensions     = fido_extensions
@@ -497,9 +508,9 @@ keyUsage         = critical, digitalSignature
 # OID: {FIDO_AAGUID_OID} (id-fido-gen-ce-aaguid)
 {FIDO_AAGUID_OID} = ASN1:FORMAT:HEX,OCT:{aaguid_hex.upper()}
 
-# FIDO Authenticator Firmware Version Extension (non-critical OCTET STRING)
-# OID: {FIDO_FWVERSION_OID} (id-fido-gen-ce-fwversion)
-{FIDO_FWVERSION_OID} = ASN1:FORMAT:HEX,OCT:{fw_version:08X}
+# FIDO Authenticator Firmware Version Extension (non-critical INTEGER)
+# OID: {FIDO_FWVERSION_OID} (id-fido-gen-ce-fw-version)
+{FIDO_FWVERSION_OID} = ASN1:INTEGER:{fw_version}
 """
     with open(cnf_path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -612,9 +623,16 @@ def main():
 
     serial_bytes = args.serial.encode("utf-8")
     fido_serial_ext_der = bytes([0x04, len(serial_bytes)]) + serial_bytes
-    fw_version_bytes = struct.pack(">I", args.fw_version)
-    fido_fwversion_ext_der = b"\x04\x04" + fw_version_bytes
-    fido_fwversion_oid_der = bytes.fromhex("060b2b0601040182e51c010103")
+    fido_fwversion_ext_der = der_encode_nonneg_int(args.fw_version)
+    fido_fwversion_oid_der = bytes.fromhex("060b2b0601040182e51c010105")
+    fido_fwversion_ext_val_oct = (
+        bytes([0x04, len(fido_fwversion_ext_der)]) + fido_fwversion_ext_der
+    )
+    fido_fwversion_ext_seq_der = (
+        bytes([0x30, len(fido_fwversion_oid_der) + len(fido_fwversion_ext_val_oct)])
+        + fido_fwversion_oid_der
+        + fido_fwversion_ext_val_oct
+    )
 
     # 2a. Generate (or reuse) the ML-DSA-87 Enterprise Root CA key & self-signed certificate
     if not (
@@ -659,8 +677,7 @@ def main():
         if (
             verify_res.returncode == 0
             and fido_serial_ext_der in existing_der
-            and fido_fwversion_oid_der in existing_der
-            and fido_fwversion_ext_der in existing_der
+            and fido_fwversion_ext_seq_der in existing_der
         ):
             reuse_existing_leaf_cert = True
 
@@ -750,8 +767,7 @@ def main():
                 v_res.returncode == 0
                 and len(iss_sub) == 2
                 and iss_sub[0].split("=", 1)[1] != iss_sub[1].split("=", 1)[1]
-                and fido_fwversion_oid_der in b_der
-                and fido_fwversion_ext_der in b_der
+                and fido_fwversion_ext_seq_der in b_der
             ):
                 needs_signing = False
         if needs_signing:
@@ -793,6 +809,12 @@ def main():
                 ],
                 check=True,
             )
+        b_cert_der_path = os.path.join(b_dir, "fidont_cert.der")
+        b_cert_der = subprocess.check_output(
+            ["openssl", "x509", "-in", b_cert, "-outform", "DER"]
+        )
+        with open(b_cert_der_path, "wb") as bdf:
+            bdf.write(b_cert_der)
 
     # 2d. Generate (or reuse) alternate non-PQ ES384 Enterprise Root CA and sign the ES256 batch key (crypto_data/fidont_cert.pem)
     es384_root_key_path = os.path.join(ent_dir, "enterprise_root_ca_es384.key")
@@ -865,8 +887,7 @@ def main():
                 v_res.returncode == 0
                 and len(iss_sub) == 2
                 and iss_sub[0].split("=", 1)[1] != iss_sub[1].split("=", 1)[1]
-                and fido_fwversion_oid_der in es256_der
-                and fido_fwversion_ext_der in es256_der
+                and fido_fwversion_ext_seq_der in es256_der
             ):
                 es256_needs_signing = False
         if es256_needs_signing:
@@ -1019,8 +1040,7 @@ def main():
             v_res.returncode == 0
             and len(iss_sub) == 2
             and iss_sub[0].split("=", 1)[1] != iss_sub[1].split("=", 1)[1]
-            and fido_fwversion_oid_der in p521_der_check
-            and fido_fwversion_ext_der in p521_der_check
+            and fido_fwversion_ext_seq_der in p521_der_check
         ):
             p521_needs_signing = False
     if p521_needs_signing:
@@ -1084,6 +1104,8 @@ def main():
     cert_der = subprocess.check_output(
         ["openssl", "x509", "-in", cert_path, "-outform", "DER"]
     )
+    with open(os.path.join(ent_dir, "fidont_cert.der"), "wb") as df:
+        df.write(cert_der)
     cose_alg, canonical_cose_pk = extract_cose_public_key_from_der(cert_der)
     pub_key_hash = hashlib.sha256(canonical_cose_pk).digest()
     not_before, _cert_not_after = parse_cert_timestamps(cert_path)
@@ -1258,9 +1280,9 @@ def main():
             "fidoAaguidExtensionOid": FIDO_AAGUID_OID,
             "fidoFirmwareVersionExtension": {
                 "oid": FIDO_FWVERSION_OID,
-                "name": "id-fido-gen-ce-fwversion",
+                "name": "id-fido-gen-ce-fw-version",
                 "critical": False,
-                "asn1Type": "OCTET STRING",
+                "asn1Type": "INTEGER",
                 "value": args.fw_version,
                 "derHex": fido_fwversion_ext_der.hex(),
             },

@@ -546,7 +546,7 @@ def main(args):
     if args.mtc_fw_version is None:
         args.mtc_fw_version = read_opensk_firmware_version(repo_root)
 
-    # Ensure X.509 certificates (batch & enterprise) have matching firmwareVersion (1.3.6.1.4.1.45724.1.1.3)
+    # Ensure X.509 certificates (batch & enterprise) have matching firmwareVersion (1.3.6.1.4.1.45724.1.1.5)
     # and enterprise serial (1.3.6.1.4.1.45724.1.1.2) before reading args.certificate:
     if args.enterprise or args.mtc:
         default_ent_dir = os.path.join(repo_root, "crypto_data_enterprise")
