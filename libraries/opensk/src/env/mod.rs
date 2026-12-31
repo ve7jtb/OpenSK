@@ -137,6 +137,40 @@ pub trait Env {
         false
     }
 
+    /// Optional test-device hook to override the 32-bit `signCount` field (`auth_data[33..37]`)
+    /// immediately before signing `authData || clientDataHash` (e.g. rollback, equal, or zero
+    /// counter negative/interop tests).
+    fn response_sign_count(
+        &self,
+        _is_assertion: bool,
+        _rp_id_hash: Option<&[u8]>,
+        sign_count: u32,
+    ) -> u32 {
+        sign_count
+    }
+
+    /// Optional test-device hook to mutate the assembled `authData` buffer immediately before
+    /// signing `authData || clientDataHash` (e.g. trailing garbage bytes, oversized `ED=1`
+    /// extensions, or bad `rpIdHash` with a cryptographically valid signature).
+    fn response_auth_data(
+        &self,
+        _is_assertion: bool,
+        _rp_id_hash: Option<&[u8]>,
+        auth_data: Vec<u8>,
+    ) -> Vec<u8> {
+        auth_data
+    }
+
+    /// Optional volatile test-device hook returning `(wrapped_private_key, x5c_chain)` for
+    /// negative X.509 / enterprise packed attestation testing without mutating persistent store
+    /// material. Returning `Some` overrides `fmt = "packed"` with the supplied key and `x5c`.
+    fn negative_packed_attestation(
+        &self,
+        _rp_id_hash: &[u8],
+    ) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+        None
+    }
+
     /// I/O connection for sending HID packets.
     fn hid_connection(&mut self) -> &mut Self::HidConnection;
 

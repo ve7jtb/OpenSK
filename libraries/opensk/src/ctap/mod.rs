@@ -1462,6 +1462,11 @@ impl<E: Env> CtapState<E> {
             }
         }
 
+        let neg_packed = env.negative_packed_attestation(&rp_id_hash);
+        if neg_packed.is_some() {
+            selected_format = SelectedAttestationFormat::Packed;
+        }
+
         // WebAuthn §8.2: Packed self-attestation MUST set authenticatorData.aaguid to 16 zero bytes.
         if selected_format == SelectedAttestationFormat::PackedSelf && auth_data.len() >= 53 {
             auth_data[37..53].fill(0);
@@ -1619,9 +1624,17 @@ impl<E: Env> CtapState<E> {
             cbor_write(extensions_output, &mut auth_data)?;
         }
 
+        let rp_hash_copy = auth_data.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok());
+        let rp_hash_ref = rp_hash_copy.as_ref().map(|a| a.as_slice());
         if auth_data.len() > 32 {
-            auth_data[32] = env.response_auth_data_flags(false, auth_data.get(..32), auth_data[32]);
+            auth_data[32] = env.response_auth_data_flags(false, rp_hash_ref, auth_data[32]);
         }
+        if auth_data.len() >= 37 {
+            let current_sc = BigEndian::read_u32(&auth_data[33..37]);
+            let next_sc = env.response_sign_count(false, rp_hash_ref, current_sc);
+            BigEndian::write_u32(&mut auth_data[33..37], next_sc);
+        }
+        let auth_data = env.response_auth_data(false, rp_hash_ref, auth_data);
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
 
@@ -1635,7 +1648,23 @@ impl<E: Env> CtapState<E> {
         } else {
             (attestation, mtc_att)
         };
-        let (fmt, alg, signature, x5c, pub_key, mtc_cert, tpm_fields) = match selected_format {
+        let (fmt, alg, signature, x5c, pub_key, mtc_cert, tpm_fields) =
+            if let Some((neg_key_bytes, neg_x5c)) = neg_packed {
+                let attestation_key = PrivateKey::<E>::from_attestation_bytes(&neg_key_bytes)
+                    .ok_or(Ctap2StatusCode::CTAP2_ERR_VENDOR_INTERNAL_ERROR)?;
+                let alg = attestation_key.signature_algorithm() as i64;
+                let sig = attestation_key.sign_and_encode(env.rng(), &signature_data)?;
+                (
+                    String::from("packed"),
+                    alg,
+                    sig,
+                    Some(neg_x5c),
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                match selected_format {
             SelectedAttestationFormat::NoneFormat => {
                 (String::from("none"), 0, Vec::new(), None, None, None, None)
             }
@@ -1779,7 +1808,8 @@ impl<E: Env> CtapState<E> {
                     None,
                 ),
             },
-        };
+        }
+            };
         let attestation_statement = PackedAttestationStatement {
             alg,
             sig: env.response_signature(alg, None, signature),
@@ -1927,15 +1957,23 @@ impl<E: Env> CtapState<E> {
             _ => None,
         };
 
+        let rp_hash_copy = auth_data.get(..32).and_then(|s| <[u8; 32]>::try_from(s).ok());
+        let rp_hash_ref = rp_hash_copy.as_ref().map(|a| a.as_slice());
         if auth_data.len() > 32 {
-            auth_data[32] = env.response_auth_data_flags(true, auth_data.get(..32), auth_data[32]);
+            auth_data[32] = env.response_auth_data_flags(true, rp_hash_ref, auth_data[32]);
         }
+        if auth_data.len() >= 37 {
+            let current_sc = BigEndian::read_u32(&auth_data[33..37]);
+            let next_sc = env.response_sign_count(true, rp_hash_ref, current_sc);
+            BigEndian::write_u32(&mut auth_data[33..37], next_sc);
+        }
+        let auth_data = env.response_auth_data(true, rp_hash_ref, auth_data);
         let mut signature_data = auth_data.clone();
         signature_data.extend(client_data_hash);
         let signature = private_key.sign_and_encode(env.rng(), &signature_data)?;
         let signature = env.response_signature(
             private_key.signature_algorithm() as i64,
-            auth_data.get(..32),
+            rp_hash_ref,
             signature,
         );
 
@@ -8026,5 +8064,297 @@ mod test {
             assert_eq!(kty, cbor::cbor_int!(1));
             assert!(map.iter().all(|(k, _)| *k != cbor::cbor_int!(-3)));
         }
+    }
+
+    #[test]
+    fn test_env_response_sign_count_hook() {
+        use data_formats::{PublicKeyCredentialParameter, extract_byte_string, extract_map};
+        use p256::ecdsa::{
+            DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+        };
+
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::new(&mut env);
+        let cdh = vec![0x42; 32];
+
+        // Override MakeCredential signCount to 777
+        env.sign_count_override = Some((false, 777));
+        let make_params = AuthenticatorMakeCredentialParameters {
+            client_data_hash: cdh.clone(),
+            rp: PublicKeyCredentialRpEntity {
+                rp_id: String::from("signcount.example"),
+                rp_name: None,
+                rp_icon: None,
+            },
+            user: PublicKeyCredentialUserEntity {
+                user_id: vec![0x11, 0x22],
+                user_name: None,
+                user_display_name: None,
+                user_icon: None,
+            },
+            pub_key_cred_params: vec![PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es256,
+            }],
+            exclude_list: None,
+            extensions: Default::default(),
+            options: MakeCredentialOptions {
+                rk: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+            enterprise_attestation: None,
+            attestation_formats_preference: None,
+        };
+        let ResponseData::AuthenticatorMakeCredential(mc) = ctap_state
+            .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("Expected AuthenticatorMakeCredential");
+        };
+        assert_eq!(BigEndian::read_u32(&mc.auth_data[33..37]), 777);
+
+        let cred_id_len = u16::from_be_bytes([mc.auth_data[53], mc.auth_data[54]]) as usize;
+        let cred_id = mc.auth_data[55..55 + cred_id_len].to_vec();
+        let pk_map = extract_map(cbor_read(&mc.auth_data[55 + cred_id_len..]).unwrap()).unwrap();
+        let x = extract_byte_string(
+            pk_map.iter().find(|(k, _)| *k == cbor::cbor_int!(-2)).unwrap().1.clone(),
+        )
+        .unwrap();
+        let y = extract_byte_string(
+            pk_map.iter().find(|(k, _)| *k == cbor::cbor_int!(-3)).unwrap().1.clone(),
+        )
+        .unwrap();
+        let mut sec1 = vec![0x04];
+        sec1.extend_from_slice(&x);
+        sec1.extend_from_slice(&y);
+        let pk = P256Vk::from_sec1_bytes(&sec1).unwrap();
+
+        // Override GetAssertion signCount to 12 (rollback vs 777), signature must still verify
+        env.sign_count_override = Some((true, 12));
+        let ga_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("signcount.example"),
+            client_data_hash: cdh.clone(),
+            allow_list: Some(vec![PublicKeyCredentialDescriptor {
+                key_type: PublicKeyCredentialType::PublicKey,
+                key_id: cred_id,
+                transports: None,
+            }]),
+            extensions: Default::default(),
+            options: GetAssertionOptions {
+                up: true,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let ResponseData::AuthenticatorGetAssertion(ga) = ctap_state
+            .process_get_assertion(&mut env, ga_params, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("Expected AuthenticatorGetAssertion");
+        };
+        assert_eq!(BigEndian::read_u32(&ga.auth_data[33..37]), 12);
+        let mut msg = ga.auth_data.clone();
+        msg.extend_from_slice(&cdh);
+        pk.verify(&msg, &P256DerSig::from_bytes(&ga.signature).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_env_response_auth_data_hook() {
+        use data_formats::{PublicKeyCredentialParameter, extract_byte_string, extract_map};
+        use p256::ecdsa::{
+            DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+        };
+
+        let mut env = TestEnv::default();
+        let mut ctap_state = CtapState::new(&mut env);
+        let cdh = vec![0x55; 32];
+        let trail = vec![0xde, 0xad, 0xbe, 0xef];
+
+        // MakeCredential trailing bytes
+        env.auth_data_append = Some((false, trail.clone()));
+        let make_params = AuthenticatorMakeCredentialParameters {
+            client_data_hash: cdh.clone(),
+            rp: PublicKeyCredentialRpEntity {
+                rp_id: String::from("authdata.example"),
+                rp_name: None,
+                rp_icon: None,
+            },
+            user: PublicKeyCredentialUserEntity {
+                user_id: vec![0x33, 0x44],
+                user_name: None,
+                user_display_name: None,
+                user_icon: None,
+            },
+            pub_key_cred_params: vec![PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es256,
+            }],
+            exclude_list: None,
+            extensions: Default::default(),
+            options: MakeCredentialOptions {
+                rk: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+            enterprise_attestation: None,
+            attestation_formats_preference: Some(vec![String::from("packed")]),
+        };
+        let ResponseData::AuthenticatorMakeCredential(mc) = ctap_state
+            .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("Expected AuthenticatorMakeCredential");
+        };
+        assert!(mc.auth_data.ends_with(&trail));
+
+        let cred_id_len = u16::from_be_bytes([mc.auth_data[53], mc.auth_data[54]]) as usize;
+        let cred_id = mc.auth_data[55..55 + cred_id_len].to_vec();
+        let pk_map = extract_map(
+            cbor_read(&mc.auth_data[55 + cred_id_len..mc.auth_data.len() - trail.len()]).unwrap(),
+        )
+        .unwrap();
+        let x = extract_byte_string(
+            pk_map.iter().find(|(k, _)| *k == cbor::cbor_int!(-2)).unwrap().1.clone(),
+        )
+        .unwrap();
+        let y = extract_byte_string(
+            pk_map.iter().find(|(k, _)| *k == cbor::cbor_int!(-3)).unwrap().1.clone(),
+        )
+        .unwrap();
+        let mut sec1 = vec![0x04];
+        sec1.extend_from_slice(&x);
+        sec1.extend_from_slice(&y);
+        let pk = P256Vk::from_sec1_bytes(&sec1).unwrap();
+        let mut mc_msg = mc.auth_data.clone();
+        mc_msg.extend_from_slice(&cdh);
+        pk.verify(&mc_msg, &P256DerSig::from_bytes(&mc.att_stmt.sig).unwrap())
+            .unwrap();
+
+        // GetAssertion trailing bytes
+        env.auth_data_append = Some((true, trail.clone()));
+        let ga_params = AuthenticatorGetAssertionParameters {
+            rp_id: String::from("authdata.example"),
+            client_data_hash: cdh.clone(),
+            allow_list: Some(vec![PublicKeyCredentialDescriptor {
+                key_type: PublicKeyCredentialType::PublicKey,
+                key_id: cred_id,
+                transports: None,
+            }]),
+            extensions: Default::default(),
+            options: GetAssertionOptions {
+                up: true,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+        };
+        let ResponseData::AuthenticatorGetAssertion(ga) = ctap_state
+            .process_get_assertion(&mut env, ga_params, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("Expected AuthenticatorGetAssertion");
+        };
+        assert_eq!(ga.auth_data.len(), 37 + trail.len());
+        assert!(ga.auth_data.ends_with(&trail));
+        let mut ga_msg = ga.auth_data.clone();
+        ga_msg.extend_from_slice(&cdh);
+        pk.verify(&ga_msg, &P256DerSig::from_bytes(&ga.signature).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_env_negative_packed_attestation_hook() {
+        use crate::api::crypto::ec_signing::{EcPublicKey as _, EcSecretKey as _};
+        use crate::env::EcdsaSk;
+        use data_formats::PublicKeyCredentialParameter;
+        use p256::ecdsa::{
+            DerSignature as P256DerSig, VerifyingKey as P256Vk, signature::Verifier as _,
+        };
+
+        let mut env = TestEnv::default();
+        let batch_cert = vec![0xaa, 0xbb, 0xcc];
+        let batch_sk = EcdsaSk::<TestEnv>::random(env.rng());
+        env.persist()
+            .set_attestation(
+                AttestationId::Batch,
+                Some(&Attestation {
+                    wrapped_private_key: batch_sk.export(),
+                    certificate: batch_cert.clone(),
+                }),
+            )
+            .unwrap();
+
+        let neg_sk = EcdsaSk::<TestEnv>::random(env.rng());
+        let mut nx = [0u8; 32];
+        let mut ny = [0u8; 32];
+        neg_sk.public_key().to_coordinates(&mut nx, &mut ny);
+        let mut neg_sec1 = vec![0x04];
+        neg_sec1.extend_from_slice(&nx);
+        neg_sec1.extend_from_slice(&ny);
+        let neg_vk = P256Vk::from_sec1_bytes(&neg_sec1).unwrap();
+        let mut neg_key_cbor = Vec::new();
+        cbor_write(
+            cbor::Value::array(vec![
+                cbor::cbor_int!(-7),
+                cbor::Value::byte_string(neg_sk.export()),
+            ]),
+            &mut neg_key_cbor,
+        )
+        .unwrap();
+        let neg_chain = vec![vec![0x30, 0x01], vec![0x30, 0x02]];
+        env.negative_packed_att = Some((neg_key_cbor, neg_chain.clone()));
+
+        let mut ctap_state = CtapState::new(&mut env);
+        let cdh = vec![0x66; 32];
+        let make_params = AuthenticatorMakeCredentialParameters {
+            client_data_hash: cdh.clone(),
+            rp: PublicKeyCredentialRpEntity {
+                rp_id: String::from("negx509.example"),
+                rp_name: None,
+                rp_icon: None,
+            },
+            user: PublicKeyCredentialUserEntity {
+                user_id: vec![0x77],
+                user_name: None,
+                user_display_name: None,
+                user_icon: None,
+            },
+            pub_key_cred_params: vec![PublicKeyCredentialParameter {
+                cred_type: PublicKeyCredentialType::PublicKey,
+                alg: SignatureAlgorithm::Es256,
+            }],
+            exclude_list: None,
+            extensions: Default::default(),
+            options: MakeCredentialOptions {
+                rk: false,
+                uv: false,
+            },
+            pin_uv_auth_param: None,
+            pin_uv_auth_protocol: None,
+            enterprise_attestation: None,
+            attestation_formats_preference: Some(vec![String::from("none")]),
+        };
+        let ResponseData::AuthenticatorMakeCredential(mc) = ctap_state
+            .process_make_credential(&mut env, make_params, DUMMY_CHANNEL)
+            .unwrap()
+        else {
+            panic!("Expected AuthenticatorMakeCredential");
+        };
+        assert_eq!(mc.fmt, "packed");
+        assert_eq!(mc.att_stmt.x5c, Some(neg_chain));
+        let mut msg = mc.auth_data.clone();
+        msg.extend_from_slice(&cdh);
+        neg_vk
+            .verify(&msg, &P256DerSig::from_bytes(&mc.att_stmt.sig).unwrap())
+            .unwrap();
+
+        // Persistent batch attestation must remain completely untouched
+        let stored = env.persist().get_attestation(AttestationId::Batch).unwrap().unwrap();
+        assert_eq!(stored.certificate, batch_cert);
     }
 }

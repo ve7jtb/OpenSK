@@ -41,6 +41,9 @@ pub struct TestEnv {
     pub pq_default: Option<crate::ctap::preview_sign::SelectedAttestationFormat>,
     pub u2f_attestation: Option<crate::api::persist::Attestation>,
     pub compress_ec_public_key: bool,
+    pub sign_count_override: Option<(bool, u32)>,
+    pub auth_data_append: Option<(bool, Vec<u8>)>,
+    pub negative_packed_att: Option<(Vec<u8>, Vec<Vec<u8>>)>,
     rng: TestRng,
     user_presence: TestUserPresence,
     store: Store<BufferStorage>,
@@ -183,6 +186,9 @@ impl Default for TestEnv {
             pq_default: None,
             u2f_attestation: None,
             compress_ec_public_key: false,
+            sign_count_override: None,
+            auth_data_append: None,
+            negative_packed_att: None,
             rng,
             user_presence,
             store,
@@ -327,6 +333,39 @@ impl Env for TestEnv {
 
     fn compress_ec_credential_public_key(&self, _algorithm: i64, _rp_id_hash: &[u8]) -> bool {
         self.compress_ec_public_key
+    }
+
+    fn response_sign_count(
+        &self,
+        is_assertion: bool,
+        _rp_id_hash: Option<&[u8]>,
+        sign_count: u32,
+    ) -> u32 {
+        match self.sign_count_override {
+            Some((stage, val)) if stage == is_assertion => val,
+            _ => sign_count,
+        }
+    }
+
+    fn response_auth_data(
+        &self,
+        is_assertion: bool,
+        _rp_id_hash: Option<&[u8]>,
+        mut auth_data: Vec<u8>,
+    ) -> Vec<u8> {
+        if let Some((stage, ref extra)) = self.auth_data_append
+            && stage == is_assertion
+        {
+            auth_data.extend_from_slice(extra);
+        }
+        auth_data
+    }
+
+    fn negative_packed_attestation(
+        &self,
+        _rp_id_hash: &[u8],
+    ) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+        self.negative_packed_att.clone()
     }
 
     type Rng = TestRng;
